@@ -1036,6 +1036,8 @@ function initMediaInteractionObserver({
         const target = getEventTarget(event);
         if (
           !target ||
+          // nodeName, not instanceof: a media element inside an iframe belongs to another realm
+          !['AUDIO', 'VIDEO'].includes((target as Node).nodeName) ||
           isBlocked(target as Node, blockClass, blockSelector, true)
         ) {
           return;
