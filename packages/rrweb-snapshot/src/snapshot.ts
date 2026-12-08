@@ -334,14 +334,17 @@ export function distanceToMatch(
   matchPredicate: (node: Node) => boolean,
   limit = Infinity,
   distance = 0,
+  crossShadow = true,
 ): number {
   if (!node) return -1;
-  // A ShadowRoot is a fragment, not an element: step through it to its host so a mask/unmask mark on the
-  // host governs the shadow content too (otherwise the walk dies at the boundary and masked text leaks).
+  // A ShadowRoot is a fragment, not an element: a MASK walk steps through it to its host so a mask mark on
+  // the host governs the shadow content too (otherwise the walk dies at the boundary and masked text
+  // leaks). An UNMASK walk must NOT cross (`crossShadow=false`): a mark on a layout wrapper above a web
+  // component would otherwise expose that component's internals, and masking fails closed.
   if (isShadowRoot(node)) {
-    const host = dom.host(node);
+    const host = crossShadow ? dom.host(node) : null;
     return host
-      ? distanceToMatch(host, matchPredicate, limit, distance + 1)
+      ? distanceToMatch(host, matchPredicate, limit, distance + 1, crossShadow)
       : -1;
   }
   if (node.nodeType !== node.ELEMENT_NODE) return -1;
@@ -352,6 +355,7 @@ export function distanceToMatch(
     matchPredicate,
     limit,
     distance + 1,
+    crossShadow,
   );
 }
 
@@ -393,17 +397,15 @@ export function needMaskingText(
   maskAllText: boolean,
 ): boolean {
   try {
-    let el: HTMLElement | null =
+    let el: Node | null =
       node.nodeType === node.ELEMENT_NODE
-        ? (node as HTMLElement)
+        ? node
         : dom.parentElement(node);
     if (el === null) {
-      // A text node placed directly in a shadow root has no parent ELEMENT: its context is the host.
+      // A text node placed directly in a shadow root has no parent ELEMENT: walk from the ShadowRoot
+      // itself, which the mask walk steps through to the host and the unmask walk stops at.
       const parent = dom.parentNode(node);
-      el =
-        parent && isShadowRoot(parent)
-          ? (dom.host(parent) as HTMLElement | null)
-          : null;
+      el = parent && isShadowRoot(parent) ? parent : null;
     }
     if (el === null) return false;
 
@@ -414,6 +416,9 @@ export function needMaskingText(
       unmaskDistance = distanceToMatch(
         el,
         createMatchPredicate(unmaskTextClass, unmaskTextSelector),
+        Infinity,
+        0,
+        false,
       );
       if (unmaskDistance < 0) {
         return true;
@@ -435,6 +440,8 @@ export function needMaskingText(
         el,
         createMatchPredicate(unmaskTextClass, unmaskTextSelector),
         maskDistance,
+        0,
+        false,
       );
     }
 

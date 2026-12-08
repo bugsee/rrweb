@@ -1057,11 +1057,61 @@ describe('text masking crosses a shadow-host boundary', () => {
     expect(call(p, { maskSel: '.secret' })).toBe(false);
   });
 
-  it('unmask on the host still wins under maskAllText (nearest-ancestor across the boundary)', () => {
+  it('fail-closed: an unmask on the HOST does not unmask shadow content under maskAllText', () => {
     const p = inShadow('ok', (root) =>
       root.appendChild(document.createElement('p')),
     );
+    expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(true);
+  });
+
+  it('fail-closed: an unmask on an ANCESTOR of the host does not unmask shadow content', () => {
+    const wrapper = document.createElement('section');
+    wrapper.className = 'ok';
+    document.body.appendChild(wrapper);
+    const host = document.createElement('div');
+    wrapper.appendChild(host);
+    const p = host
+      .attachShadow({ mode: 'open' })
+      .appendChild(document.createElement('p'));
+    const t = host.shadowRoot!.appendChild(document.createTextNode('x'));
+    expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(true);
+    expect(call(t, { maskAll: true, unmaskSel: '.ok' })).toBe(true);
+  });
+
+  it('fail-closed without maskAllText: an unmask on the host does not beat a mask above it', () => {
+    const wrapper = document.createElement('section');
+    wrapper.className = 'secret';
+    document.body.appendChild(wrapper);
+    const host = document.createElement('div');
+    host.className = 'ok';
+    wrapper.appendChild(host);
+    const p = host
+      .attachShadow({ mode: 'open' })
+      .appendChild(document.createElement('p'));
+    expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(true);
+  });
+
+  it('an unmask INSIDE the shadow root still unmasks under maskAllText', () => {
+    const p = inShadow('plain', (root) => {
+      const el = document.createElement('p');
+      el.className = 'ok';
+      return root.appendChild(el);
+    });
     expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(false);
+  });
+
+  it('maskAllText masks a text node placed directly in a shadow root', () => {
+    const t = inShadow('plain', (root) =>
+      root.appendChild(document.createTextNode('hi')),
+    );
+    expect(call(t, { maskAll: true })).toBe(true);
+  });
+
+  it('a direct shadow text node under an unmasked host is not masked without maskAllText', () => {
+    const t = inShadow('plain', (root) =>
+      root.appendChild(document.createTextNode('hi')),
+    );
+    expect(call(t, { maskSel: '.secret' })).toBe(false);
   });
 
   it('maskAllText masks shadow content with no unmask anywhere', () => {
