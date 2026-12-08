@@ -336,6 +336,14 @@ export function distanceToMatch(
   distance = 0,
 ): number {
   if (!node) return -1;
+  // A ShadowRoot is a fragment, not an element: step through it to its host so a mask/unmask mark on the
+  // host governs the shadow content too (otherwise the walk dies at the boundary and masked text leaks).
+  if (isShadowRoot(node)) {
+    const host = dom.host(node);
+    return host
+      ? distanceToMatch(host, matchPredicate, limit, distance + 1)
+      : -1;
+  }
   if (node.nodeType !== node.ELEMENT_NODE) return -1;
   if (distance > limit) return -1;
   if (matchPredicate(node)) return distance;
@@ -385,10 +393,18 @@ export function needMaskingText(
   maskAllText: boolean,
 ): boolean {
   try {
-    const el: HTMLElement | null =
+    let el: HTMLElement | null =
       node.nodeType === node.ELEMENT_NODE
         ? (node as HTMLElement)
         : dom.parentElement(node);
+    if (el === null) {
+      // A text node placed directly in a shadow root has no parent ELEMENT: its context is the host.
+      const parent = dom.parentNode(node);
+      el =
+        parent && isShadowRoot(parent)
+          ? (dom.host(parent) as HTMLElement | null)
+          : null;
+    }
     if (el === null) return false;
 
     let maskDistance = -1;
@@ -769,13 +785,12 @@ function serializeElementNode(
   if (['input', 'textarea', 'select'].includes(tagName)) {
     const value = (n as HTMLInputElement | HTMLTextAreaElement).value;
     const checked = (n as HTMLInputElement).checked;
-    if (
+    const isValueField =
       attributes.type !== 'radio' &&
       attributes.type !== 'checkbox' &&
       attributes.type !== 'submit' &&
-      attributes.type !== 'button' &&
-      value
-    ) {
+      attributes.type !== 'button';
+    if (isValueField && value) {
       // `unmaskInputSelector` opts an input out of value masking — never a sensitive one (resolveInputValue).
       attributes.value = resolveInputValue({
         element: n,
@@ -786,6 +801,11 @@ function serializeElementNode(
         maskInputFn,
         unmaskInputSelector,
       });
+    } else if (isValueField) {
+      // The live value is empty (the user cleared the field), so the copied `value` ATTRIBUTE is the
+      // server-rendered default: it is neither what the page shows nor masked. Drop it, or a cleared
+      // field (a password included) replays its default in the clear.
+      delete attributes.value;
     } else if (checked) {
       attributes.checked = checked;
     }
@@ -1518,6 +1538,7 @@ function snapshot(
           textarea: true,
           select: true,
           password: true,
+          hidden: true,
         }
       : maskAllInputs === false
       ? {

@@ -904,3 +904,188 @@ describe('an iframe whose container becomes blocked is not entered when its docu
     expect(loaded).toBe(0);
   });
 });
+
+describe('a cleared input never leaks its server-rendered default `value`', () => {
+  const serialize = (
+    html: string,
+    mutate: (el: HTMLInputElement) => void,
+    maskInputOptions: Record<string, boolean>,
+  ) => {
+    document.write(`<!DOCTYPE html><body>${html}</body>`);
+    const el = document.getElementById('f') as HTMLInputElement;
+    mutate(el);
+    return serializeNodeWithId(el, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'rr-block',
+      blockSelector: null,
+      maskTextClass: 'rr-mask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskInputOptions,
+      slimDOMOptions: {},
+    }) as { attributes: Record<string, unknown> };
+  };
+
+  it('drops the default when the user cleared a text field (masking off)', () => {
+    const sn = serialize(
+      '<input id="f" type="text" value="server-default">',
+      (el) => (el.value = ''),
+      {},
+    );
+    expect(sn.attributes.value).toBeUndefined();
+  });
+
+  it('drops the default when the user cleared a text field (masking on)', () => {
+    const sn = serialize(
+      '<input id="f" type="text" value="server-default">',
+      (el) => (el.value = ''),
+      { text: true },
+    );
+    expect(sn.attributes.value).toBeUndefined();
+  });
+
+  it('drops the default of a cleared password field', () => {
+    const sn = serialize(
+      '<input id="f" type="password" value="hunter2">',
+      (el) => (el.value = ''),
+      { password: true },
+    );
+    expect(sn.attributes.value).toBeUndefined();
+  });
+
+  it('still records (and masks) a non-empty live value', () => {
+    const sn = serialize(
+      '<input id="f" type="text" value="server-default">',
+      (el) => (el.value = 'typed'),
+      { text: true },
+    );
+    expect(sn.attributes.value).toBe('*****');
+  });
+
+  it('keeps the value attribute of a button-like input (not a text field)', () => {
+    const sn = serialize(
+      '<input id="f" type="submit" value="Send">',
+      () => undefined,
+      { text: true },
+    );
+    expect(sn.attributes.value).toBe('Send');
+  });
+});
+
+describe('hidden inputs are masked by maskAllInputs', () => {
+  const serializeHidden = (maskAllInputs: boolean) => {
+    document.write(
+      '<!DOCTYPE html><body><input id="f" type="hidden" value="csrf-token-123"></body>',
+    );
+    const el = document.getElementById('f') as HTMLInputElement;
+    const mirror = new Mirror();
+    snapshot(document, { mirror, maskAllInputs });
+    return (mirror.getMeta(el) as { attributes: Record<string, unknown> })
+      .attributes.value;
+  };
+
+  it('masks the token under maskAllInputs: true', () => {
+    expect(serializeHidden(true)).toBe('*'.repeat('csrf-token-123'.length));
+  });
+
+  it('leaves it alone under maskAllInputs: false (opt-out is honoured)', () => {
+    expect(serializeHidden(false)).toBe('csrf-token-123');
+  });
+
+  it('masks it when asked per type', () => {
+    document.write(
+      '<!DOCTYPE html><body><input id="f" type="hidden" value="tok"></body>',
+    );
+    const el = document.getElementById('f') as HTMLInputElement;
+    const mirror = new Mirror();
+    snapshot(document, { mirror, maskAllInputs: { hidden: true } });
+    expect(
+      (mirror.getMeta(el) as { attributes: Record<string, unknown> })
+        .attributes.value,
+    ).toBe('***');
+  });
+});
+
+describe('text masking crosses a shadow-host boundary', () => {
+  function inShadow(hostClass: string, build: (root: ShadowRoot) => Node) {
+    const host = document.createElement('div');
+    host.className = hostClass;
+    document.body.appendChild(host);
+    const root = host.attachShadow({ mode: 'open' });
+    return build(root);
+  }
+  const call = (
+    node: Node,
+    o: { maskSel?: string; unmaskSel?: string; maskAll?: boolean } = {},
+  ) =>
+    needMaskingText(
+      node,
+      'rr-mask',
+      o.maskSel ?? null,
+      null,
+      o.unmaskSel ?? null,
+      o.maskAll ?? false,
+    );
+
+  it('masks an element inside a shadow root whose HOST matches the mask selector', () => {
+    const p = inShadow('secret', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskSel: '.secret' })).toBe(true);
+  });
+
+  it('masks a text node placed directly in the shadow root of a masked host', () => {
+    const t = inShadow('secret', (root) =>
+      root.appendChild(document.createTextNode('hi')),
+    );
+    expect(call(t, { maskSel: '.secret' })).toBe(true);
+  });
+
+  it('masks through a mask CLASS on the host as well', () => {
+    const p = inShadow('rr-mask', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p)).toBe(true);
+  });
+
+  it('does not mask when neither host nor shadow content matches', () => {
+    const p = inShadow('plain', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskSel: '.secret' })).toBe(false);
+  });
+
+  it('unmask on the host still wins under maskAllText (nearest-ancestor across the boundary)', () => {
+    const p = inShadow('ok', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(false);
+  });
+
+  it('maskAllText masks shadow content with no unmask anywhere', () => {
+    const p = inShadow('plain', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskAll: true })).toBe(true);
+  });
+
+  it('nearest wins across the boundary: an unmask on the shadow element beats a mask on the host', () => {
+    const p = inShadow('secret', (root) => {
+      const el = document.createElement('p');
+      el.className = 'ok';
+      return root.appendChild(el);
+    });
+    expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(false);
+  });
+
+  it('nearest wins across the boundary: a mask on the shadow element beats an unmask on the host', () => {
+    const p = inShadow('ok', (root) => {
+      const el = document.createElement('p');
+      el.className = 'secret';
+      return root.appendChild(el);
+    });
+    expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(true);
+  });
+});
