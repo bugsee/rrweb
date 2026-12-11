@@ -352,6 +352,63 @@ describe('blocked same-origin iframes in a real browser', function () {
     expect(markerCount()).toBe(1);
   });
 
+  it('blocked, unblocked, then navigated: the new document is attached with the unblock signal in the same mutation (bugsee-javascript#147)', async () => {
+    await openRecorded({ maskAllText: false }, '<p>x</p>');
+    await page.evaluate(() =>
+      document.getElementById('a')!.classList.remove('ok'),
+    );
+    await waitForRAF(page);
+    expect(markerCount()).toBe(1);
+    await page.evaluate(() =>
+      document.getElementById('a')!.classList.add('ok'),
+    );
+    await waitForRAF(page);
+    events.length = 0;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          const f = document.getElementById('a') as HTMLIFrameElement;
+          f.addEventListener('load', () => resolve(), { once: true });
+          f.srcdoc = '<p>REOPENED-CONTENT</p>';
+        }),
+    );
+    await waitForRAF(page);
+    await new Promise((r) => setTimeout(r, 300));
+    const attaches = events
+      .map((e) => e.data as any)
+      .filter((d) => d.source === IncrementalSource.Mutation && d.isAttachIframe);
+    expect(attaches).toHaveLength(1);
+    expect(attaches[0].adds).toHaveLength(1);
+    expect(attaches[0].attributes).toEqual([
+      {
+        id: attaches[0].adds[0].parentId,
+        attributes: { rr_width: null, rr_height: null },
+      },
+    ]);
+    expect(dump()).toContain('REOPENED-CONTENT');
+  });
+
+  it('blocked, still blocked, then navigated: no attach and no signal', async () => {
+    await openRecorded({ maskAllText: false }, '<p>x</p>');
+    await page.evaluate(() =>
+      document.getElementById('a')!.classList.remove('ok'),
+    );
+    await waitForRAF(page);
+    events.length = 0;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          const f = document.getElementById('a') as HTMLIFrameElement;
+          f.addEventListener('load', () => resolve(), { once: true });
+          f.srcdoc = '<p>STILL-BLOCKED-CONTENT</p>';
+        }),
+    );
+    await waitForRAF(page);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(dump()).not.toContain('STILL-BLOCKED-CONTENT');
+    expect(dump()).not.toContain('"rr_width":null');
+  });
+
   it('an ancestor becomes blocked, then the iframe adopts a stylesheet: nothing is recorded', async () => {
     await openRecorded({ maskAllText: false }, '<p>x</p>');
     await page.evaluate(() =>
