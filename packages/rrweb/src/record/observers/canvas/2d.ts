@@ -64,6 +64,8 @@ export default function initCanvas2DMutationObserver(
         prop,
         {
           set(v) {
+            // A blocked canvas records nothing, property setters included (same check as the method wrapper).
+            if (isBlocked(this.canvas, blockClass, blockSelector, true)) return;
             // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-member-access
             cb(this.canvas, {
               type: CanvasContext['2D'],
