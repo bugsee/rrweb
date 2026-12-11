@@ -70,6 +70,13 @@ function patchGLPrototype(
     } catch {
       const hookHandler = hookSetter<typeof prototype>(prototype, prop, {
         set(v) {
+          // A blocked canvas records nothing, property setters included (same check as the method wrapper).
+          // An OffscreenCanvas (no `tagName`) is not in the DOM, so it cannot be blocked.
+          if (
+            'tagName' in this.canvas &&
+            isBlocked(this.canvas, blockClass, blockSelector, true)
+          )
+            return;
           // TODO: this could potentially also be an OffscreenCanvas as well as HTMLCanvasElement
           // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
           cb(this.canvas as HTMLCanvasElement, {
