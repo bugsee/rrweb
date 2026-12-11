@@ -44,6 +44,9 @@ export class IframeManager {
   // The iframes that are being recorded right now (attached, not released). Only used to react to the block
   // state of an iframe, or of one of its containers, changing; empty (so free) when nothing is attached.
   private attachedIframes: Set<HTMLIFrameElement> = new Set();
+  // Iframes whose release was announced with a placeholder marker. When one of them is attached again (it was
+  // unblocked and its document replaced), that attach says so, so consumers can reopen it (see attachIframe).
+  private announcedReleases: WeakSet<HTMLIFrameElement> = new WeakSet();
   // The document being recorded: never gated, whatever frame it happens to be embedded in.
   private rootDocument: Document;
 
@@ -152,6 +155,7 @@ export class IframeManager {
     this.detachIframe(iframeEl);
     const id = this.mirror.getId(iframeEl);
     if (!wasAttached || id === -1) return;
+    this.announcedReleases.add(iframeEl);
     let size = { width: 0, height: 0 };
     try {
       size = iframeEl.getBoundingClientRect();
@@ -220,6 +224,12 @@ export class IframeManager {
   ): boolean {
     // Defence in depth: the snapshot already refuses to serialize a blocked iframe's document.
     if (this.isBlocked(iframeEl)) return false;
+    // An iframe inside a document whose recording was released stays gated until a new full snapshot.
+    if (this.releasedDocs.has(iframeEl.ownerDocument)) return false;
+    // An iframe that was announced as blocked and is recorded again says so in the same mutation as the attach:
+    // the reverse of the placeholder marker (`rr_width`/`rr_height` removed). Only this path, behind both live
+    // checks above, ever sends it, so it is the recorder's word that it serializes this iframe again.
+    const unblocked = this.announcedReleases.delete(iframeEl);
     this.attachedIframes.add(iframeEl);
     if (iframeEl.contentDocument) {
       this.docOwners.set(iframeEl.contentDocument, iframeEl);
@@ -235,7 +245,14 @@ export class IframeManager {
       ],
       removes: [],
       texts: [],
-      attributes: [],
+      attributes: unblocked
+        ? [
+            {
+              id: this.mirror.getId(iframeEl),
+              attributes: { rr_width: null, rr_height: null },
+            },
+          ]
+        : [],
       isAttachIframe: true,
     });
 

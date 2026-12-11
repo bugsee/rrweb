@@ -483,3 +483,104 @@ describe('isIframeBlocked()', () => {
     expect(isIframeBlocked(odd as never, 'rr-block', null, null)).toBe(true);
   });
 });
+
+describe('IframeManager: the unblock signal (bugsee-javascript#147)', () => {
+  const withMirror = (t: ReturnType<typeof setup>, id = 9001) => {
+    const mirror = (
+      t.manager as unknown as { mirror: ReturnType<typeof createMirror> }
+    ).mirror;
+    mirror.add(t.iframe, {
+      id,
+      type: 2,
+      tagName: 'iframe',
+      attributes: {},
+      childNodes: [],
+    } as never);
+  };
+  const unmarker = (id: number) => [
+    { id, attributes: { rr_width: null, rr_height: null } },
+  ];
+
+  it('a re-attach of an iframe that was released says so in the SAME mutation as the attach', () => {
+    let blocked = false;
+    const t = setup(() => blocked);
+    withMirror(t);
+    t.manager.attachIframe(t.iframe, t.childSn);
+    blocked = true;
+    t.manager.releaseBlockedIframes(t.iframe);
+    t.mutationCb.mockClear();
+    blocked = false;
+    expect(t.manager.attachIframe(t.iframe, t.childSn)).toBe(true);
+    expect(t.mutationCb).toHaveBeenCalledTimes(1);
+    const data = t.mutationCb.mock.calls[0][0];
+    expect(data.isAttachIframe).toBe(true);
+    expect(data.adds).toHaveLength(1);
+    expect(data.adds[0].parentId).toBe(9001);
+    expect(data.attributes).toEqual(unmarker(9001));
+    t.destroy();
+  });
+
+  it('the signal is sent once: the next attach of the same iframe carries none', () => {
+    let blocked = false;
+    const t = setup(() => blocked);
+    withMirror(t);
+    t.manager.attachIframe(t.iframe, t.childSn);
+    blocked = true;
+    t.manager.releaseBlockedIframes(t.iframe);
+    blocked = false;
+    t.manager.attachIframe(t.iframe, t.childSn);
+    t.mutationCb.mockClear();
+    t.manager.attachIframe(t.iframe, t.childSn);
+    expect(t.mutationCb.mock.calls[0][0].attributes).toEqual([]);
+    t.destroy();
+  });
+
+  it('a first attach carries no signal (control)', () => {
+    const t = setup(() => false);
+    withMirror(t);
+    t.manager.attachIframe(t.iframe, t.childSn);
+    expect(t.mutationCb.mock.calls[0][0].attributes).toEqual([]);
+    t.destroy();
+  });
+
+  it('no signal while the iframe is still blocked: the attach is refused and nothing is sent', () => {
+    const t = setup(() => false);
+    withMirror(t);
+    t.manager.attachIframe(t.iframe, t.childSn);
+    let blocked = true;
+    (t.manager as unknown as { isIframeBlocked: () => boolean }).isIframeBlocked =
+      () => blocked;
+    t.manager.releaseBlockedIframes(t.iframe);
+    t.mutationCb.mockClear();
+    expect(t.manager.attachIframe(t.iframe, t.childSn)).toBe(false);
+    expect(t.mutationCb).not.toHaveBeenCalled();
+    blocked = false; // unblocked later: the pending signal is still owed to the next attach
+    t.manager.attachIframe(t.iframe, t.childSn);
+    expect(t.mutationCb.mock.calls[0][0].attributes).toEqual(unmarker(9001));
+    t.destroy();
+  });
+
+  it('no signal for an iframe that was released silently (never attached: no marker was sent)', () => {
+    let blocked = true;
+    const t = setup(() => blocked);
+    withMirror(t);
+    t.manager.attachIframe(t.iframe, t.childSn); // refused
+    t.manager.isDocBlocked(t.iframe.contentDocument!); // released silently
+    blocked = false;
+    t.manager.attachIframe(t.iframe, t.childSn);
+    expect(t.mutationCb.mock.calls[0][0].attributes).toEqual([]);
+    t.destroy();
+  });
+
+  it('refuses an attach whose iframe lives in a document that was released (gated until the next full snapshot)', () => {
+    const t = setup(() => false);
+    withMirror(t);
+    (t.manager as unknown as { releasedDocs: WeakSet<Document> }).releasedDocs.add(
+      t.iframe.ownerDocument,
+    );
+    expect(t.manager.attachIframe(t.iframe, t.childSn)).toBe(false);
+    expect(t.mutationCb).not.toHaveBeenCalled();
+    expect(t.loadListener).not.toHaveBeenCalled();
+    t.destroy();
+  });
+});
