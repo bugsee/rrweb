@@ -9,6 +9,7 @@ import {
   isNativeShadowDom,
   getInputType,
   toLowerCase,
+  createMaskCache,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
 import type {
@@ -173,6 +174,8 @@ export default class MutationBuffer {
 
     const adds: addedNodeMutation[] = [];
     const addedIds = new Set<number>();
+    // mask decisions of THIS emit only: the DOM cannot change while it runs, but it can before the next one
+    const maskCache = createMaskCache();
 
     while (this.mapRemoves.length) {
       this.mirror.removeNodeFromMap(this.mapRemoves.shift()!);
@@ -362,6 +365,7 @@ export default class MutationBuffer {
           this.stylesheetManager.attachLinkElement(link, childSn);
         },
         cssCaptured,
+        maskCache,
       });
       if (sn) {
         adds.push({
