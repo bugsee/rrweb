@@ -32,6 +32,10 @@ import {
   closestElementOfNode,
 } from '../utils';
 import dom from '@rrweb/utils';
+import { AddRate, MutationStormManager } from './mutation-storm';
+
+// a buffer built without one (direct construction, as in tests) has the storm handling off
+const NO_STORM = new MutationStormManager(undefined);
 
 const moveKey = (id: number, parentId: number) => `${id}@${parentId}`;
 
@@ -100,6 +104,19 @@ export default class MutationBuffer {
   private stylesheetManager: observerParam['stylesheetManager'];
   private shadowDomManager: observerParam['shadowDomManager'];
   private processedNodeManager: observerParam['processedNodeManager'];
+  private mutationStormManager: observerParam['mutationStormManager'];
+
+  // Bugsee P9 (mutation storms, see mutation-storm.ts)
+  /** This batch is replaced by a checkout: nothing more is collected and `emit` serializes nothing. */
+  private stormed = false;
+  /** Nodes recorded in the mirror when this batch was first checked (-1: not read yet; the mirror changes only on emit). */
+  private stormRecorded = -1;
+  /** Added + moved count at which `genAdds` next checks for a storm. */
+  private nextStormCheck = 0;
+  /** Nodes `genAdds` took in during the current observer callback. */
+  private callbackAdds = 0;
+  private addRate = new AddRate();
+  private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
 
   public init(options: MutationBufferParam) {
     (
@@ -130,11 +147,14 @@ export default class MutationBuffer {
         'stylesheetManager',
         'shadowDomManager',
         'processedNodeManager',
+        'mutationStormManager',
       ] as const
     ).forEach((key) => {
       // just a type trick, the runtime result is correct
       this[key] = options[key] as never;
     });
+    this.mutationStormManager ??= NO_STORM;
+    this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
   }
 
   public freeze() {
@@ -160,12 +180,96 @@ export default class MutationBuffer {
   }
 
   public processMutations = (mutations: mutationRecord[]) => {
+    this.callbackAdds = 0;
     mutations.forEach(this.processMutation); // adds mutations to the buffer
+    if (!this.stormed) this.checkStorm();
+    const storm = this.mutationStormManager;
+    if (storm.coalesces && !this.stormed) {
+      // the rate BEFORE this callback decides, so the first callback of a burst is emitted with its exact timing
+      const now = Date.now();
+      const storming = this.addRate.rate(now) > storm.coalesceNodesPerSecond;
+      this.addRate.add(now, this.callbackAdds);
+      if (storming) {
+        if (this.coalesceTimer === null) {
+          this.coalesceTimer = setTimeout(
+            this.flushDeferred,
+            storm.coalesceWindowMs,
+          );
+        }
+        return;
+      }
+    }
     this.emit(); // clears buffer if not locked/frozen
   };
 
+  /** Emit a batch held back by coalescing now (its window ended, or recording stops). */
+  public flushDeferred = () => {
+    if (this.coalesceTimer === null) return;
+    clearTimeout(this.coalesceTimer);
+    this.coalesceTimer = null;
+    this.emit();
+  };
+
+  /**
+   * The final storm decision for the batch, once a whole callback is in: removals are known now (a `replaceChildren`
+   * record lists its additions before its removals). The page after the batch is estimated as the recorded nodes, less
+   * the removed subtrees, plus the new nodes.
+   */
+  private checkStorm() {
+    const added = this.addedSet.size + this.movedSet.size;
+    if (added < this.mutationStormManager.snapshotMinNodes) return;
+    const pageAfter = Math.max(
+      added,
+      this.recordedNodes() - this.removesSubTreeCache.size + this.addedSet.size,
+    );
+    if (this.mutationStormManager.shouldSnapshot(added, pageAfter))
+      this.stormed = true;
+  }
+
+  private recordedNodes(): number {
+    if (this.stormRecorded < 0)
+      this.stormRecorded = this.mirror.getIds().length;
+    return this.stormRecorded;
+  }
+
+  /**
+   * Drop a batch that a checkout replaces. Called by `takeFullSnapshot` (any checkout supersedes it, the storm one or
+   * not) and by `emit` when no checkout could be taken. The removed nodes leave the mirror as in a normal emit.
+   */
+  public dropStorm() {
+    if (!this.stormed) return;
+    this.stormed = false;
+    for (const n of this.mapRemoves) this.mirror.removeNodeFromMap(n);
+    this.mapRemoves = [];
+    this.resetBuffer();
+  }
+
+  private resetBuffer() {
+    this.texts = [];
+    this.attributes = [];
+    this.attributeMap = new WeakMap<Node, attributeCursor>();
+    this.removes = [];
+    this.addedSet = new Set<Node>();
+    this.movedSet = new Set<Node>();
+    this.droppedSet = new Set<Node>();
+    this.removesSubTreeCache = new Set<Node>();
+    this.movedMap = {};
+  }
+
   public emit = () => {
     if (this.frozen || this.locked) {
+      return;
+    }
+    if (this.coalesceTimer !== null) {
+      clearTimeout(this.coalesceTimer); // emitted now: nothing is left for the window
+      this.coalesceTimer = null;
+    }
+    this.stormRecorded = -1;
+    this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
+    if (this.stormed) {
+      // the checkout reads the live DOM, so every change of the dropped batch is in it; it drops this batch itself
+      this.mutationStormManager.snapshot(this.doc);
+      this.dropStorm(); // no checkout was taken (a blocked iframe document): the batch is dropped all the same
       return;
     }
 
@@ -436,16 +540,7 @@ export default class MutationBuffer {
       return;
     }
 
-    // reset
-    this.texts = [];
-    this.attributes = [];
-    this.attributeMap = new WeakMap<Node, attributeCursor>();
-    this.removes = [];
-    this.addedSet = new Set<Node>();
-    this.movedSet = new Set<Node>();
-    this.droppedSet = new Set<Node>();
-    this.removesSubTreeCache = new Set<Node>();
-    this.movedMap = {};
+    this.resetBuffer();
 
     this.mutationCb(payload);
   };
@@ -696,6 +791,8 @@ export default class MutationBuffer {
    * Make sure you check if `n`'s parent is blocked before calling this function
    * */
   private genAdds = (n: Node, target?: Node) => {
+    // a checkout replaces this batch: walking further is wasted work
+    if (this.stormed) return;
     // this node was already recorded in other buffer, ignore it
     if (this.processedNodeManager.inOtherBuffer(n, this)) return;
 
@@ -717,6 +814,22 @@ export default class MutationBuffer {
     } else {
       this.addedSet.add(n);
       this.droppedSet.delete(n);
+    }
+    this.callbackAdds++;
+    const added = this.addedSet.size + this.movedSet.size;
+    if (added >= this.nextStormCheck) {
+      // Early storm check, before the removals of this callback are known: the page estimate ignores them, so it is
+      // larger than the final one and this never fires where `checkStorm` would not. Re-checked every 1000 nodes.
+      this.nextStormCheck = added + 1000;
+      if (
+        this.mutationStormManager.shouldSnapshot(
+          added,
+          this.recordedNodes() + this.addedSet.size,
+        )
+      ) {
+        this.stormed = true;
+        return;
+      }
     }
 
     // if this node is blocked `serializeNode` will turn it into a placeholder element
