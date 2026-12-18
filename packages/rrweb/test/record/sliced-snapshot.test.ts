@@ -13,7 +13,11 @@ import {
   type eventWithTime,
   type serializedNodeWithId,
 } from '@rrweb/types';
-import { _isBlockedElement, needMaskingText } from 'rrweb-snapshot';
+import {
+  _isBlockedElement,
+  hasStateSelectors,
+  needMaskingText,
+} from 'rrweb-snapshot';
 import { record } from '../../src';
 import { expected as expectedFor, replay } from './replay-oracle';
 
@@ -696,5 +700,226 @@ describe('sliced full snapshot: review findings (PR #11)', () => {
       .insertAdjacentHTML('beforeend', extra.join(''));
     await untilSnapshot();
     expect(replay(events)).toBe(expected(opts));
+  });
+});
+
+describe('sliced full snapshot: second review round (PR #11)', () => {
+  it('treats an escaped pseudo-class as browser state', () => {
+    expect(hasStateSelectors(['section:\\68 over'])).toBe(true);
+    expect(hasStateSelectors(['.a:not(.b) > p:nth-child(2)'])).toBe(false);
+    expect(hasStateSelectors(['section:focus-within'])).toBe(true);
+  });
+
+  it('drops the captured value of an input emptied after it was serialized', async () => {
+    const opts = {
+      ...OPTS,
+      maskAllInputs: true,
+      unmaskInputSelector: '.public',
+    };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML(
+        'beforeend',
+        '<input id="v" class="public" value="clear-secret">',
+      );
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    const input = document.getElementById('v') as HTMLInputElement;
+    input.value = '';
+    input.classList.remove('public');
+    await untilSnapshot();
+    expectNotInSnapshot(['clear-secret']);
+  });
+
+  it('leaves a node added in the same task as stop to its mutation (one id, one add)', async () => {
+    page(4, 50);
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    const late = document.createElement('p');
+    late.textContent = 'late';
+    document.getElementById('s3')!.appendChild(late); // the pass has not reached s3
+    stop!();
+    stop = undefined;
+    const id = record.mirror.getId(late);
+    const snapshotIds = ids(
+      (full()[0] as { data: { node: serializedNodeWithId } }).data.node,
+    );
+    expect(new Set(snapshotIds).size).toBe(snapshotIds.length);
+    expect(snapshotIds).not.toContain(id);
+    const adds = events
+      .filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          e.data.source === IncrementalSource.Mutation,
+      )
+      .flatMap(
+        (e) => (e.data as { adds: Array<{ node: { id: number } }> }).adds,
+      )
+      .filter((a) => a.node.id === id);
+    expect(adds).toHaveLength(1);
+  });
+
+  it('re-masks a held attribute value whose masking rule applies only at emission', async () => {
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'title' && el.closest('.private') ? '***' : value,
+    };
+    page(4, 50);
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    document.getElementById('p0-2')!.setAttribute('title', 'title-secret'); // captured clear
+    await tick();
+    document.getElementById('s0')!.classList.add('private');
+    await untilSnapshot();
+    expect(JSON.stringify(events)).not.toContain('title-secret');
+  });
+
+  it('re-masks a held input value attribute whose opt-out was removed', async () => {
+    const opts = {
+      ...OPTS,
+      maskAllInputs: true,
+      unmaskInputSelector: '.public',
+    };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML('beforeend', '<input id="v" class="public">');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    const input = document.getElementById('v')!;
+    input.setAttribute('value', 'value-secret'); // captured clear: it is public now
+    await tick();
+    input.classList.remove('public');
+    await untilSnapshot();
+    expect(JSON.stringify(events)).not.toContain('value-secret');
+  });
+
+  it('refuses a checkout asked for while its Meta is emitted', async () => {
+    page(4, 50);
+    events = [];
+    let armed = false;
+    stop = record({
+      emit: (e) => {
+        events.push(e);
+        if (e.type === EventType.Meta && armed) {
+          armed = false;
+          record.takeFullSnapshot(true); // from the sink, while the checkout's Meta is emitted
+        }
+      },
+      ...OPTS,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSnapshot();
+    armed = true;
+    record.takeFullSnapshot(true);
+    expect(armed).toBe(false);
+    for (let i = 0; i < 2000 && full().length < 2; i++) await tick();
+    for (let i = 0; i < 20; i++) await tick();
+    expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(2);
+    expect(full()).toHaveLength(2);
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('delivers once and nothing more when the sink stops the recording at the FullSnapshot', async () => {
+    page(4, 50);
+    document.body.insertAdjacentHTML('afterbegin', '<input id="in">');
+    events = [];
+    let stopNow: (() => void) | undefined;
+    stopNow = record({
+      emit: (e) => {
+        events.push(e);
+        if (e.type === EventType.FullSnapshot) stopNow?.();
+      },
+      ...OPTS,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    const input = document.getElementById('in') as HTMLInputElement;
+    input.value = 'held';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    for (let i = 0; i < 2000 && full().length === 0; i++) await tick();
+    for (let i = 0; i < 20; i++) await tick();
+    stopNow = undefined;
+    expect(full()).toHaveLength(1);
+    expect(events[events.length - 1].type).toBe(EventType.FullSnapshot); // the held input was not sent after stop
+  });
+
+  it('after the sink fails to take the FullSnapshot, sends no incremental until a new baseline', async () => {
+    page(4, 50);
+    events = [];
+    let fails = 2; // the pass and the checkout retried at once both fail
+    stop = record({
+      emit: (e) => {
+        if (e.type === EventType.FullSnapshot && fails-- > 0)
+          throw new Error('sink failed');
+        events.push(e);
+      },
+      ...OPTS,
+      errorHandler: () => true,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    for (let i = 0; i < 2000 && fails > 0; i++) await tick();
+    for (let i = 0; i < 50; i++) await tick();
+    expect(fails).toBe(0);
+    document.getElementById('s1')!.appendChild(document.createElement('b')); // names the unpublished baseline
+    for (let i = 0; i < 20; i++) await tick();
+    expect(full()).toHaveLength(0);
+    expect(
+      events.filter((e) => e.type === EventType.IncrementalSnapshot),
+    ).toHaveLength(0);
+    record.takeFullSnapshot(true);
+    for (let i = 0; i < 2000 && full().length === 0; i++) await tick();
+    expect(full()).toHaveLength(1);
+    document.getElementById('s2')!.appendChild(document.createElement('i'));
+    await tick();
+    expect(
+      events.filter((e) => e.type === EventType.IncrementalSnapshot).length,
+    ).toBeGreaterThan(0); // recorded again
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('delivers a held event forwarded from a cross-origin iframe, and drops it if the iframe was blocked', async () => {
+    for (const blockIt of [false, true]) {
+      document.body.innerHTML = '';
+      page(4, 50);
+      const frame = document.createElement('iframe');
+      document.getElementById('p0-0')!.appendChild(frame);
+      events = [];
+      stop = record({
+        emit: (e) => events.push(e),
+        ...OPTS,
+        recordCrossOriginIframes: true,
+        sliceSnapshot: { budgetMs: 0 },
+      });
+      await untilSerialized();
+      const origin = 'https://other.example';
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin,
+          source: frame.contentWindow,
+          data: {
+            type: 'rrweb',
+            origin,
+            isCheckout: false,
+            event: {
+              type: EventType.IncrementalSnapshot,
+              timestamp: Date.now(),
+              data: {
+                source: IncrementalSource.Input,
+                text: 'remote-input',
+                isChecked: false,
+                id: 5,
+              },
+            },
+          },
+        }),
+      );
+      if (blockIt) frame.classList.add('blk');
+      await untilSnapshot();
+      expect(JSON.stringify(events).includes('remote-input')).toBe(!blockIt);
+      stop?.();
+      stop = undefined;
+    }
   });
 });

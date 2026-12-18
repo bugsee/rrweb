@@ -294,7 +294,7 @@ export default class MutationBuffer {
   /**
    * P11: the text and attribute values this buffer captured while a sliced snapshot held it were masked as the page
    * was then. Before they are emitted, apply the page as it is now: drop those of a node now blocked (itself or by an
-   * ancestor), and mask text that needs masking now. Only tightens.
+   * ancestor), mask text that needs masking now, and re-apply the attribute and input value rules. Only tightens.
    */
   public remaskHeld() {
     const blocked = (n: Node | null) =>
@@ -325,6 +325,52 @@ export default class MutationBuffer {
       return true;
     });
     this.attributes = this.attributes.filter((a) => !blocked(a.node));
+    // Attribute and input values under the rules as they are now. Only tightens: a value is replaced only when its
+    // rule redacts it now; one redacted at capture stays so if a rule allows more now. An emptied field stays empty.
+    for (const a of this.attributes) {
+      const el = a.node as HTMLElement;
+      const tagName = toLowerCase(el.tagName);
+      for (const [name, value] of Object.entries(a.attributes)) {
+        if (typeof value !== 'string' || !value || name === 'style') continue;
+        if (
+          name === 'value' &&
+          ['input', 'textarea', 'select'].includes(tagName)
+        ) {
+          const masked = resolveInputValue({
+            element: el,
+            type: getInputType(el),
+            tagName,
+            value,
+            maskInputOptions: this.maskInputOptions,
+            maskInputFn: this.maskInputFn,
+            unmaskInputSelector: this.unmaskInputSelector,
+          });
+          if (masked !== value) a.attributes[name] = masked;
+          continue;
+        }
+        if (!this.maskAttributeFn) continue;
+        const masked = transformAttribute(
+          this.doc,
+          tagName,
+          toLowerCase(name),
+          value,
+          el,
+          this.maskAttributeFn,
+        );
+        if (
+          masked !==
+          transformAttribute(
+            this.doc,
+            tagName,
+            toLowerCase(name),
+            value,
+            el,
+            undefined,
+          )
+        )
+          a.attributes[name] = masked;
+      }
+    }
   }
 
   /** P11: whether any mutation was observed while this buffer was locked, recorded or not. */

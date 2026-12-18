@@ -65,7 +65,12 @@ let takeFullSnapshot!: (isCheckout?: boolean) => void;
 type HeldEvent = {
   r: eventWithoutTime;
   isCheckout?: boolean;
+  /** The iframe document whose observers emitted it (re-gated at release). */
   doc: Document | null;
+  /** The cross-origin iframe that forwarded it (re-checked at release; its ids are not local). */
+  frame: HTMLIFrameElement | null;
+  /** For a stylesheet edit: the sheet's owner, if the pass had not reached it yet. */
+  owner: Node | null;
 };
 type SlicedPass = {
   slice: SerializeSlice;
@@ -259,16 +264,31 @@ function record<T = eventWithTime>(
   // (FullSnapshot emitted, buffers unlocked, held events delivered), so no other pass ever owns the buffers meanwhile.
   let pass: SlicedPass | null = null;
   let stopping = false;
+  let stopped = false;
+  // a checkout is starting: its Meta is being emitted and its pass does not exist yet (refuses a nested one)
+  let startingCheckout = false;
+  // A pass failed before its FullSnapshot was emitted: the mirror holds ids the replay never got, so incrementals are
+  // dropped until a FullSnapshot is emitted again. One checkout is retried at once; after that, the next one asked for.
+  let awaitingBaseline = false;
+  let failedPasses = 0;
   // the iframe document whose observers are emitting right now (see `gate`), so a held event can be re-gated
   let emittingDoc: Document | null = null;
 
   wrappedEmit = (r: eventWithoutTime, isCheckout?: boolean) => {
     if (pass && pass.holding) {
       // nothing may come between the snapshot's Meta and its FullSnapshot; re-checked and re-stamped when released
-      if (!capturedBySnapshot(r, pass.slice))
-        pass.held.push({ r, isCheckout, doc: emittingDoc });
+      pass.held.push({
+        r,
+        isCheckout,
+        doc: emittingDoc,
+        frame: iframeManager.emittingFrom,
+        owner: unreachedStylesheetOwner(r, pass.slice),
+      });
       return;
     }
+    if (r.type === EventType.FullSnapshot) awaitingBaseline = false;
+    else if (awaitingBaseline && r.type === EventType.IncrementalSnapshot)
+      return; // it would name nodes of a baseline the replay never got
     const e = r as eventWithTime;
     e.timestamp = nowTimestamp();
     if (
@@ -469,18 +489,25 @@ function record<T = eventWithTime>(
       return;
     }
     // one at a time: the snapshot in progress is at least as recent as what asked for another; none while stopping
-    if (pass || stopping) return;
-    wrappedEmit(
-      {
-        type: EventType.Meta,
-        data: {
-          href: window.location.href,
-          width: getWindowWidth(),
-          height: getWindowHeight(),
+    if (pass || stopping || startingCheckout) return;
+    // P11: the checkout is reserved before its Meta is emitted, so a sink that asks for one there is refused
+    startingCheckout = !!sliceSnapshot;
+    try {
+      wrappedEmit(
+        {
+          type: EventType.Meta,
+          data: {
+            href: window.location.href,
+            width: getWindowWidth(),
+            height: getWindowHeight(),
+          },
         },
-      },
-      isCheckout,
-    );
+        isCheckout,
+      );
+    } catch (e) {
+      startingCheckout = false;
+      throw e;
+    }
 
     // When we take a full snapshot, old tracked StyleSheets need to be removed.
     stylesheetManager.reset();
@@ -584,15 +611,20 @@ function record<T = eventWithTime>(
       },
     );
     let published = false;
+    let finishing = false;
     let node: ReturnType<typeof snapshot> = null;
     const state: SlicedPass = {
       slice,
       holding: true,
       held: [],
       complete: () => {
-        if (pass !== state) return;
+        // single entry: a stop called from the sink while the pass delivers does not deliver again
+        if (pass !== state || finishing) return;
         completeNow = true;
         run(() => {
+          // records not delivered yet first: a node added meanwhile is then left to its mutation (`holdsAdded`),
+          // as when its record is delivered before a normal slice, instead of being serialized and added again
+          mutationBuffers.forEach((buf) => buf.drainRecords());
           resumeSerializeSlice(slice);
           finish();
         });
@@ -631,6 +663,12 @@ function record<T = eventWithTime>(
         if (!published) {
           state.held = [];
           mutationBuffers.forEach((buf) => buf.discardPending());
+          awaitingBaseline = true;
+          if (++failedPasses === 1 && !stopping)
+            setTimeout(
+              callbackWrapper(() => takeFullSnapshot(true)),
+              0,
+            );
         }
         settle();
         throw e;
@@ -638,6 +676,7 @@ function record<T = eventWithTime>(
     };
 
     const finish = () => {
+      finishing = true;
       // changes made in the task that completes the pass (e.g. right before stop) are not delivered yet
       mutationBuffers.forEach((buf) => buf.drainRecords());
       if (node) {
@@ -652,25 +691,7 @@ function record<T = eventWithTime>(
           stateSelectors || (nonLocalSelectors && changed)
             ? [document]
             : targets;
-        revalidateSerialized(roots, slice, {
-          doc: document,
-          mirror,
-          blockClass,
-          blockSelector,
-          unblockSelector,
-          unmaskInputSelector,
-          maskTextClass,
-          maskTextSelector,
-          unmaskTextClass,
-          unmaskTextSelector,
-          maskAllText,
-          inlineStylesheet,
-          maskInputOptions,
-          maskTextFn,
-          maskInputFn,
-          maskAttributeFn,
-          slimDOMOptions,
-        });
+        revalidateSerialized(roots, slice, revalidateOptions(document));
         mutationBuffers.forEach((buf) => buf.remaskHeld());
       }
       state.holding = false;
@@ -679,11 +700,10 @@ function record<T = eventWithTime>(
       if (!node) {
         published = true; // nothing to wait for: deliver what was held, as a synchronous failure would
         cleanup();
-        releaseHeld(held, false);
+        releaseHeld(held, false, slice);
         settle();
         return console.warn('Failed to snapshot the document');
       }
-      published = true;
       wrappedEmit(
         {
           type: EventType.FullSnapshot,
@@ -694,10 +714,13 @@ function record<T = eventWithTime>(
         },
         isCheckout,
       );
+      published = true; // only once the sink took it: until then, a failure discards what depends on it
+      failedPasses = 0;
+      if (stopped) return settle(); // the sink stopped the recording: nothing more goes out
       // an iframe attached during the pass is attached before its own buffer emits what changed in it since
-      releaseHeld(held, true);
+      releaseHeld(held, true, slice);
       cleanup(); // unlocks: the mutations held while the pass ran are emitted now
-      releaseHeld(held, false);
+      releaseHeld(held, false, slice);
 
       // Some old browsers don't support adoptedStyleSheets.
       if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)
@@ -709,6 +732,7 @@ function record<T = eventWithTime>(
     };
 
     pass = state;
+    startingCheckout = false;
     setNewBuffersLocked(true);
     const started = clock();
     run(() => {
@@ -732,25 +756,54 @@ function record<T = eventWithTime>(
   completeSlicedSnapshot = () => pass?.complete();
 
   /**
-   * P11: whether a stylesheet edit made during a pass is in the snapshot already: the pass had not reached the
-   * sheet's owner node when the edit was made, so the owner's `_cssText` includes it. Replaying it too would apply it
-   * twice (and shift the indexes of later edits).
+   * P11: the owner node of the stylesheet a held edit is about, if the pass had not reached it when the edit was made.
+   * When the pass then serializes it with its rules (`_cssText`), the edit is in the snapshot, and replaying it too
+   * would apply it twice (and shift the indexes of later edits). Whether it was is known only at release: a sheet that
+   * is not inlined (`inlineStylesheet: false`, a cross-origin sheet) keeps its edits.
    */
-  const capturedBySnapshot = (r: eventWithoutTime, slice: SerializeSlice) => {
-    if (r.type !== EventType.IncrementalSnapshot) return false;
+  const unreachedStylesheetOwner = (
+    r: eventWithoutTime,
+    slice: SerializeSlice,
+  ): Node | null => {
+    if (r.type !== EventType.IncrementalSnapshot) return null;
     const d = r.data as { source: IncrementalSource; id?: number };
     if (
       d.source !== IncrementalSource.StyleSheetRule &&
       d.source !== IncrementalSource.StyleDeclaration
     )
-      return false;
-    if (d.id === undefined || d.id === -1) return false;
+      return null;
+    if (d.id === undefined || d.id === -1) return null;
     const owner = mirror.getNode(d.id);
-    return !!owner && !slice.seen.has(owner);
+    return owner && !slice.seen.has(owner) ? owner : null;
+  };
+  const capturedBySnapshot = (owner: Node | null, slice: SerializeSlice) => {
+    if (!owner || !slice.seen.has(owner)) return false;
+    const meta = mirror.getMeta(owner) as {
+      attributes?: Record<string, unknown>;
+    } | null;
+    return typeof meta?.attributes?._cssText === 'string';
   };
 
-  // A node no longer in the mirror counts as blocked: the pass's final re-check takes the descendants of a newly blocked
-  // element out of it, and an event about such a node means nothing to a replay anyway (fail closed).
+  const revalidateOptions = (doc: Document) => ({
+    doc,
+    mirror,
+    blockClass,
+    blockSelector,
+    unblockSelector,
+    unmaskInputSelector,
+    maskTextClass,
+    maskTextSelector,
+    unmaskTextClass,
+    unmaskTextSelector,
+    maskAllText,
+    inlineStylesheet,
+    maskInputOptions,
+    maskTextFn,
+    maskInputFn,
+    maskAttributeFn,
+    slimDOMOptions,
+  });
+
   const blockedNow = (id: number | undefined) => {
     if (id === undefined) return false;
     const n = mirror.getNode(id);
@@ -767,8 +820,13 @@ function record<T = eventWithTime>(
    * iframe released, an event about a node now blocked is dropped, and an input value is masked if its rule says so
    * now (only tightens).
    */
-  const releaseHeld = (held: HeldEvent[], attaches: boolean) => {
-    for (const { r, isCheckout, doc } of held) {
+  const releaseHeld = (
+    held: HeldEvent[],
+    attaches: boolean,
+    slice: SerializeSlice,
+  ) => {
+    for (const { r, isCheckout, doc, frame, owner } of held) {
+      if (stopped) return;
       const d =
         r.type === EventType.IncrementalSnapshot
           ? (r.data as Record<string, unknown> & { source: IncrementalSource })
@@ -777,6 +835,13 @@ function record<T = eventWithTime>(
         !!d && d.source === IncrementalSource.Mutation && !!d.isAttachIframe;
       if (attach !== attaches) continue;
       if (doc && iframeManager.isDocBlocked(doc)) continue;
+      if (capturedBySnapshot(owner, slice)) continue;
+      if (frame) {
+        // forwarded from a cross-origin iframe: its ids are not local; the iframe is what is re-checked
+        if (!frame.isConnected || iframeManager.isBlocked(frame)) continue;
+        wrappedEmit(r, isCheckout);
+        continue;
+      }
       if (attach) {
         const adds = d.adds as Array<{ parentId: number }>;
         const iframeEl = mirror.getNode(
@@ -791,6 +856,17 @@ function record<T = eventWithTime>(
           if (iframeEl) iframeManager.detachIframe(iframeEl);
           continue;
         }
+        // its document was serialized at attach, before what changed in it since: re-check all of it as it is now
+        const childDoc = iframeEl.contentDocument;
+        if (childDoc)
+          revalidateSerialized(
+            [childDoc],
+            {
+              seen: { has: (n: Node) => mirror.hasNode(n) },
+              blocked: new Set(),
+            },
+            revalidateOptions(childDoc),
+          );
       } else if (d) {
         if (blockedNow(d.id as number | undefined)) continue;
         if (Array.isArray(d.positions)) {
@@ -1073,6 +1149,7 @@ function record<T = eventWithTime>(
         }
       });
       iframeObservers.clear();
+      stopped = true;
       iframeManager.destroy();
       processedNodeManager.destroy();
       shadowDomManager.reset();

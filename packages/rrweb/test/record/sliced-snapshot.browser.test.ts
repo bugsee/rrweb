@@ -93,7 +93,9 @@ describe('sliced full snapshot (real browser)', function () {
 
   it('does not replay a stylesheet edit the snapshot already holds, and keeps one it does not', async () => {
     const { page, events, finish, settle } = await open(
-      `<style id="first">.a { color: red; }</style>${rows(400)}<style id="last">.c { color: red; }</style>`,
+      `<style id="first">.a { color: red; }</style>${rows(
+        400,
+      )}<style id="last">.c { color: red; }</style>`,
     );
     await finish(); // the first snapshot: both style elements have ids now
     const from = events.length;
@@ -122,9 +124,12 @@ describe('sliced full snapshot (real browser)', function () {
     await page.close();
   });
 
-  async function withIframe(block: boolean) {
+  // The iframe's secret is written by its own script, so it is in its document but in no attribute of the page.
+  async function withIframe(block: boolean, blockInside = false) {
     const { page, events, finish, settle } = await open(
-      `<iframe id="fr" srcdoc="<p id='t'>IFRAME-OLD</p><p>IFRAME-SECRET</p>"></iframe>${rows(400)}`,
+      `<iframe id="fr" srcdoc="<p id='t'>IFRAME-OLD</p><section id='inner'></section><script>document.getElementById('inner').innerHTML = '<p>IFRAME-' + 'SECRET</p>'</script>"></iframe>${rows(
+        400,
+      )}`,
       { blockSelector: '.blk' },
     );
     // the iframe's document is attached while the pass holds events
@@ -134,15 +139,21 @@ describe('sliced full snapshot (real browser)', function () {
           ?.readyState === 'complete',
     );
     await new Promise((r) => setTimeout(r, 300));
-    expect(events.filter((e) => e.type === EventType.FullSnapshot)).toHaveLength(
-      0,
+    expect(
+      events.filter((e) => e.type === EventType.FullSnapshot),
+    ).toHaveLength(0);
+    await page.evaluate(
+      (b, inside) => {
+        const fr = document.getElementById('fr') as HTMLIFrameElement;
+        fr.contentDocument!.getElementById('t')!.firstChild!.textContent =
+          'IFRAME-NEW';
+        if (b) fr.classList.add('blk');
+        if (inside)
+          fr.contentDocument!.getElementById('inner')!.classList.add('blk');
+      },
+      block,
+      blockInside,
     );
-    await page.evaluate((b) => {
-      const fr = document.getElementById('fr') as HTMLIFrameElement;
-      fr.contentDocument!.getElementById('t')!.firstChild!.textContent =
-        'IFRAME-NEW';
-      if (b) fr.classList.add('blk');
-    }, block);
     await settle();
     await finish();
     return { page, events };
@@ -172,6 +183,49 @@ describe('sliced full snapshot (real browser)', function () {
     );
     expect(attach).toBeGreaterThan(-1);
     expect(change).toBeGreaterThan(attach);
+    await page.close();
+  });
+
+  it('re-checks a held iframe attach against its document as it is at emission', async () => {
+    const { page, events } = await withIframe(false, true);
+    const text = JSON.stringify(events);
+    expect(text).toContain('IFRAME-NEW'); // the iframe is still recorded
+    expect(text).not.toContain('IFRAME-SECRET'); // what was blocked inside it after its attach is not
+    await page.close();
+  });
+
+  it('keeps an edit to a stylesheet that is not inlined', async () => {
+    const { page, events, finish, settle } = await open(rows(400), {
+      inlineStylesheet: false,
+    });
+    await page.evaluate(async () => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.id = 'ext';
+      link.href = URL.createObjectURL(
+        new Blob(['.ext { color: red; }'], { type: 'text/css' }),
+      );
+      const loaded = new Promise((r) => (link.onload = r));
+      document.body.appendChild(link);
+      await loaded;
+    });
+    await finish(); // the first snapshot; the link was added by a mutation and has an id
+    await settle();
+    const from = events.length;
+    await page.evaluate(() => {
+      (window as unknown as IWindow).rrweb.record.takeFullSnapshot(true);
+      (document.getElementById('ext') as HTMLLinkElement).sheet!.insertRule(
+        '.ext-edit { color: blue; }',
+        1,
+      );
+    });
+    await finish();
+    await settle();
+    const later = events.slice(from);
+    expect(
+      JSON.stringify(later.filter((e) => e.type === EventType.FullSnapshot)),
+    ).not.toContain('.ext-edit');
+    expect(JSON.stringify(later.filter(isRuleEdit))).toContain('.ext-edit');
     await page.close();
   });
 });

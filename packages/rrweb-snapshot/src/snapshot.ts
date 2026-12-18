@@ -1297,19 +1297,17 @@ function serializeChildList(
   const parent = shadow ? dom.shadowRoot(n as Element) : n;
   if (!parent) return;
   const { slice } = options;
-  const children = Array.from(dom.childNodes(parent));
   const out = (serializedNode as { childNodes: serializedNodeWithId[] })
     .childNodes;
-  // Resume at the cursor. Everything before it was processed, or arrived since and is left to a mutation (`skip`).
-  // When the cursor itself moved (it is then held as added or moved) or left, scan from the start: the `seen` check
-  // makes that cheap, and it is done before the budget check so a scan always progresses.
-  let i = 0;
-  if (from && slice && !slice.skip(from)) {
-    const k = children.indexOf(from as ChildNode);
-    if (k > 0) i = k;
-  }
-  for (; i < children.length; i++) {
-    const childN = children[i];
+  // Walk the live siblings (nothing changes them while this call runs), from the cursor when it is still a child of
+  // this parent that is not left to a mutation: everything before it was processed, or arrived since and is left to a
+  // mutation (`skip`). Otherwise from the first child: the `seen` check makes that cheap, and it comes before the
+  // budget check, so every walk progresses. Nothing copies or searches the child list.
+  let childN: Node | null =
+    from && slice && dom.parentNode(from) === parent && !slice.skip(from)
+      ? from
+      : dom.firstChild(parent);
+  for (; childN; childN = dom.nextSibling(childN)) {
     if (slice) {
       if (slice.seen.has(childN) || slice.skip(childN)) continue;
       if (slice.expired()) {
@@ -1363,9 +1361,11 @@ export function hasStateSelectors(
   return selectors.some(
     (s) =>
       !!s &&
-      (s.match(/::?[a-z-]+/gi) ?? []).some(
-        (p) => !p.startsWith('::') && !DOM_PSEUDO.test(p),
-      ),
+      // a CSS escape can spell any pseudo-class (`:\68 over` is `:hover`): fail closed
+      (s.includes('\\') ||
+        (s.match(/::?[a-z-]+/gi) ?? []).some(
+          (p) => !p.startsWith('::') && !DOM_PSEUDO.test(p),
+        )),
   );
 }
 
@@ -1391,9 +1391,18 @@ export function hasNonLocalSelectors(
  *   redacted if a rule now allows more.
  * Nothing is unmasked or unblocked.
  */
+/**
+ * What a re-check may rewrite: the nodes serialized by the pass in question (`seen`), and the elements already
+ * serialized as blocked placeholders (added to as it goes).
+ */
+export type RevalidateScope = {
+  seen: { has(n: Node): boolean };
+  blocked: Set<Node>;
+};
+
 export function revalidateSerialized(
   roots: Iterable<Node>,
-  slice: SerializeSlice,
+  slice: RevalidateScope,
   options: Omit<SerializeOptions, 'slice' | 'maskCache' | 'skipChild'>,
 ) {
   const {
@@ -1565,7 +1574,9 @@ export function revalidateSerialized(
             maskInputFn,
             unmaskInputSelector,
           });
-          if (masked !== live) meta.attributes.value = masked;
+          // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
+          if (!live) delete meta.attributes.value;
+          else if (masked !== live) meta.attributes.value = masked;
         }
       }
     } else if (!serialized && isBlockedEl(n)) {
