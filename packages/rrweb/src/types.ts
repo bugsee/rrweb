@@ -41,11 +41,37 @@ import type {
   UnpackFn,
 } from '@rrweb/types';
 import type ProcessedNodeManager from './record/processed-node-manager';
+import type { MutationStormManager } from './record/mutation-storm';
+
+/**
+ * Bugsee (P9). `false` turns a part off; an object (possibly empty) turns it on, unset fields taking the defaults.
+ */
+export type MutationStormOptions = {
+  /**
+   * Replace a mutation batch by a fresh checkout (`takeFullSnapshot(true)`) when it adds or moves at least `minNodes`
+   * nodes (default 5000) and at least `ratio` (default 0.75) of the nodes the page holds once it is applied: the
+   * snapshot is then cheaper in time and bytes. At most one per `minIntervalMs` (default 5000); in between, the batch
+   * is emitted as usual.
+   */
+  snapshot?:
+    | false
+    | { ratio?: number; minNodes?: number; minIntervalMs?: number };
+  /**
+   * While more than `nodesPerSecond` nodes (default 10000) are being added, emit mutations once per `windowMs`
+   * (default 150) instead of once per observer callback.
+   */
+  coalesce?: false | { nodesPerSecond?: number; windowMs?: number };
+};
 
 export type recordOptions<T> = {
   emit?: (e: T, isCheckout?: boolean) => void;
   checkoutEveryNth?: number;
   checkoutEveryNms?: number;
+  /**
+   * Bugsee (P9): bound what a mutation storm costs the page. Off when absent; `{}` turns both parts on with defaults.
+   * See `MutationStormOptions`.
+   */
+  mutationStorm?: MutationStormOptions;
   blockClass?: blockClass;
   blockSelector?: string;
   unblockSelector?: string | null;
@@ -137,6 +163,7 @@ export type observerParam = {
   shadowDomManager: ShadowDomManager;
   canvasManager: CanvasManager;
   processedNodeManager: ProcessedNodeManager;
+  mutationStormManager: MutationStormManager;
   ignoreCSSAttributes: Set<string>;
   plugins: Array<{
     observer: (
@@ -178,6 +205,7 @@ export type MutationBufferParam = Pick<
   | 'shadowDomManager'
   | 'canvasManager'
   | 'processedNodeManager'
+  | 'mutationStormManager'
 >;
 
 export type ReplayPlugin = {

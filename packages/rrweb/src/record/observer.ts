@@ -101,6 +101,7 @@ export function initMutationObserver(
     subtree: true,
   });
   const stop = () => {
+    mutationBuffer.flushDeferred(); // a batch held back by coalescing is emitted, not lost
     observer.disconnect();
     mutationBuffers.delete(mutationBuffer);
     releaseObserverConstructor();

@@ -36,6 +36,7 @@ import { ShadowDomManager } from './shadow-dom-manager';
 import { CanvasManager } from './observers/canvas/canvas-manager';
 import { StylesheetManager } from './stylesheet-manager';
 import ProcessedNodeManager from './processed-node-manager';
+import { MutationStormManager } from './mutation-storm';
 import {
   callbackWrapper,
   registerErrorHandler,
@@ -107,6 +108,7 @@ function record<T = eventWithTime>(
     keepIframeSrcFn = () => false,
     ignoreCSSAttributes = new Set([]),
     errorHandler,
+    mutationStorm,
   } = options;
 
   registerErrorHandler(errorHandler);
@@ -320,6 +322,7 @@ function record<T = eventWithTime>(
   }
 
   const processedNodeManager = new ProcessedNodeManager();
+  const mutationStormManager = new MutationStormManager(mutationStorm);
 
   canvasManager = new CanvasManager({
     recordCanvas,
@@ -361,6 +364,7 @@ function record<T = eventWithTime>(
       canvasManager,
       keepIframeSrcFn,
       processedNodeManager,
+      mutationStormManager,
     },
     mirror,
   });
@@ -388,6 +392,8 @@ function record<T = eventWithTime>(
 
     canvasManager.lock();
     mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
+    // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
+    mutationBuffers.forEach((buf) => buf.dropStorm());
     const node = snapshot(document, {
       mirror,
       blockClass,
@@ -455,6 +461,9 @@ function record<T = eventWithTime>(
         mirror.getId(document),
       );
   };
+  mutationStormManager.bind(takeFullSnapshot, (doc) =>
+    iframeManager.isDocBlocked(doc),
+  );
 
   try {
     const handlers: listenerHandler[] = [];
@@ -588,6 +597,7 @@ function record<T = eventWithTime>(
           stylesheetManager,
           shadowDomManager,
           processedNodeManager,
+          mutationStormManager,
           canvasManager,
           ignoreCSSAttributes,
           plugins:
