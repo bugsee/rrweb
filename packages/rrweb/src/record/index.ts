@@ -71,6 +71,8 @@ type HeldEvent = {
   frame: HTMLIFrameElement | null;
   /** For a stylesheet edit: the sheet's owner, if the pass had not reached it yet. */
   owner: Node | null;
+  /** For an iframe attach: the document it serialized (a navigation since makes it stale). */
+  attachDoc: Document | null;
 };
 type SlicedPass = {
   slice: SerializeSlice;
@@ -283,6 +285,7 @@ function record<T = eventWithTime>(
         doc: emittingDoc,
         frame: iframeManager.emittingFrom,
         owner: unreachedStylesheetOwner(r, pass.slice),
+        attachDoc: attachedDocument(r),
       });
       return;
     }
@@ -776,6 +779,26 @@ function record<T = eventWithTime>(
     const owner = mirror.getNode(d.id);
     return owner && !slice.seen.has(owner) ? owner : null;
   };
+  /** P11: the document an iframe attach serialized: its iframe's document at the moment the attach is emitted. */
+  const attachedDocument = (r: eventWithoutTime): Document | null => {
+    if (r.type !== EventType.IncrementalSnapshot) return null;
+    const d = r.data as {
+      source: IncrementalSource;
+      isAttachIframe?: boolean;
+      adds?: Array<{ parentId: number }>;
+    };
+    if (d.source !== IncrementalSource.Mutation || !d.isAttachIframe)
+      return null;
+    const iframeEl = mirror.getNode(
+      d.adds?.[0]?.parentId ?? -1,
+    ) as HTMLIFrameElement | null;
+    try {
+      return iframeEl?.contentDocument ?? null;
+    } catch {
+      return null; // navigated cross-origin
+    }
+  };
+
   const capturedBySnapshot = (owner: Node | null, slice: SerializeSlice) => {
     if (!owner || !slice.seen.has(owner)) return false;
     const meta = mirror.getMeta(owner) as {
@@ -825,7 +848,7 @@ function record<T = eventWithTime>(
     attaches: boolean,
     slice: SerializeSlice,
   ) => {
-    for (const { r, isCheckout, doc, frame, owner } of held) {
+    for (const { r, isCheckout, doc, frame, owner, attachDoc } of held) {
       if (stopped) return;
       const d =
         r.type === EventType.IncrementalSnapshot
@@ -850,6 +873,10 @@ function record<T = eventWithTime>(
         if (
           !iframeEl ||
           !iframeEl.isConnected ||
+          // the iframe navigated since: the attach serialized a document that is gone (its own load attaches the
+          // new one), and the document re-checked below would not be the one in this attach
+          !attachDoc ||
+          iframeEl.contentDocument !== attachDoc ||
           iframeManager.isBlocked(iframeEl) ||
           blockedNow(adds[0].parentId)
         ) {
@@ -857,16 +884,14 @@ function record<T = eventWithTime>(
           continue;
         }
         // its document was serialized at attach, before what changed in it since: re-check all of it as it is now
-        const childDoc = iframeEl.contentDocument;
-        if (childDoc)
-          revalidateSerialized(
-            [childDoc],
-            {
-              seen: { has: (n: Node) => mirror.hasNode(n) },
-              blocked: new Set(),
-            },
-            revalidateOptions(childDoc),
-          );
+        revalidateSerialized(
+          [attachDoc],
+          {
+            seen: { has: (n: Node) => mirror.hasNode(n) },
+            blocked: new Set(),
+          },
+          revalidateOptions(attachDoc),
+        );
       } else if (d) {
         if (blockedNow(d.id as number | undefined)) continue;
         if (Array.isArray(d.positions)) {

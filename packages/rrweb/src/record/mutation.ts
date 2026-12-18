@@ -336,7 +336,8 @@ export default class MutationBuffer {
           name === 'value' &&
           ['input', 'textarea', 'select'].includes(tagName)
         ) {
-          const masked = resolveInputValue({
+          // as when captured: the input rules, then the attribute rule (`maskAttributeFn` sees the value too)
+          const resolved = resolveInputValue({
             element: el,
             type: getInputType(el),
             tagName,
@@ -345,6 +346,29 @@ export default class MutationBuffer {
             maskInputFn: this.maskInputFn,
             unmaskInputSelector: this.unmaskInputSelector,
           });
+          let masked = resolved;
+          if (this.maskAttributeFn) {
+            const viaFn = transformAttribute(
+              this.doc,
+              tagName,
+              'value',
+              resolved,
+              el,
+              this.maskAttributeFn,
+            );
+            if (
+              viaFn !==
+              transformAttribute(
+                this.doc,
+                tagName,
+                'value',
+                resolved,
+                el,
+                undefined,
+              )
+            )
+              masked = viaFn ?? ''; // redacted: an absent value is an empty one
+          }
           if (masked !== value) a.attributes[name] = masked;
           continue;
         }

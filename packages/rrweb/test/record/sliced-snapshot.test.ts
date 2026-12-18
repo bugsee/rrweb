@@ -796,6 +796,25 @@ describe('sliced full snapshot: second review round (PR #11)', () => {
     expect(JSON.stringify(events)).not.toContain('value-secret');
   });
 
+  it('re-masks a held input value through a context-sensitive maskAttributeFn', async () => {
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'value' && el.closest('.private') ? '***' : value,
+    };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML('beforeend', '<input id="v">');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    document.getElementById('v')!.setAttribute('value', 'fn-secret'); // captured clear: not private yet
+    await tick();
+    document.getElementById('s0')!.classList.add('private');
+    await untilSnapshot();
+    expect(JSON.stringify(events)).not.toContain('fn-secret');
+  });
+
   it('refuses a checkout asked for while its Meta is emitted', async () => {
     page(4, 50);
     events = [];

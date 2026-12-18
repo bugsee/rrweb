@@ -125,7 +125,11 @@ describe('sliced full snapshot (real browser)', function () {
   });
 
   // The iframe's secret is written by its own script, so it is in its document but in no attribute of the page.
-  async function withIframe(block: boolean, blockInside = false) {
+  async function withIframe(
+    block: boolean,
+    blockInside = false,
+    navigate = false,
+  ) {
     const { page, events, finish, settle } = await open(
       `<iframe id="fr" srcdoc="<p id='t'>IFRAME-OLD</p><section id='inner'></section><script>document.getElementById('inner').innerHTML = '<p>IFRAME-' + 'SECRET</p>'</script>"></iframe>${rows(
         400,
@@ -154,6 +158,16 @@ describe('sliced full snapshot (real browser)', function () {
       block,
       blockInside,
     );
+    if (navigate)
+      // the iframe navigates before the held attach is released: it serialized a document that is gone
+      await page.evaluate(async () => {
+        const fr = document.getElementById('fr') as HTMLIFrameElement;
+        const loaded = new Promise((r) =>
+          fr.addEventListener('load', r, { once: true }),
+        );
+        fr.srcdoc = '<p>NAVIGATED</p>';
+        await loaded;
+      });
     await settle();
     await finish();
     return { page, events };
@@ -226,6 +240,12 @@ describe('sliced full snapshot (real browser)', function () {
       JSON.stringify(later.filter((e) => e.type === EventType.FullSnapshot)),
     ).not.toContain('.ext-edit');
     expect(JSON.stringify(later.filter(isRuleEdit))).toContain('.ext-edit');
+    await page.close();
+  });
+
+  it('drops a held iframe attach whose iframe navigated before release', async () => {
+    const { page, events } = await withIframe(false, true, true);
+    expect(JSON.stringify(events)).not.toContain('IFRAME-SECRET');
     await page.close();
   });
 });
