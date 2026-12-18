@@ -1002,8 +1002,8 @@ describe('hidden inputs are masked by maskAllInputs', () => {
     const mirror = new Mirror();
     snapshot(document, { mirror, maskAllInputs: { hidden: true } });
     expect(
-      (mirror.getMeta(el) as { attributes: Record<string, unknown> })
-        .attributes.value,
+      (mirror.getMeta(el) as { attributes: Record<string, unknown> }).attributes
+        .value,
     ).toBe('***');
   });
 });
