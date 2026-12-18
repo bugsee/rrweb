@@ -12,7 +12,7 @@ import {
   getWindowScroll,
   getWindowHeight,
   getWindowWidth,
-  isBlocked,
+  isBlockedForRecord,
   legacy_isTouchEvent,
   StyleSheetMirror,
   nowTimestamp,
@@ -201,6 +201,7 @@ function initMouseInteractionObserver({
   mirror,
   blockClass,
   blockSelector,
+  unblockSelector,
   sampling,
 }: observerParam): listenerHandler {
   if (sampling.mouseInteraction === false) {
@@ -219,7 +220,15 @@ function initMouseInteractionObserver({
   const getHandler = (eventKey: keyof typeof MouseInteractions) => {
     return (event: MouseEvent | TouchEvent | PointerEvent) => {
       const target = getEventTarget(event) as Node;
-      if (isBlocked(target, blockClass, blockSelector, true)) {
+      if (
+        isBlockedForRecord(
+          target,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+          true,
+        )
+      ) {
         return;
       }
       let pointerType: PointerTypes | null = null;
@@ -327,10 +336,17 @@ export function initScrollObserver({
   mirror,
   blockClass,
   blockSelector,
+  unblockSelector,
   sampling,
 }: Pick<
   observerParam,
-  'scrollCb' | 'doc' | 'mirror' | 'blockClass' | 'blockSelector' | 'sampling'
+  | 'scrollCb'
+  | 'doc'
+  | 'mirror'
+  | 'blockClass'
+  | 'blockSelector'
+  | 'unblockSelector'
+  | 'sampling'
 >): listenerHandler {
   const updatePosition = callbackWrapper(
     throttle<UIEvent>(
@@ -338,7 +354,13 @@ export function initScrollObserver({
         const target = getEventTarget(evt);
         if (
           !target ||
-          isBlocked(target as Node, blockClass, blockSelector, true)
+          isBlockedForRecord(
+            target as Node,
+            blockClass,
+            blockSelector,
+            unblockSelector,
+            true,
+          )
         ) {
           return;
         }
@@ -398,6 +420,7 @@ function initInputObserver({
   mirror,
   blockClass,
   blockSelector,
+  unblockSelector,
   ignoreClass,
   ignoreSelector,
   maskInputOptions,
@@ -422,7 +445,13 @@ function initInputObserver({
       !target ||
       !tagName ||
       INPUT_TAGS.indexOf(tagName) < 0 ||
-      isBlocked(target as Node, blockClass, blockSelector, true)
+      isBlockedForRecord(
+        target as Node,
+        blockClass,
+        blockSelector,
+        unblockSelector,
+        true,
+      )
     ) {
       return;
     }
@@ -1034,6 +1063,7 @@ function initMediaInteractionObserver({
   mediaInteractionCb,
   blockClass,
   blockSelector,
+  unblockSelector,
   mirror,
   sampling,
   doc,
@@ -1046,7 +1076,13 @@ function initMediaInteractionObserver({
           !target ||
           // nodeName, not instanceof: a media element inside an iframe belongs to another realm
           !['AUDIO', 'VIDEO'].includes((target as Node).nodeName) ||
-          isBlocked(target as Node, blockClass, blockSelector, true)
+          isBlockedForRecord(
+            target as Node,
+            blockClass,
+            blockSelector,
+            unblockSelector,
+            true,
+          )
         ) {
           return;
         }
@@ -1139,7 +1175,14 @@ function initFontObserver({ fontCb, doc }: observerParam): listenerHandler {
 }
 
 function initSelectionObserver(param: observerParam): listenerHandler {
-  const { doc, mirror, blockClass, blockSelector, selectionCb } = param;
+  const {
+    doc,
+    mirror,
+    blockClass,
+    blockSelector,
+    unblockSelector,
+    selectionCb,
+  } = param;
   let collapsed = true;
 
   const updateSelection = callbackWrapper(() => {
@@ -1158,8 +1201,20 @@ function initSelectionObserver(param: observerParam): listenerHandler {
       const { startContainer, startOffset, endContainer, endOffset } = range;
 
       const blocked =
-        isBlocked(startContainer, blockClass, blockSelector, true) ||
-        isBlocked(endContainer, blockClass, blockSelector, true);
+        isBlockedForRecord(
+          startContainer,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+          true,
+        ) ||
+        isBlockedForRecord(
+          endContainer,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+          true,
+        );
 
       if (blocked) continue;
 
