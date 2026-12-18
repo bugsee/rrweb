@@ -230,32 +230,65 @@ export function _isBlockedElement(
   blockSelector: string | null,
   unblockSelector: string | null = null,
 ): boolean {
+  // Unblock wins: an element explicitly opted back in is never blocked. It is tested only for an element that IS
+  // blocked (one selector check per element instead of two); every answer, the exceptional ones included, is the
+  // same as testing unblock first:
+  //  - a block check that throws (invalid block selector): not blocked if unblock matches, blocked otherwise;
+  //  - an unblock selector that throws: blocked (fail closed), for every element, blocked or not.
+  let blocked: boolean;
   try {
-    // Unblock wins: an element explicitly opted back in is never blocked.
-    if (unblockSelector && element.matches(unblockSelector)) {
-      return false;
-    }
-    if (typeof blockClass === 'string') {
-      if (element.classList.contains(blockClass)) {
-        return true;
-      }
-    } else {
-      for (let eIndex = element.classList.length; eIndex--; ) {
-        const className = element.classList[eIndex];
-        if (blockClass.test(className)) {
-          return true;
-        }
-      }
-    }
-    if (blockSelector) {
-      return element.matches(blockSelector);
-    }
+    blocked = elementMatchesBlock(element, blockClass, blockSelector);
   } catch (e) {
-    // Fail closed: a selector that throws (invalid syntax) must never turn into "not blocked".
+    try {
+      return !(unblockSelector && element.matches(unblockSelector));
+    } catch (e2) {
+      return true;
+    }
+  }
+  if (!unblockSelector) return blocked;
+  if (!blocked) return !unblockSelectorIsValid(element, unblockSelector);
+  try {
+    return !element.matches(unblockSelector);
+  } catch (e) {
     return true;
   }
+}
 
-  return false;
+function elementMatchesBlock(
+  element: HTMLElement,
+  blockClass: string | RegExp,
+  blockSelector: string | null,
+): boolean {
+  if (typeof blockClass === 'string') {
+    if (element.classList.contains(blockClass)) {
+      return true;
+    }
+  } else {
+    for (let eIndex = element.classList.length; eIndex--; ) {
+      const className = element.classList[eIndex];
+      if (blockClass.test(className)) {
+        return true;
+      }
+    }
+  }
+  return blockSelector ? element.matches(blockSelector) : false;
+}
+
+/** Whether `matches(selector)` throws is a property of the selector string alone, so it is checked once. */
+const unblockSelectorValidity = new Map<string, boolean>();
+function unblockSelectorIsValid(element: Element, selector: string): boolean {
+  let valid = unblockSelectorValidity.get(selector);
+  if (valid === undefined) {
+    try {
+      element.matches(selector);
+      valid = true;
+    } catch (e) {
+      valid = false;
+    }
+    if (unblockSelectorValidity.size > 64) unblockSelectorValidity.clear();
+    unblockSelectorValidity.set(selector, valid);
+  }
+  return valid;
 }
 
 /**
@@ -384,6 +417,118 @@ export function createMatchPredicate(
 }
 
 /**
+ * Mask decisions of ONE serialization pass (one full snapshot, or one mutation emit). Within a pass the DOM cannot
+ * change (it is synchronous), so an element's mask state is computed once and reused by every text node under it.
+ * A cache must never outlive its pass: create a new one per pass with {@link createMaskCache}.
+ */
+export type MaskCache = {
+  /** per element: whether text directly inside it is masked */
+  states: WeakMap<Node, boolean>;
+  isMask?: (node: Node) => boolean;
+  isUnmask?: (node: Node) => boolean;
+};
+
+export function createMaskCache(): MaskCache {
+  return { states: new WeakMap() };
+}
+
+/** A shadow root on the way up: the mask and unmask walks treat the boundary differently, so the full walk decides. */
+const MASK_STATE_FALLBACK = 2;
+
+/**
+ * The mask state of an ELEMENT by inheritance, equal to {@link needMaskingText}'s nearest-ancestor-wins answer for a
+ * text node directly inside it: the element's own mark wins (a mask mark beats an unmask mark at the same element,
+ * as `maskDistance <= unmaskDistance` does at distance 0), otherwise its parent element's state, and at the top of
+ * the tree `maskAllText`. Iterative (no recursion depth limit on deep DOMs); every element on the walked path is
+ * cached.
+ */
+function elementMaskState(
+  start: Node,
+  isMask: (node: Node) => boolean,
+  isUnmask: (node: Node) => boolean,
+  maskAllText: boolean,
+  states: WeakMap<Node, boolean>,
+): boolean | typeof MASK_STATE_FALLBACK {
+  const path: Node[] = [];
+  let state: boolean | undefined;
+  let el: Node | null = start;
+  while (el) {
+    const hit = states.get(el);
+    if (hit !== undefined) {
+      state = hit;
+      break;
+    }
+    if (isMask(el)) {
+      state = true;
+    } else if (isUnmask(el)) {
+      state = false;
+    }
+    path.push(el);
+    if (state !== undefined) break;
+    const parent: Node | null = dom.parentNode(el);
+    if (parent && isShadowRoot(parent)) return MASK_STATE_FALLBACK;
+    if (!parent || parent.nodeType !== parent.ELEMENT_NODE) {
+      state = maskAllText;
+      break;
+    }
+    el = parent;
+  }
+  const result = state === undefined ? maskAllText : state;
+  for (const node of path) states.set(node, result);
+  return result;
+}
+
+/**
+ * {@link needMaskingText} for a TEXT node, answered from the pass cache: O(1) amortized instead of one ancestor walk
+ * (with a selector check per ancestor) per node. Anything the cache cannot answer exactly (a node that is not a text
+ * node with an element parent, or a shadow root on the way up) goes to the full walk. Fails like the full walk: a
+ * throw answers `maskAllText`.
+ */
+export function needMaskingTextCached(
+  node: Node,
+  maskTextClass: string | RegExp,
+  maskTextSelector: string | null,
+  unmaskTextClass: string | RegExp | null,
+  unmaskTextSelector: string | null,
+  maskAllText: boolean,
+  cache: MaskCache | undefined,
+): boolean {
+  if (cache && node.nodeType === node.TEXT_NODE) {
+    const parent = dom.parentNode(node);
+    if (parent && parent.nodeType === parent.ELEMENT_NODE) {
+      try {
+        const isMask = (cache.isMask ||= createMatchPredicate(
+          maskTextClass,
+          maskTextSelector,
+        ));
+        const isUnmask = (cache.isUnmask ||= createMatchPredicate(
+          unmaskTextClass,
+          unmaskTextSelector,
+        ));
+        const state = elementMaskState(
+          parent,
+          isMask,
+          isUnmask,
+          maskAllText,
+          cache.states,
+        );
+        if (state !== MASK_STATE_FALLBACK) return state;
+      } catch (e) {
+        return !!maskAllText;
+      }
+    }
+  }
+  return needMaskingText(
+    node,
+    maskTextClass,
+    maskTextSelector,
+    unmaskTextClass,
+    unmaskTextSelector,
+    maskAllText,
+  );
+}
+
+/**
  * Decide whether a node's text must be masked, resolving mask vs unmask by NEAREST ancestor (so a closer
  * `unmask` ancestor overrides a farther `mask`, and vice-versa). With `maskAllText`, text is masked by
  * default unless a nearer-or-equal unmask ancestor is found.
@@ -398,9 +543,7 @@ export function needMaskingText(
 ): boolean {
   try {
     let el: Node | null =
-      node.nodeType === node.ELEMENT_NODE
-        ? node
-        : dom.parentElement(node);
+      node.nodeType === node.ELEMENT_NODE ? node : dom.parentElement(node);
     if (el === null) {
       // A text node placed directly in a shadow root has no parent ELEMENT: walk from the ShadowRoot
       // itself, which the mask walk steps through to the host and the unmask walk stops at.
@@ -957,7 +1100,9 @@ function serializeElementNode(
 
   let isCustomElement: true | undefined;
   try {
-    if (customElements.get(tagName)) isCustomElement = true;
+    // a valid custom element name always contains a hyphen; the registry lookup is skipped for the rest
+    if (tagName.indexOf('-') !== -1 && customElements.get(tagName))
+      isCustomElement = true;
   } catch (e) {
     // In case old browsers don't support customElements
   }
@@ -1140,6 +1285,8 @@ export function serializeNodeWithId(
     ) => unknown;
     stylesheetLoadTimeout?: number;
     cssCaptured?: boolean;
+    /** The mask decisions of the current pass (see {@link MaskCache}); without one every text node walks its ancestors. */
+    maskCache?: MaskCache;
   },
 ): serializedNodeWithId | null {
   const {
@@ -1172,19 +1319,24 @@ export function serializeNodeWithId(
     keepIframeSrcFn = () => false,
     newlyAddedElement = false,
     cssCaptured = false,
+    maskCache,
   } = options;
   let { preserveWhiteSpace = true } = options;
 
-  // Per-node mask decision (nearest mask-vs-unmask ancestor wins), so a `.unmask` subtree can opt out even
-  // under `maskAllText`. Evaluated per node rather than inherited so unmask overrides are honoured.
-  const needsMask = needMaskingText(
-    n,
-    maskTextClass,
-    maskTextSelector,
-    unmaskTextClass,
-    unmaskTextSelector,
-    maskAllText,
-  );
+  // Mask decision (nearest mask-vs-unmask ancestor wins), so a `.unmask` subtree can opt out even under
+  // `maskAllText`. Only a TEXT node consumes it (serializeTextNode); for anything else it is not computed. Answered
+  // from the pass cache when there is one.
+  const needsMask =
+    n.nodeType === n.TEXT_NODE &&
+    needMaskingTextCached(
+      n,
+      maskTextClass,
+      maskTextSelector,
+      unmaskTextClass,
+      unmaskTextSelector,
+      maskAllText,
+      maskCache,
+    );
 
   const _serializedNode = serializeNode(n, {
     doc,
@@ -1245,8 +1397,10 @@ export function serializeNodeWithId(
   if (serializedNode.type === NodeType.Element) {
     isBlockedNode = Boolean(serializedNode.needBlock);
     recordChild = recordChild && !isBlockedNode;
-    // this property was not needed in replay side
-    delete serializedNode.needBlock;
+    // this property was not needed in replay side. Set to undefined, not deleted: JSON drops an undefined value
+    // (same output), while `delete` turned every element object into a slow dictionary, which also made every later
+    // JSON.stringify of the event ~30 % slower.
+    serializedNode.needBlock = undefined;
     const shadowRootEl = dom.shadowRoot(n);
     if (shadowRootEl && isNativeShadowDom(shadowRootEl))
       serializedNode.isShadowHost = true;
@@ -1294,6 +1448,7 @@ export function serializeNodeWithId(
       stylesheetLoadTimeout,
       keepIframeSrcFn,
       cssCaptured: false,
+      maskCache,
     };
 
     if (
@@ -1387,6 +1542,8 @@ export function serializeNodeWithId(
             onStylesheetLoad,
             stylesheetLoadTimeout,
             keepIframeSrcFn,
+            // a later task than the pass that scheduled it: its own cache
+            maskCache: createMaskCache(),
           });
 
           if (serializedIframeNode) {
@@ -1444,6 +1601,8 @@ export function serializeNodeWithId(
             onStylesheetLoad,
             stylesheetLoadTimeout,
             keepIframeSrcFn,
+            // a later task than the pass that scheduled it: its own cache
+            maskCache: createMaskCache(),
           });
 
           if (serializedLinkNode) {
@@ -1584,6 +1743,7 @@ function snapshot(
     stylesheetLoadTimeout,
     keepIframeSrcFn,
     newlyAddedElement: false,
+    maskCache: createMaskCache(),
   });
 }
 
