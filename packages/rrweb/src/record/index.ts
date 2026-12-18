@@ -7,6 +7,11 @@ import {
   resumeSerializeSlice,
   revalidateSerialized,
   hasNonLocalSelectors,
+  hasStateSelectors,
+  resolveInputValue,
+  getInputType,
+  toLowerCase,
+  type SerializeSlice,
 } from 'rrweb-snapshot';
 import {
   initObservers,
@@ -24,6 +29,7 @@ import {
   isSerializedStylesheet,
   isIframeBlocked,
   nowTimestamp,
+  isBlockedForRecord,
 } from '../utils';
 import type { recordOptions } from '../types';
 import {
@@ -55,6 +61,20 @@ import dom from '@rrweb/utils';
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
 
 let takeFullSnapshot!: (isCheckout?: boolean) => void;
+// P11: an event held while a sliced snapshot is in progress, with the iframe document whose observers emitted it
+type HeldEvent = {
+  r: eventWithoutTime;
+  isCheckout?: boolean;
+  doc: Document | null;
+};
+type SlicedPass = {
+  slice: SerializeSlice;
+  /** Events are held from the pass's Meta until its FullSnapshot is emitted. */
+  holding: boolean;
+  held: HeldEvent[];
+  complete: () => void;
+};
+
 // P11: completes a time-sliced snapshot in progress at once (recording stops)
 let completeSlicedSnapshot: () => void = () => undefined;
 
@@ -68,9 +88,15 @@ function yieldToPage(fn: () => void) {
     globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } }
   ).scheduler;
   if (scheduler && typeof scheduler.yield === 'function') {
-    void scheduler.yield().then(fn);
+    // `scheduler.yield()` inherits the abort signal of a `postTask` callback the pass started in: if it rejects,
+    // continue by the next means (a failure of `fn` itself is not a rejection of the yield, and is not retried)
+    scheduler.yield().then(fn, () => yieldByMessage(fn));
     return;
   }
+  yieldByMessage(fn);
+}
+
+function yieldByMessage(fn: () => void) {
   if (typeof MessageChannel !== 'undefined') {
     const channel = new MessageChannel();
     channel.port1.onmessage = () => {
@@ -229,14 +255,18 @@ function record<T = eventWithTime>(
     }
     return e as unknown as T;
   };
-  // P11: the time-sliced snapshot in progress, and the events held back until it is emitted
-  let sliced: { complete: () => void } | null = null;
-  const heldBack: Array<[eventWithoutTime, boolean | undefined]> = [];
+  // P11: the time-sliced snapshot in progress. It refuses checkouts from its start until it has fully settled
+  // (FullSnapshot emitted, buffers unlocked, held events delivered), so no other pass ever owns the buffers meanwhile.
+  let pass: SlicedPass | null = null;
+  let stopping = false;
+  // the iframe document whose observers are emitting right now (see `gate`), so a held event can be re-gated
+  let emittingDoc: Document | null = null;
 
   wrappedEmit = (r: eventWithoutTime, isCheckout?: boolean) => {
-    if (sliced) {
-      // nothing may come between the snapshot's Meta and its FullSnapshot; re-stamped when released
-      heldBack.push([r, isCheckout]);
+    if (pass && pass.holding) {
+      // nothing may come between the snapshot's Meta and its FullSnapshot; re-checked and re-stamped when released
+      if (!capturedBySnapshot(r, pass.slice))
+        pass.held.push({ r, isCheckout, doc: emittingDoc });
       return;
     }
     const e = r as eventWithTime;
@@ -422,6 +452,13 @@ function record<T = eventWithTime>(
     unblockSelector,
     unmaskInputSelector,
   ]);
+  const stateSelectors = hasStateSelectors([
+    maskTextSelector,
+    unmaskTextSelector,
+    blockSelector,
+    unblockSelector,
+    unmaskInputSelector,
+  ]);
   const sliceBudgetMs = sliceSnapshot ? sliceSnapshot.budgetMs ?? 30 : 0;
   const sliceMaxMs = sliceSnapshot ? sliceSnapshot.maxDurationMs ?? 2000 : 0;
   const clock = () =>
@@ -431,8 +468,8 @@ function record<T = eventWithTime>(
     if (!recordDOM) {
       return;
     }
-    // one at a time: the snapshot in progress is at least as recent as what asked for another
-    if (sliced) return;
+    // one at a time: the snapshot in progress is at least as recent as what asked for another; none while stopping
+    if (pass || stopping) return;
     wrappedEmit(
       {
         type: EventType.Meta,
@@ -455,106 +492,166 @@ function record<T = eventWithTime>(
     // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
     mutationBuffers.forEach((buf) => buf.dropStorm());
 
+    const snapshotOptions = (
+      slice?: SerializeSlice,
+    ): NonNullable<Parameters<typeof snapshot>[1]> => ({
+      mirror,
+      blockClass,
+      blockSelector,
+      unblockSelector,
+      unmaskInputSelector,
+      maskTextClass,
+      maskTextSelector,
+      unmaskTextClass,
+      unmaskTextSelector,
+      maskAllText,
+      inlineStylesheet,
+      maskAllInputs: maskInputOptions,
+      maskTextFn,
+      maskInputFn,
+      maskAttributeFn,
+      slimDOM: slimDOMOptions,
+      dataURLOptions,
+      recordCanvas,
+      inlineImages,
+      onSerialize: (n) => {
+        if (isSerializedIframe(n, mirror)) {
+          iframeManager.addIframe(n as HTMLIFrameElement);
+        }
+        if (isSerializedStylesheet(n, mirror)) {
+          stylesheetManager.trackLinkElement(n as HTMLLinkElement);
+        }
+        if (hasShadowRoot(n)) {
+          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+          shadowDomManager.addShadowRoot(dom.shadowRoot(n as Node)!, document);
+        }
+      },
+      onIframeLoad: (iframe, childSn) => {
+        // a refused (blocked) iframe is not observed in any way
+        if (iframeManager.attachIframe(iframe, childSn))
+          shadowDomManager.observeAttachShadow(iframe);
+      },
+      onStylesheetLoad: (linkEl, childSn) => {
+        stylesheetManager.attachLinkElement(linkEl, childSn);
+      },
+      keepIframeSrcFn,
+      slice,
+    });
+
+    if (!sliceSnapshot) {
+      const node = snapshot(document, snapshotOptions());
+      if (!node) {
+        return console.warn('Failed to snapshot the document');
+      }
+      wrappedEmit(
+        {
+          type: EventType.FullSnapshot,
+          data: {
+            node,
+            initialOffset: getWindowScroll(window),
+          },
+        },
+        isCheckout,
+      );
+      canvasManager.unlock();
+      mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
+
+      // Some old browsers don't support adoptedStyleSheets.
+      if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)
+        stylesheetManager.adoptStyleSheets(
+          document.adoptedStyleSheets,
+          mirror.getId(document),
+        );
+      return;
+    }
+
     // P11: the pass stops when the slice's budget is spent (checked every 64 nodes; sticky, so every level of the
     // recursion stops), unless it must complete now
     let completeNow = false;
     let over = false;
     let calls = 0;
-    let deadline = 0;
-    const slice = sliceSnapshot
-      ? createSerializeSlice(
-          () => {
-            if (completeNow) return false;
-            if (over) return true;
-            if ((++calls & 63) === 0 && clock() >= deadline) over = true;
-            return over;
-          },
-          (n) => {
-            for (const buf of mutationBuffers)
-              if (buf.holdsAdded(n)) return true;
-            return false;
-          },
-        )
-      : undefined;
-    if (slice) {
-      setNewBuffersLocked(true);
-      deadline = clock() + sliceBudgetMs;
-    }
-    const started = clock();
-    let node: ReturnType<typeof snapshot>;
-    try {
-      node = snapshot(document, {
-        mirror,
-        blockClass,
-        blockSelector,
-        unblockSelector,
-        unmaskInputSelector,
-        maskTextClass,
-        maskTextSelector,
-        unmaskTextClass,
-        unmaskTextSelector,
-        maskAllText,
-        inlineStylesheet,
-        maskAllInputs: maskInputOptions,
-        maskTextFn,
-        maskInputFn,
-        maskAttributeFn,
-        slimDOM: slimDOMOptions,
-        dataURLOptions,
-        recordCanvas,
-        inlineImages,
-        onSerialize: (n) => {
-          if (isSerializedIframe(n, mirror)) {
-            iframeManager.addIframe(n as HTMLIFrameElement);
-          }
-          if (isSerializedStylesheet(n, mirror)) {
-            stylesheetManager.trackLinkElement(n as HTMLLinkElement);
-          }
-          if (hasShadowRoot(n)) {
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            shadowDomManager.addShadowRoot(
-              dom.shadowRoot(n as Node)!,
-              document,
-            );
-          }
-        },
-        onIframeLoad: (iframe, childSn) => {
-          // a refused (blocked) iframe is not observed in any way
-          if (iframeManager.attachIframe(iframe, childSn))
-            shadowDomManager.observeAttachShadow(iframe);
-        },
-        onStylesheetLoad: (linkEl, childSn) => {
-          stylesheetManager.attachLinkElement(linkEl, childSn);
-        },
-        keepIframeSrcFn,
-        slice,
-      });
-    } catch (e) {
-      if (slice) setNewBuffersLocked(false);
-      throw e;
-    }
-
-    const release = () => {
-      sliced = null;
-      if (slice) setNewBuffersLocked(false);
+    let deadline = clock() + sliceBudgetMs;
+    const slice = createSerializeSlice(
+      () => {
+        if (completeNow) return false;
+        if (over) return true;
+        if ((++calls & 63) === 0 && clock() >= deadline) over = true;
+        return over;
+      },
+      (n) => {
+        for (const buf of mutationBuffers) if (buf.holdsAdded(n)) return true;
+        return false;
+      },
+    );
+    let published = false;
+    let node: ReturnType<typeof snapshot> = null;
+    const state: SlicedPass = {
+      slice,
+      holding: true,
+      held: [],
+      complete: () => {
+        if (pass !== state) return;
+        completeNow = true;
+        run(() => {
+          resumeSerializeSlice(slice);
+          finish();
+        });
+      },
     };
-    const releaseHeldBack = () => {
-      for (const [r, checkout] of heldBack.splice(0)) wrappedEmit(r, checkout);
+
+    // Releases everything the pass holds, whatever happened. Each step on its own, so one failure stops no other.
+    // (Ownership is kept until `settle`: checkouts stay refused while what was held is delivered.)
+    let released = false;
+    const cleanup = () => {
+      if (released) return;
+      released = true;
+      state.holding = false;
+      state.held = [];
+      setNewBuffersLocked(false);
+      const attempt = (fn: () => void) => {
+        try {
+          fn();
+        } catch (e) {
+          console.warn(e);
+        }
+      };
+      attempt(() => canvasManager.unlock());
+      mutationBuffers.forEach((buf) => attempt(() => buf.unlock()));
+    };
+    const settle = () => {
+      cleanup();
+      if (pass === state) pass = null;
+    };
+    // A failure before the FullSnapshot is emitted leaves no baseline: whatever is held names nodes the replay never
+    // got, so it goes. The next checkout makes a baseline again.
+    const run = (fn: () => void) => {
+      try {
+        fn();
+      } catch (e) {
+        if (!published) {
+          state.held = [];
+          mutationBuffers.forEach((buf) => buf.discardPending());
+        }
+        settle();
+        throw e;
+      }
     };
 
     const finish = () => {
-      release();
-      if (slice && node) {
-        // Option (b) of #484: mask and block as of emission whatever changed while the pass ran
-        let roots: Iterable<Node> = [];
+      // changes made in the task that completes the pass (e.g. right before stop) are not delivered yet
+      mutationBuffers.forEach((buf) => buf.drainRecords());
+      if (node) {
+        // Option (b) of #484: mask and block, as of emission, whatever may have changed while the pass ran
         const targets = new Set<Node>();
         let changed = false;
         for (const buf of mutationBuffers) {
           for (const t of buf.changedTargets()) targets.add(t);
           changed = changed || buf.changedWhileLocked();
         }
-        if (nonLocalSelectors && changed) roots = [document];
-        else roots = targets;
+        const roots: Iterable<Node> =
+          stateSelectors || (nonLocalSelectors && changed)
+            ? [document]
+            : targets;
         revalidateSerialized(roots, slice, {
           doc: document,
           mirror,
@@ -574,14 +671,19 @@ function record<T = eventWithTime>(
           maskAttributeFn,
           slimDOMOptions,
         });
+        mutationBuffers.forEach((buf) => buf.remaskHeld());
       }
+      state.holding = false;
+      const held = state.held;
+      state.held = [];
       if (!node) {
-        canvasManager.unlock();
-        mutationBuffers.forEach((buf) => buf.unlock());
-        releaseHeldBack();
+        published = true; // nothing to wait for: deliver what was held, as a synchronous failure would
+        cleanup();
+        releaseHeld(held, false);
+        settle();
         return console.warn('Failed to snapshot the document');
       }
-
+      published = true;
       wrappedEmit(
         {
           type: EventType.FullSnapshot,
@@ -592,9 +694,10 @@ function record<T = eventWithTime>(
         },
         isCheckout,
       );
-      canvasManager.unlock();
-      mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
-      releaseHeldBack();
+      // an iframe attached during the pass is attached before its own buffer emits what changed in it since
+      releaseHeld(held, true);
+      cleanup(); // unlocks: the mutations held while the pass ran are emitted now
+      releaseHeld(held, false);
 
       // Some old browsers don't support adoptedStyleSheets.
       if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)
@@ -602,52 +705,129 @@ function record<T = eventWithTime>(
           document.adoptedStyleSheets,
           mirror.getId(document),
         );
+      settle();
     };
 
-    if (!slice || !node || slice.pending.length === 0) {
-      finish();
-      return;
-    }
+    pass = state;
+    setNewBuffersLocked(true);
+    const started = clock();
+    run(() => {
+      node = snapshot(document, snapshotOptions(slice));
+      if (!node || slice.pending.length === 0) finish();
+    });
+    if (pass !== state) return;
 
-    // An error mid-way must not leave the recorder holding everything back: unlock and let go.
-    const abort = () => {
-      release();
-      canvasManager.unlock();
-      mutationBuffers.forEach((buf) => buf.unlock());
-      releaseHeldBack();
-    };
-    const state = {
-      complete: () => {
-        if (sliced !== state) return;
-        completeNow = true;
-        try {
-          resumeSerializeSlice(slice);
-        } catch (e) {
-          abort();
-          throw e;
-        }
-        finish();
-      },
-    };
-    sliced = state;
     const step = callbackWrapper(() => {
-      if (sliced !== state) return; // completed meanwhile (recording stopped)
+      if (pass !== state) return; // completed meanwhile (recording stopped)
       if (clock() - started >= sliceMaxMs) return state.complete();
       over = false;
       deadline = clock() + sliceBudgetMs;
-      let done: boolean;
-      try {
-        done = resumeSerializeSlice(slice);
-      } catch (e) {
-        abort();
-        throw e;
-      }
-      if (done) finish();
-      else yieldToPage(step);
+      run(() => {
+        if (resumeSerializeSlice(slice)) finish();
+        else yieldToPage(step);
+      });
     });
     yieldToPage(step);
   };
-  completeSlicedSnapshot = () => sliced?.complete();
+  completeSlicedSnapshot = () => pass?.complete();
+
+  /**
+   * P11: whether a stylesheet edit made during a pass is in the snapshot already: the pass had not reached the
+   * sheet's owner node when the edit was made, so the owner's `_cssText` includes it. Replaying it too would apply it
+   * twice (and shift the indexes of later edits).
+   */
+  const capturedBySnapshot = (r: eventWithoutTime, slice: SerializeSlice) => {
+    if (r.type !== EventType.IncrementalSnapshot) return false;
+    const d = r.data as { source: IncrementalSource; id?: number };
+    if (
+      d.source !== IncrementalSource.StyleSheetRule &&
+      d.source !== IncrementalSource.StyleDeclaration
+    )
+      return false;
+    if (d.id === undefined || d.id === -1) return false;
+    const owner = mirror.getNode(d.id);
+    return !!owner && !slice.seen.has(owner);
+  };
+
+  // A node no longer in the mirror counts as blocked: the pass's final re-check takes the descendants of a newly blocked
+  // element out of it, and an event about such a node means nothing to a replay anyway (fail closed).
+  const blockedNow = (id: number | undefined) => {
+    if (id === undefined) return false;
+    const n = mirror.getNode(id);
+    return (
+      !n ||
+      isBlockedForRecord(n, blockClass, blockSelector, unblockSelector, true)
+    );
+  };
+
+  /**
+   * P11: deliver the events held during a pass (`attaches`: only the iframe attaches; else all the others), each
+   * checked against the page as it is now, as it would have been had it been emitted now: an event of an iframe
+   * document blocked since is dropped (the gate), an iframe attach whose iframe is blocked or gone is dropped and the
+   * iframe released, an event about a node now blocked is dropped, and an input value is masked if its rule says so
+   * now (only tightens).
+   */
+  const releaseHeld = (held: HeldEvent[], attaches: boolean) => {
+    for (const { r, isCheckout, doc } of held) {
+      const d =
+        r.type === EventType.IncrementalSnapshot
+          ? (r.data as Record<string, unknown> & { source: IncrementalSource })
+          : null;
+      const attach =
+        !!d && d.source === IncrementalSource.Mutation && !!d.isAttachIframe;
+      if (attach !== attaches) continue;
+      if (doc && iframeManager.isDocBlocked(doc)) continue;
+      if (attach) {
+        const adds = d.adds as Array<{ parentId: number }>;
+        const iframeEl = mirror.getNode(
+          adds[0]?.parentId ?? -1,
+        ) as HTMLIFrameElement | null;
+        if (
+          !iframeEl ||
+          !iframeEl.isConnected ||
+          iframeManager.isBlocked(iframeEl) ||
+          blockedNow(adds[0].parentId)
+        ) {
+          if (iframeEl) iframeManager.detachIframe(iframeEl);
+          continue;
+        }
+      } else if (d) {
+        if (blockedNow(d.id as number | undefined)) continue;
+        if (Array.isArray(d.positions)) {
+          d.positions = (d.positions as Array<{ id: number }>).filter(
+            (p) => !blockedNow(p.id),
+          );
+          if ((d.positions as unknown[]).length === 0) continue;
+        }
+        if (
+          Array.isArray(d.ranges) &&
+          (d.ranges as Array<{ start: number; end: number }>).some(
+            (x) => blockedNow(x.start) || blockedNow(x.end),
+          )
+        )
+          continue;
+        if (
+          d.source === IncrementalSource.Input &&
+          typeof d.text === 'string'
+        ) {
+          const el = mirror.getNode(d.id as number) as HTMLElement | null;
+          if (el) {
+            const masked = resolveInputValue({
+              element: el,
+              type: getInputType(el),
+              tagName: toLowerCase(el.tagName),
+              value: d.text,
+              maskInputOptions,
+              maskInputFn,
+              unmaskInputSelector,
+            });
+            if (masked !== d.text) d.text = masked;
+          }
+        }
+      }
+      wrappedEmit(r, isCheckout);
+    }
+  };
   mutationStormManager.bind(takeFullSnapshot, (doc) =>
     iframeManager.isDocBlocked(doc),
   );
@@ -663,7 +843,13 @@ function record<T = eventWithTime>(
         <A extends unknown[]>(fn: (...args: A) => void) =>
         (...args: A) => {
           if (iframeManager.isDocBlocked(doc)) return;
-          fn(...args);
+          const outer = emittingDoc;
+          emittingDoc = doc; // P11: an event held during a pass passes this gate again when it is released
+          try {
+            fn(...args);
+          } finally {
+            emittingDoc = outer;
+          }
         };
       const emit = gate(wrappedEmit);
       return callbackWrapper(initObservers)(
@@ -861,7 +1047,12 @@ function record<T = eventWithTime>(
       );
     }
     return () => {
-      completeSlicedSnapshot(); // a snapshot in progress is emitted whole before the observers go
+      stopping = true; // no checkout from here on, not even one asked for while the pass below is delivered
+      try {
+        completeSlicedSnapshot(); // a snapshot in progress is emitted whole before the observers go
+      } catch (e) {
+        console.warn(e); // the observers go all the same
+      }
       [...handlers, ...iframeObservers.values()].forEach((handler) => {
         try {
           handler();

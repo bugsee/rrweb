@@ -218,6 +218,9 @@ export default class MutationBuffer {
    * the removed subtrees, plus the new nodes.
    */
   private checkStorm() {
+    // P11: not while a sliced snapshot holds this buffer: the pass in progress reads the live DOM, and its own
+    // checkout could not be replaced by another one (the batch is emitted after it instead)
+    if (this.locked) return;
     const added = this.addedSet.size + this.movedSet.size;
     if (added < this.mutationStormManager.snapshotMinNodes) return;
     const pageAfter = Math.max(
@@ -260,6 +263,69 @@ export default class MutationBuffer {
     return Array.from(this.lockedTargets);
   }
   private lockedTargets = new Set<Node>();
+
+  /** P11: the records its observer has not delivered yet (set by `initMutationObserver`). */
+  public takeRecords: () => mutationRecord[] = () => [];
+
+  /**
+   * P11: process now the records the observer has not delivered yet (a change made in the same task as a forced
+   * completion, e.g. right before stop), so the snapshot's final re-check sees them.
+   */
+  public drainRecords() {
+    const records = this.takeRecords();
+    if (records.length) this.processMutations(records);
+  }
+
+  /**
+   * P11: drop everything held: a sliced snapshot failed before it was emitted, so held changes would name nodes the
+   * replay never got. The removed nodes leave the mirror as in a normal emit.
+   */
+  public discardPending() {
+    if (this.coalesceTimer !== null) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+    this.stormed = false;
+    for (const n of this.mapRemoves) this.mirror.removeNodeFromMap(n);
+    this.mapRemoves = [];
+    this.resetBuffer();
+  }
+
+  /**
+   * P11: the text and attribute values this buffer captured while a sliced snapshot held it were masked as the page
+   * was then. Before they are emitted, apply the page as it is now: drop those of a node now blocked (itself or by an
+   * ancestor), and mask text that needs masking now. Only tightens.
+   */
+  public remaskHeld() {
+    const blocked = (n: Node | null) =>
+      !!n &&
+      isBlockedForRecord(
+        n,
+        this.blockClass,
+        this.blockSelector,
+        this.unblockSelector,
+        true,
+      );
+    this.texts = this.texts.filter((t) => {
+      if (blocked(dom.parentNode(t.node))) return false;
+      if (
+        t.value &&
+        needMaskingText(
+          t.node,
+          this.maskTextClass,
+          this.maskTextSelector,
+          this.unmaskTextClass,
+          this.unmaskTextSelector,
+          this.maskAllText,
+        )
+      )
+        t.value = this.maskTextFn
+          ? this.maskTextFn(t.value, closestElementOfNode(t.node))
+          : t.value.replace(/[\S]/g, '*');
+      return true;
+    });
+    this.attributes = this.attributes.filter((a) => !blocked(a.node));
+  }
 
   /** P11: whether any mutation was observed while this buffer was locked, recorded or not. */
   public changedWhileLocked(): boolean {
@@ -885,7 +951,7 @@ export default class MutationBuffer {
     }
     this.callbackAdds++;
     const added = this.addedSet.size + this.movedSet.size;
-    if (added >= this.nextStormCheck) {
+    if (!this.locked && added >= this.nextStormCheck) {
       // Early storm check, before the removals of this callback are known: the page estimate ignores them, so it is
       // larger than the final one and this never fires where `checkStorm` would not. Re-checked every 1000 nodes.
       this.nextStormCheck = added + 1000;

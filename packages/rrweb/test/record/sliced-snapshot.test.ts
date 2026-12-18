@@ -6,7 +6,7 @@
 // no node may be serialized twice, nothing may come between the snapshot's Meta and FullSnapshot, and the snapshot must
 // be masked and blocked as of its EMISSION (option (b) of #484): text that is masked or blocked when the FullSnapshot is
 // emitted never appears in it, even if it was serialized before its mask or block mark appeared.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   EventType,
   IncrementalSource,
@@ -22,7 +22,24 @@ const OPTS = {
   blockSelector: '.blk',
 };
 const expected = (opts: object = OPTS) => expectedFor(opts);
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// A controllable scheduler: the recorder yields with `scheduler.yield()`, and each `tick()` lets exactly one slice run
+// (then a task, for observer callbacks), so what a test sees between slices does not depend on timing.
+const g = globalThis as unknown as { scheduler?: unknown };
+let resolvers: Array<() => void> = [];
+beforeEach(() => {
+  resolvers = [];
+  g.scheduler = {
+    yield: () => new Promise<void>((resolve) => resolvers.push(resolve)),
+  };
+});
+afterEach(() => {
+  delete g.scheduler;
+});
+const tick = async () => {
+  resolvers.shift()?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+};
 
 let events: eventWithTime[] = [];
 let stop: (() => void) | undefined;
@@ -60,13 +77,15 @@ function hiddenTokens(opts: {
   return out;
 }
 
+type Opts = {
+  maskTextClass: string;
+  maskTextSelector?: string;
+  blockSelector: string;
+} & Record<string, unknown>;
+
 function start(
   slice: { budgetMs?: number; maxDurationMs?: number } | undefined,
-  opts: {
-    maskTextClass: string;
-    maskTextSelector?: string;
-    blockSelector: string;
-  } = OPTS,
+  opts: Opts = OPTS,
 ) {
   events = [];
   hiddenAtEmission = [];
@@ -79,6 +98,18 @@ function start(
     ...opts,
     ...(slice ? { sliceSnapshot: slice } : {}),
   });
+}
+
+/**
+ * Wait until the pass has serialized `target` (default: the last text of the first section) while the snapshot is
+ * not emitted yet: a change made then is one the pass must re-apply, not one it sees when it gets there.
+ */
+async function untilSerialized(
+  target: Node = document.querySelector('#p0-49 span')!.firstChild!,
+) {
+  for (let i = 0; i < 2000 && !record.mirror.hasNode(target); i++) await tick();
+  expect(record.mirror.hasNode(target)).toBe(true);
+  expect(full()).toHaveLength(0);
 }
 
 async function untilSnapshot() {
@@ -152,8 +183,7 @@ describe('sliced full snapshot', () => {
   it('masks text whose mask mark appeared after it was serialized', async () => {
     page(4, 50);
     start({ budgetMs: 0 });
-    await tick();
-    await tick(); // some slices done: the first section is serialized
+    await untilSerialized(); // the whole first section is serialized, the snapshot is not out yet
     document.getElementById('s0')!.classList.add('mk');
     await untilSnapshot();
     expect(hiddenAtEmission.length).toBeGreaterThan(0);
@@ -164,8 +194,7 @@ describe('sliced full snapshot', () => {
   it('turns an element blocked after it was serialized into a placeholder, and records nothing under it later', async () => {
     page(4, 50);
     start({ budgetMs: 0 });
-    await tick();
-    await tick();
+    await untilSerialized(); // the whole first section is serialized, the snapshot is not out yet
     document.getElementById('s0')!.classList.add('blk');
     await untilSnapshot();
     expectNotInSnapshot(hiddenAtEmission);
@@ -180,8 +209,7 @@ describe('sliced full snapshot', () => {
     const opts = { ...OPTS, maskTextSelector: '.mk ~ p' };
     page(4, 50);
     start({ budgetMs: 0 }, opts);
-    await tick();
-    await tick();
+    await untilSerialized(); // the whole first section is serialized, the snapshot is not out yet
     document.getElementById('p0-0')!.classList.add('mk'); // masks its later siblings, already serialized
     await untilSnapshot();
     expect(hiddenAtEmission.length).toBeGreaterThan(0);
@@ -232,8 +260,7 @@ describe('sliced full snapshot', () => {
     document.getElementById('s3')!.classList.add('mk');
     document.getElementById('s2')!.classList.add('blk');
     start({ budgetMs: 0 });
-    await tick();
-    await tick(); // the first section is serialized
+    await untilSerialized(); // the whole first section is serialized, the snapshot is not out yet
     document
       .getElementById('s3')!
       .appendChild(document.getElementById('p0-0')!);
@@ -274,8 +301,7 @@ describe('sliced full snapshot', () => {
     it(`strips a serialized node moved into a blocked element inserted during the pass${label}`, async () => {
       page(4, 50);
       start({ budgetMs: 0 }, opts);
-      await tick();
-      await tick(); // the first section is serialized
+      await untilSerialized(); // the whole first section is serialized, the snapshot is not out yet
       const box = document.createElement('div');
       box.className = 'blk';
       document.getElementById('s3')!.appendChild(box);
@@ -396,4 +422,279 @@ describe('random changes while the snapshot is sliced', () => {
       expect(slices).toBeGreaterThan(15); // changes really happened between slices
     });
   }
+});
+
+describe('sliced full snapshot: review findings (PR #11)', () => {
+  const after = (type: EventType, from = 0) =>
+    events.slice(from).filter((e) => e.type === type);
+
+  it('progresses through a wide child list at any budget', async () => {
+    const items: string[] = [];
+    for (let i = 0; i < 3000; i++) items.push(`<i>${i}</i>`);
+    document.body.innerHTML = `<div id="wide">${items.join('')}</div>`;
+    start({ budgetMs: 0, maxDurationMs: 600_000 }); // the cap must not be what finishes it
+    let slices = 0;
+    while (full().length === 0 && slices < 1000) {
+      await tick();
+      slices++;
+    }
+    expect(full()).toHaveLength(1);
+    expect(slices).toBeGreaterThan(5);
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('re-checks a selector that follows browser state, with no mutation at all', async () => {
+    // `:checked` follows the property, which changes with no record (jsdom has no `:focus-within`, the same case)
+    const opts = { ...OPTS, blockSelector: '.blk, input:checked' };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML(
+        'beforeend',
+        '<input type="checkbox" id="c" value="secret-v" title="secret-t">',
+      );
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    const box = document.getElementById('c') as HTMLInputElement;
+    box.checked = true; // blocked now; no record says so
+    expect(box.hasAttribute('checked')).toBe(false);
+    await untilSnapshot();
+    expectNotInSnapshot(['secret-v', 'secret-t']);
+  });
+
+  it('keeps no attributes of an element hidden only by a blocked ancestor', async () => {
+    page(4, 50);
+    document.getElementById('p0-0')!.setAttribute('title', 'secret-title');
+    document.getElementById('s2')!.classList.add('blk');
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    document
+      .getElementById('s2')!
+      .appendChild(document.getElementById('p0-0')!);
+    await untilSnapshot();
+    expect(JSON.stringify(events)).not.toContain('secret-title');
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('never unmasks an input value whose opt-out matches only after it was serialized', async () => {
+    const opts = {
+      ...OPTS,
+      maskAllInputs: true,
+      unmaskInputSelector: '.public',
+    };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML('beforeend', '<input id="v" value="secret-value">');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    document.getElementById('v')!.classList.add('public');
+    await untilSnapshot();
+    expectNotInSnapshot(['secret-value']);
+  });
+
+  it('masks text a mutation captured during the pass if it needs masking when emitted', async () => {
+    page(4, 50);
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    const secret = tok();
+    (document.querySelector('#p0-3 span')!.firstChild as Text).data = secret; // a characterData record, captured clear
+    await tick(); // delivered to the (held) buffer
+    expect(full()).toHaveLength(0);
+    document.getElementById('s0')!.classList.add('mk');
+    await untilSnapshot();
+    expect(JSON.stringify(events)).not.toContain(secret);
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('drops a held event about a node blocked before the snapshot is emitted', async () => {
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML('beforeend', '<input id="in">');
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    const input = document.getElementById('in') as HTMLInputElement;
+    input.value = 'typed-secret';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('s0')!.classList.add('blk');
+    await untilSnapshot();
+    expect(JSON.stringify(events)).not.toContain('typed-secret');
+  });
+
+  it('does not replay a stylesheet edit the snapshot already holds', async () => {
+    page(4, 50);
+    document
+      .getElementById('s3')!
+      .insertAdjacentHTML(
+        'beforeend',
+        '<style id="st">.a { color: red; }</style>',
+      );
+    start({ budgetMs: 0 });
+    await untilSnapshot();
+    const from = events.length;
+    record.takeFullSnapshot(true); // a checkout: the style element has an id from the first snapshot
+    const sheet = (document.getElementById('st') as HTMLStyleElement).sheet!;
+    sheet.insertRule('.b { color: blue; }', 1); // before the pass reaches it
+    for (
+      let i = 0;
+      i < 2000 && after(EventType.FullSnapshot, from).length === 0;
+      i++
+    )
+      await tick();
+    await tick();
+    const later = events.slice(from);
+    expect(JSON.stringify(after(EventType.FullSnapshot, from))).toContain('.b');
+    expect(
+      later.filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          e.data.source === IncrementalSource.StyleSheetRule,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it('applies a change made in the same task as stop', async () => {
+    page(4, 50);
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    const hidden = (document.getElementById('s0')!.textContent ?? '').match(
+      /w\d+x/g,
+    )!;
+    document.getElementById('s0')!.classList.add('mk');
+    stop!(); // no observer callback ran for the class change yet
+    stop = undefined;
+    expect(full()).toHaveLength(1);
+    expectNotInSnapshot(hidden);
+  });
+
+  it('tears down on stop even if completing the pass fails, and emits nothing after', async () => {
+    let fail = false;
+    page(4, 50);
+    events = [];
+    stop = record({
+      emit: (e) => events.push(e),
+      ...OPTS,
+      maskTextFn: (t: string) => {
+        if (fail) throw new Error('mask failed');
+        return t.replace(/\S/g, '*');
+      },
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSerialized();
+    document.getElementById('s0')!.classList.add('mk'); // the re-check calls maskTextFn
+    fail = true;
+    const warn = console.warn;
+    console.warn = () => undefined;
+    try {
+      expect(() => stop!()).not.toThrow();
+    } finally {
+      console.warn = warn;
+    }
+    stop = undefined;
+    const n = events.length;
+    document.body.appendChild(document.createElement('p'));
+    await tick();
+    await tick();
+    expect(events.length).toBe(n);
+  });
+
+  it('after a failed pass, emits nothing against the unpublished baseline, and the next checkout works', async () => {
+    let fail = false;
+    page(4, 50);
+    events = [];
+    stop = record({
+      emit: (e) => events.push(e),
+      ...OPTS,
+      maskTextFn: (t: string) => {
+        if (fail) throw new Error('mask failed');
+        return t.replace(/\S/g, '*');
+      },
+      errorHandler: () => true, // the failure inside a slice task is reported here
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSerialized();
+    document.getElementById('s0')!.classList.add('mk');
+    document.getElementById('s1')!.appendChild(document.createElement('b'));
+    fail = true;
+    for (let i = 0; i < 200; i++) await tick();
+    expect(full()).toHaveLength(0);
+    expect(
+      events.filter((e) => e.type === EventType.IncrementalSnapshot),
+    ).toHaveLength(0);
+    fail = false;
+    record.takeFullSnapshot(true);
+    for (let i = 0; i < 2000 && full().length === 0; i++) await tick();
+    expect(full()).toHaveLength(1);
+  });
+
+  it('takes no checkout while a pass delivers what it held, nor after stop', async () => {
+    page(4, 50);
+    document.body.insertAdjacentHTML('afterbegin', '<input id="in">');
+    events = [];
+    stop = record({
+      emit: (e) => events.push(e),
+      ...OPTS,
+      checkoutEveryNth: 1,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    const input = document.getElementById('in') as HTMLInputElement;
+    input.value = 'x';
+    input.dispatchEvent(new Event('input', { bubbles: true })); // held: its release reaches the count
+    stop();
+    stop = undefined;
+    for (let i = 0; i < 50; i++) await tick();
+    expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(1);
+    expect(full()).toHaveLength(1);
+  });
+
+  it('defers a checkout that held events ask for until the pass has settled', async () => {
+    page(4, 50);
+    document.body.insertAdjacentHTML('afterbegin', '<input id="in">');
+    events = [];
+    stop = record({
+      emit: (e) => events.push(e),
+      ...OPTS,
+      checkoutEveryNth: 2,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    const input = document.getElementById('in') as HTMLInputElement;
+    for (const v of ['a', 'ab', 'abc']) {
+      input.value = v;
+      input.dispatchEvent(new Event('input', { bubbles: true })); // held: their release reaches the count
+    }
+    await untilSnapshot();
+    for (let i = 0; i < 5; i++) await tick();
+    expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(1); // none started while delivering
+    input.value = 'abcd';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    for (let i = 0; i < 2000 && full().length < 2; i++) await tick();
+    expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(2); // the next event takes it
+    expect(full()).toHaveLength(2);
+  });
+
+  it('continues when scheduler.yield() rejects', async () => {
+    g.scheduler = { yield: () => Promise.reject(new Error('aborted')) };
+    page(4, 50);
+    start({ budgetMs: 0 });
+    await untilSnapshot();
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('records a storm-sized batch made during a pass (emitted after it, not dropped)', async () => {
+    const opts = {
+      ...OPTS,
+      mutationStorm: { snapshot: { minNodes: 50, ratio: 0.1 } },
+    };
+    page(4, 50);
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    const extra: string[] = [];
+    for (let i = 0; i < 100; i++) extra.push(`<p><span>${tok()}</span></p>`);
+    document
+      .getElementById('s0')!
+      .insertAdjacentHTML('beforeend', extra.join(''));
+    await untilSnapshot();
+    expect(replay(events)).toBe(expected(opts));
+  });
 });

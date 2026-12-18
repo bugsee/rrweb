@@ -1276,6 +1276,8 @@ type SliceContinuation = {
   serialized: serializedNodeWithId & { childNodes: serializedNodeWithId[] };
   shadow: boolean;
   options: SerializeOptions;
+  /** The first child not processed yet: where the walk resumes, while it is still a child that is not left to a mutation. */
+  next: Node;
 };
 
 export function createSerializeSlice(
@@ -1290,6 +1292,7 @@ function serializeChildList(
   serializedNode: serializedNodeWithId,
   shadow: boolean,
   options: SerializeOptions,
+  from?: Node,
 ) {
   const parent = shadow ? dom.shadowRoot(n as Element) : n;
   if (!parent) return;
@@ -1297,18 +1300,28 @@ function serializeChildList(
   const children = Array.from(dom.childNodes(parent));
   const out = (serializedNode as { childNodes: serializedNodeWithId[] })
     .childNodes;
-  for (const childN of children) {
+  // Resume at the cursor. Everything before it was processed, or arrived since and is left to a mutation (`skip`).
+  // When the cursor itself moved (it is then held as added or moved) or left, scan from the start: the `seen` check
+  // makes that cheap, and it is done before the budget check so a scan always progresses.
+  let i = 0;
+  if (from && slice && !slice.skip(from)) {
+    const k = children.indexOf(from as ChildNode);
+    if (k > 0) i = k;
+  }
+  for (; i < children.length; i++) {
+    const childN = children[i];
     if (slice) {
+      if (slice.seen.has(childN) || slice.skip(childN)) continue;
       if (slice.expired()) {
         slice.pending.push({
           node: n,
           serialized: serializedNode as SliceContinuation['serialized'],
           shadow,
           options,
+          next: childN,
         });
         return;
       }
-      if (slice.seen.has(childN) || slice.skip(childN)) continue;
     }
     const serializedChildNode = serializeNodeWithId(childN, options);
     if (serializedChildNode) {
@@ -1329,12 +1342,33 @@ export function resumeSerializeSlice(slice: SerializeSlice): boolean {
     if (slice.expired()) return false;
     slice.pending.shift();
     if (!c.node.isConnected) continue; // removed meanwhile: the replay removes it
-    serializeChildList(c.node, c.serialized, c.shadow, c.options);
+    serializeChildList(c.node, c.serialized, c.shadow, c.options, c.next);
   }
   return true;
 }
 
 // Selectors whose match for one element can change with a change elsewhere than on it or its ancestors.
+// Pseudo-classes whose match follows the DOM alone (attributes, text, tree). Any other one (`:hover`, `:focus-within`,
+// `:checked`, `:target`, ...) follows browser state, which changes without a mutation record.
+const DOM_PSEUDO =
+  /^:(?:not|is|where|has|nth-child|nth-last-child|nth-of-type|nth-last-of-type|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty|root|scope|lang|dir)\b/i;
+
+/**
+ * Whether a selector may start or stop matching without any DOM mutation, so that what a sliced pass serialized can
+ * be stale with nothing to say so. Fails closed: any pseudo-class not known to follow the DOM alone counts.
+ */
+export function hasStateSelectors(
+  selectors: Array<string | null | undefined>,
+): boolean {
+  return selectors.some(
+    (s) =>
+      !!s &&
+      (s.match(/::?[a-z-]+/gi) ?? []).some(
+        (p) => !p.startsWith('::') && !DOM_PSEUDO.test(p),
+      ),
+  );
+}
+
 const NON_LOCAL_SELECTOR =
   /[+~]|:has\(|:(?:nth|first|last|only)-|:empty|:root|:scope/i;
 
@@ -1347,10 +1381,15 @@ export function hasNonLocalSelectors(
 
 /**
  * Bugsee (P11): re-apply masking and blocking, as the live DOM says now, to what a sliced pass serialized under each of
- * `roots` (an element whose attributes changed during the pass; the document when a change may matter anywhere). Only
- * tightens what decides privacy: an element that is now blocked becomes a placeholder (its serialized descendants leave
- * the tree and the mirror), and text that now needs masking is masked. Attributes and input values are recomputed from
- * the live element with the attribute and input masking rules. Nothing is unmasked or unblocked.
+ * `roots` (the elements whose attributes changed and the nodes inserted during the pass; the document when a change may
+ * matter anywhere, or when a selector follows browser state). Only tightens what decides privacy:
+ * - an element blocked now becomes the serializer's placeholder; one hidden now by a blocked ancestor (serialized or
+ *   not, e.g. inserted during the pass) keeps no attributes; either way its serialized descendants leave the tree and
+ *   the mirror;
+ * - text that needs masking now (or is under a blocked element) is masked;
+ * - an attribute or input value is replaced only when its masking rule redacts it now; a value redacted earlier stays
+ *   redacted if a rule now allows more.
+ * Nothing is unmasked or unblocked.
  */
 export function revalidateSerialized(
   roots: Iterable<Node>,
@@ -1399,8 +1438,11 @@ export function revalidateSerialized(
       recordCanvas: false,
       keepIframeSrcFn: () => false,
       rootId: meta.rootId,
-    }) as serializedElementNodeWithId | false;
-    if (placeholder) meta.attributes = placeholder.attributes;
+    }) as (serializedElementNodeWithId & { needBlock?: boolean }) | false;
+    // Blocked itself: the serializer's placeholder (class and size only). Hidden only by a blocked ancestor: the
+    // serializer would return its ordinary attributes, so it keeps none (fail closed).
+    meta.attributes =
+      placeholder && placeholder.needBlock ? placeholder.attributes : {};
     for (const child of meta.childNodes) {
       const node = mirror.getNode(child.id);
       if (node) mirror.removeNodeFromMap(node);
@@ -1491,7 +1533,10 @@ export function revalidateSerialized(
             ['input', 'textarea', 'select'].includes(tagName)
           )
             continue; // the live value, below
-          meta.attributes[attr.name] = transformAttribute(
+          // Only tightens: the live value replaces the serialized one only when redaction is required now (the
+          // masking function changes it). Otherwise the serialized value stays, even if a policy now allows more.
+          if (!maskAttributeFn) continue;
+          const masked = transformAttribute(
             doc,
             tagName,
             name,
@@ -1499,20 +1544,28 @@ export function revalidateSerialized(
             el,
             maskAttributeFn,
           );
+          if (
+            masked !==
+            transformAttribute(doc, tagName, name, attr.value, el, undefined)
+          )
+            meta.attributes[attr.name] = masked;
         }
         if (
           ['input', 'textarea', 'select'].includes(tagName) &&
           typeof meta.attributes.value === 'string'
         ) {
-          meta.attributes.value = resolveInputValue({
+          // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
+          const live = (el as HTMLInputElement).value;
+          const masked = resolveInputValue({
             element: el,
             type: getInputType(el),
             tagName,
-            value: (el as HTMLInputElement).value,
+            value: live,
             maskInputOptions,
             maskInputFn,
             unmaskInputSelector,
           });
+          if (masked !== live) meta.attributes.value = masked;
         }
       }
     } else if (!serialized && isBlockedEl(n)) {

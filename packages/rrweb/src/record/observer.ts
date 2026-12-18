@@ -27,6 +27,7 @@ import {
 } from '@rrweb/types';
 import type {
   mutationCallBack,
+  mutationRecord,
   mousemoveCallBack,
   mousePosition,
   mouseInteractionCallBack,
@@ -108,6 +109,7 @@ export function initMutationObserver(
     childList: true,
     subtree: true,
   });
+  mutationBuffer.takeRecords = () => observer.takeRecords() as mutationRecord[];
   const stop = () => {
     mutationBuffer.flushDeferred(); // a batch held back by coalescing is emitted, not lost
     observer.disconnect();
