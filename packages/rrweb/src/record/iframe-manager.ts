@@ -34,6 +34,21 @@ export class IframeManager {
     this.handleMessage(message as MessageEvent);
   private stylesheetManager: StylesheetManager;
   private recordCrossOriginIframes: boolean;
+  private isIframeBlocked: (iframeEl: HTMLIFrameElement) => boolean;
+  // The iframe element whose same-origin document is being recorded, by document.
+  private docOwners: WeakMap<Document, HTMLIFrameElement> = new WeakMap();
+  // Documents whose recording was released because their iframe became blocked. They stay gated, even if the
+  // iframe is unblocked again, until a new full snapshot attaches them again: resuming mid-stream would leave
+  // a hole (and the observers that would resume are gone).
+  private releasedDocs: WeakSet<Document> = new WeakSet();
+  // The iframes that are being recorded right now (attached, not released). Only used to react to the block
+  // state of an iframe, or of one of its containers, changing; empty (so free) when nothing is attached.
+  private attachedIframes: Set<HTMLIFrameElement> = new Set();
+  // Iframes whose release was announced with a placeholder marker. When one of them is attached again (it was
+  // unblocked and its document replaced), that attach says so, so consumers can reopen it (see attachIframe).
+  private announcedReleases: WeakSet<HTMLIFrameElement> = new WeakSet();
+  // The document being recorded: never gated, whatever frame it happens to be embedded in.
+  private rootDocument: Document;
 
   constructor(options: {
     mirror: Mirror;
@@ -41,7 +56,13 @@ export class IframeManager {
     stylesheetManager: StylesheetManager;
     recordCrossOriginIframes: boolean;
     wrappedEmit: (e: eventWithoutTime, isCheckout?: boolean) => void;
+    /** Whether an iframe element itself is blocked (a blocked iframe is never recorded). Defaults to never. */
+    isIframeBlocked?: (iframeEl: HTMLIFrameElement) => boolean;
+    /** The recorded (top) document. Defaults to the global `document`. */
+    rootDocument?: Document;
   }) {
+    this.rootDocument = options.rootDocument ?? document;
+    this.isIframeBlocked = options.isIframeBlocked ?? (() => false);
     this.mutationCb = options.mutationCb;
     this.wrappedEmit = options.wrappedEmit;
     this.stylesheetManager = options.stylesheetManager;
@@ -57,7 +78,129 @@ export class IframeManager {
     }
   }
 
+  /** The iframe element a same-origin document lives in, whether or not it was attached to the recording. */
+  private ownerOf(doc: Document): HTMLIFrameElement | undefined {
+    if (doc === this.rootDocument) return undefined;
+    const registered = this.docOwners.get(doc);
+    if (registered) return registered;
+    try {
+      const frame = doc.defaultView?.frameElement;
+      return frame && frame.nodeName === 'IFRAME'
+        ? (frame as HTMLIFrameElement)
+        : undefined;
+    } catch {
+      return undefined; // a cross-origin parent
+    }
+  }
+
+  /**
+   * Whether the iframe, or any iframe it is nested in, is blocked. Evaluated against the live DOM every time,
+   * so an iframe that became blocked after it was first recorded is caught too.
+   */
+  public isBlocked(iframeEl: HTMLIFrameElement): boolean {
+    let el: HTMLIFrameElement | undefined = iframeEl;
+    while (el) {
+      if (this.isIframeBlocked(el)) return true;
+      el = this.ownerOf(el.ownerDocument);
+    }
+    return false;
+  }
+
+  /**
+   * Whether `doc` is the document of an iframe that is (now) blocked, attached to the recording or not. If so
+   * the recording of that iframe is released here and the caller must drop whatever it was about to emit. The
+   * recorded document and documents of iframes that are not blocked are never affected.
+   */
+  public isDocBlocked(doc: Document): boolean {
+    if (this.releasedDocs.has(doc)) return true;
+    const owner = this.ownerOf(doc);
+    if (!owner || !this.isBlocked(owner)) return false;
+    this.releaseIframe(owner);
+    this.releasedDocs.add(doc);
+    return true;
+  }
+
+  /** The id of the document of the iframe `nodeId`, or of the node itself if it is a document: blocked or not. */
+  public isNodeDocBlocked(nodeId: number): boolean {
+    const node = this.mirror.getNode(nodeId);
+    if (!node) return false;
+    const doc =
+      node.nodeType === Node.DOCUMENT_NODE
+        ? (node as Document)
+        : node.ownerDocument;
+    return doc ? this.isDocBlocked(doc) : false;
+  }
+
+  /**
+   * An attribute of `target` changed and `target` is blocked or unchanged for rrweb's purposes: if it is an
+   * attached iframe that is now blocked, or contains one, stop recording those iframes at once and say so with a
+   * placeholder marker (`rr_width`/`rr_height`) on the iframe. The marker tells consumers of the stream (the SDK
+   * guard) that the iframe is blocked from now on; it does NOT change a replay: the replayer only reads
+   * `rr_width`/`rr_height` when it first builds a node, so a replay keeps showing the iframe's last pre-block
+   * content until the next full snapshot. (`Node.contains` includes the node itself.) Free when no iframe is attached.
+   */
+  public releaseBlockedIframes(target: Node) {
+    for (const iframeEl of [...this.attachedIframes]) {
+      if (!iframeEl.isConnected) {
+        this.attachedIframes.delete(iframeEl);
+      } else if (target.contains(iframeEl) && this.isBlocked(iframeEl)) {
+        this.releaseIframe(iframeEl);
+      }
+    }
+  }
+
+  /** Stops recording an attached iframe and emits the placeholder marker for it. */
+  private releaseIframe(iframeEl: HTMLIFrameElement) {
+    const wasAttached = this.attachedIframes.has(iframeEl);
+    this.detachIframe(iframeEl);
+    const id = this.mirror.getId(iframeEl);
+    if (!wasAttached || id === -1) return;
+    this.announcedReleases.add(iframeEl);
+    let size = { width: 0, height: 0 };
+    try {
+      size = iframeEl.getBoundingClientRect();
+    } catch {
+      // keep the zero size
+    }
+    this.mutationCb({
+      adds: [],
+      removes: [],
+      texts: [],
+      attributes: [
+        {
+          id,
+          attributes: {
+            rr_width: `${size.width}px`,
+            rr_height: `${size.height}px`,
+          },
+        },
+      ],
+    });
+  }
+
+  /** Stops recording an attached iframe (observers, shadow roots, window listeners, message routing). */
+  public detachIframe(iframeEl: HTMLIFrameElement) {
+    this.attachedIframes.delete(iframeEl);
+    const win = iframeEl.contentWindow;
+    let doc: Document | null = null;
+    try {
+      doc = iframeEl.contentDocument;
+    } catch {
+      // navigated to a cross-origin page
+    }
+    if (win) {
+      this.crossOriginIframeMap.delete(win);
+      const stop = this.attachedWindows.get(win);
+      if (stop) stop();
+    }
+    if (doc) {
+      this.releasedDocs.add(doc);
+      this.unloadListener?.(doc);
+    }
+  }
+
   public addIframe(iframeEl: HTMLIFrameElement) {
+    if (this.isBlocked(iframeEl)) return;
     this.iframes.set(iframeEl, true);
     if (iframeEl.contentWindow)
       this.crossOriginIframeMap.set(iframeEl.contentWindow, iframeEl);
@@ -71,10 +214,27 @@ export class IframeManager {
     this.unloadListener = cb;
   }
 
+  /**
+   * Attach the serialized document of a same-origin iframe. Returns whether the iframe was accepted: a blocked
+   * iframe (or one nested in a blocked iframe) is refused, and nothing may be observed in it.
+   */
   public attachIframe(
     iframeEl: HTMLIFrameElement,
     childSn: serializedNodeWithId,
-  ) {
+  ): boolean {
+    // Defence in depth: the snapshot already refuses to serialize a blocked iframe's document.
+    if (this.isBlocked(iframeEl)) return false;
+    // An iframe inside a document whose recording was released stays gated until a new full snapshot.
+    if (this.releasedDocs.has(iframeEl.ownerDocument)) return false;
+    // An iframe that was announced as blocked and is recorded again says so in the same mutation as the attach:
+    // the reverse of the placeholder marker (`rr_width`/`rr_height` removed). Only this path, behind both live
+    // checks above, ever sends it, so it is the recorder's word that it serializes this iframe again.
+    const unblocked = this.announcedReleases.delete(iframeEl);
+    this.attachedIframes.add(iframeEl);
+    if (iframeEl.contentDocument) {
+      this.docOwners.set(iframeEl.contentDocument, iframeEl);
+      this.releasedDocs.delete(iframeEl.contentDocument);
+    }
     this.mutationCb({
       adds: [
         {
@@ -85,7 +245,14 @@ export class IframeManager {
       ],
       removes: [],
       texts: [],
-      attributes: [],
+      attributes: unblocked
+        ? [
+            {
+              id: this.mirror.getId(iframeEl),
+              attributes: { rr_width: null, rr_height: null },
+            },
+          ]
+        : [],
       isAttachIframe: true,
     });
 
@@ -102,6 +269,7 @@ export class IframeManager {
         iframeEl.contentDocument.adoptedStyleSheets,
         this.mirror.getId(iframeEl.contentDocument),
       );
+    return true;
   }
 
   public destroy() {
@@ -158,6 +326,8 @@ export class IframeManager {
 
     const iframeEl = this.crossOriginIframeMap.get(message.source);
     if (!iframeEl) return;
+    // a blocked iframe (or one nested in a blocked iframe) can't inject events either
+    if (this.isBlocked(iframeEl)) return;
 
     const transformedEvent = this.transformCrossOriginEvent(
       iframeEl,

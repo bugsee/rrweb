@@ -3,6 +3,7 @@ import type {
   SlimDOMOptions,
   MaskTextFn,
   MaskInputFn,
+  MaskAttributeFn,
   KeepIframeSrcFn,
   ICanvas,
   DialogAttributes,
@@ -22,7 +23,7 @@ import {
   is2DCanvasBlank,
   isElement,
   isShadowRoot,
-  maskInputValue,
+  resolveInputValue,
   isNativeShadowDom,
   stringifyStylesheet,
   getInputType,
@@ -175,6 +176,8 @@ export function transformAttribute(
   tagName: Lowercase<string>,
   name: Lowercase<string>,
   value: string | null,
+  element: HTMLElement,
+  maskAttributeFn: MaskAttributeFn | undefined,
 ): string | null {
   if (!value) {
     return value;
@@ -200,6 +203,13 @@ export function transformAttribute(
     return absoluteToDoc(doc, value);
   }
 
+  // Custom attribute masking: lets a caller redact attribute values that can leak user content
+  // (e.g. placeholder / title / aria-label / value). Applied after the URL/style transforms above so
+  // links and stylesheets remain resolvable.
+  if (typeof maskAttributeFn === 'function') {
+    return maskAttributeFn(name, value, element);
+  }
+
   return value;
 }
 
@@ -218,8 +228,13 @@ export function _isBlockedElement(
   element: HTMLElement,
   blockClass: string | RegExp,
   blockSelector: string | null,
+  unblockSelector: string | null = null,
 ): boolean {
   try {
+    // Unblock wins: an element explicitly opted back in is never blocked.
+    if (unblockSelector && element.matches(unblockSelector)) {
+      return false;
+    }
     if (typeof blockClass === 'string') {
       if (element.classList.contains(blockClass)) {
         return true;
@@ -236,10 +251,46 @@ export function _isBlockedElement(
       return element.matches(blockSelector);
     }
   } catch (e) {
-    //
+    // Fail closed: a selector that throws (invalid syntax) must never turn into "not blocked".
+    return true;
   }
 
   return false;
+}
+
+/**
+ * Whether an element is blocked, or sits inside a blocked ancestor (a block class/selector match on an ancestor,
+ * the shadow-root hosts on the way up included). `unblockSelector` opts the ELEMENT ITSELF back in (as for
+ * `_isBlockedElement`) but never lifts an ancestor's block: nothing inside a blocked ancestor is recorded. Fails
+ * closed: anything that throws counts as blocked.
+ */
+export function _isBlockedInContext(
+  element: HTMLElement,
+  blockClass: string | RegExp,
+  blockSelector: string | null,
+  unblockSelector: string | null = null,
+): boolean {
+  try {
+    if (
+      _isBlockedElement(element, blockClass, blockSelector, unblockSelector)
+    ) {
+      return true;
+    }
+    let node: Node | null = dom.parentNode(element);
+    while (node) {
+      if (
+        node.nodeType === Node.ELEMENT_NODE &&
+        _isBlockedElement(node as HTMLElement, blockClass, blockSelector, null)
+      ) {
+        return true;
+      }
+      node =
+        dom.parentNode(node) ?? (isShadowRoot(node) ? dom.host(node) : null);
+    }
+    return false;
+  } catch (e) {
+    return true;
+  }
 }
 
 export function classMatchesRegex(
@@ -263,47 +314,148 @@ export function classMatchesRegex(
   return classMatchesRegex(dom.parentNode(node), regex, checkAncestors);
 }
 
+/** Does an element's own class list match a regex? (leaf check, no ancestor walk) */
+export function elementClassMatchesRegex(
+  el: HTMLElement,
+  regex: RegExp,
+): boolean {
+  for (let eIndex = el.classList.length; eIndex--; ) {
+    if (regex.test(el.classList[eIndex])) return true;
+  }
+  return false;
+}
+
+/**
+ * Distance (in ancestor hops, 0 = the node itself) from `node` up to the nearest element matching
+ * `matchPredicate`, or -1 if none within `limit`. Used to resolve mask-vs-unmask by proximity.
+ */
+export function distanceToMatch(
+  node: Node | null,
+  matchPredicate: (node: Node) => boolean,
+  limit = Infinity,
+  distance = 0,
+  crossShadow = true,
+): number {
+  if (!node) return -1;
+  // A ShadowRoot is a fragment, not an element: a MASK walk steps through it to its host so a mask mark on
+  // the host governs the shadow content too (otherwise the walk dies at the boundary and masked text
+  // leaks). An UNMASK walk must NOT cross (`crossShadow=false`): a mark on a layout wrapper above a web
+  // component would otherwise expose that component's internals, and masking fails closed.
+  if (isShadowRoot(node)) {
+    const host = crossShadow ? dom.host(node) : null;
+    return host
+      ? distanceToMatch(host, matchPredicate, limit, distance + 1, crossShadow)
+      : -1;
+  }
+  if (node.nodeType !== node.ELEMENT_NODE) return -1;
+  if (distance > limit) return -1;
+  if (matchPredicate(node)) return distance;
+  return distanceToMatch(
+    dom.parentNode(node),
+    matchPredicate,
+    limit,
+    distance + 1,
+    crossShadow,
+  );
+}
+
+/** Build a predicate that matches an element by class (string or regex) and/or a CSS selector. */
+export function createMatchPredicate(
+  className: string | RegExp | null,
+  selector: string | null,
+): (node: Node) => boolean {
+  return (node: Node) => {
+    const el = node as HTMLElement;
+    if (el === null) return false;
+    try {
+      if (className) {
+        if (typeof className === 'string') {
+          if (el.matches(`.${className}`)) return true;
+        } else if (elementClassMatchesRegex(el, className)) {
+          return true;
+        }
+      }
+      if (selector && el.matches(selector)) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  };
+}
+
+/**
+ * Decide whether a node's text must be masked, resolving mask vs unmask by NEAREST ancestor (so a closer
+ * `unmask` ancestor overrides a farther `mask`, and vice-versa). With `maskAllText`, text is masked by
+ * default unless a nearer-or-equal unmask ancestor is found.
+ */
 export function needMaskingText(
   node: Node,
   maskTextClass: string | RegExp,
   maskTextSelector: string | null,
-  checkAncestors: boolean,
+  unmaskTextClass: string | RegExp | null,
+  unmaskTextSelector: string | null,
+  maskAllText: boolean,
 ): boolean {
-  let el: Element;
-  if (isElement(node)) {
-    el = node;
-    if (!dom.childNodes(el).length) {
-      // optimisation: we can avoid any of the below checks on leaf elements
-      // as masking is applied to child text nodes only
-      return false;
-    }
-  } else if (dom.parentElement(node) === null) {
-    // should warn? maybe a text node isn't attached to a parent node yet?
-    return false;
-  } else {
-    el = dom.parentElement(node)!;
-  }
   try {
-    if (typeof maskTextClass === 'string') {
-      if (checkAncestors) {
-        if (el.closest(`.${maskTextClass}`)) return true;
-      } else {
-        if (el.classList.contains(maskTextClass)) return true;
+    let el: Node | null =
+      node.nodeType === node.ELEMENT_NODE
+        ? node
+        : dom.parentElement(node);
+    if (el === null) {
+      // A text node placed directly in a shadow root has no parent ELEMENT: walk from the ShadowRoot
+      // itself, which the mask walk steps through to the host and the unmask walk stops at.
+      const parent = dom.parentNode(node);
+      el = parent && isShadowRoot(parent) ? parent : null;
+    }
+    if (el === null) return false;
+
+    let maskDistance = -1;
+    let unmaskDistance = -1;
+
+    if (maskAllText) {
+      unmaskDistance = distanceToMatch(
+        el,
+        createMatchPredicate(unmaskTextClass, unmaskTextSelector),
+        Infinity,
+        0,
+        false,
+      );
+      if (unmaskDistance < 0) {
+        return true;
       }
+      maskDistance = distanceToMatch(
+        el,
+        createMatchPredicate(maskTextClass, maskTextSelector),
+        unmaskDistance,
+      );
     } else {
-      if (classMatchesRegex(el, maskTextClass, checkAncestors)) return true;
-    }
-    if (maskTextSelector) {
-      if (checkAncestors) {
-        if (el.closest(maskTextSelector)) return true;
-      } else {
-        if (el.matches(maskTextSelector)) return true;
+      maskDistance = distanceToMatch(
+        el,
+        createMatchPredicate(maskTextClass, maskTextSelector),
+      );
+      if (maskDistance < 0) {
+        return false;
       }
+      unmaskDistance = distanceToMatch(
+        el,
+        createMatchPredicate(unmaskTextClass, unmaskTextSelector),
+        maskDistance,
+        0,
+        false,
+      );
     }
+
+    return maskDistance >= 0
+      ? unmaskDistance >= 0
+        ? maskDistance <= unmaskDistance
+        : true
+      : unmaskDistance >= 0
+      ? false
+      : !!maskAllText;
   } catch (e) {
     //
   }
-  return false;
+  return !!maskAllText;
 }
 
 // https://stackoverflow.com/a/36155560
@@ -392,11 +544,14 @@ function serializeNode(
     mirror: Mirror;
     blockClass: string | RegExp;
     blockSelector: string | null;
+    unblockSelector?: string | null;
     needsMask: boolean;
     inlineStylesheet: boolean;
     maskInputOptions: MaskInputOptions;
     maskTextFn: MaskTextFn | undefined;
     maskInputFn: MaskInputFn | undefined;
+    maskAttributeFn: MaskAttributeFn | undefined;
+    unmaskInputSelector?: string | null;
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
@@ -413,11 +568,14 @@ function serializeNode(
     mirror,
     blockClass,
     blockSelector,
+    unblockSelector = null,
     needsMask,
     inlineStylesheet,
     maskInputOptions = {},
     maskTextFn,
     maskInputFn,
+    maskAttributeFn,
+    unmaskInputSelector = null,
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
@@ -454,9 +612,12 @@ function serializeNode(
         doc,
         blockClass,
         blockSelector,
+        unblockSelector,
         inlineStylesheet,
         maskInputOptions,
         maskInputFn,
+        maskAttributeFn,
+        unmaskInputSelector,
         dataURLOptions,
         inlineImages,
         recordCanvas,
@@ -544,9 +705,12 @@ function serializeElementNode(
     doc: Document;
     blockClass: string | RegExp;
     blockSelector: string | null;
+    unblockSelector?: string | null;
     inlineStylesheet: boolean;
     maskInputOptions: MaskInputOptions;
     maskInputFn: MaskInputFn | undefined;
+    maskAttributeFn: MaskAttributeFn | undefined;
+    unmaskInputSelector?: string | null;
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
@@ -562,9 +726,12 @@ function serializeElementNode(
     doc,
     blockClass,
     blockSelector,
+    unblockSelector = null,
     inlineStylesheet,
     maskInputOptions = {},
     maskInputFn,
+    maskAttributeFn,
+    unmaskInputSelector = null,
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
@@ -572,7 +739,12 @@ function serializeElementNode(
     newlyAddedElement = false,
     rootId,
   } = options;
-  const needBlock = _isBlockedElement(n, blockClass, blockSelector);
+  const needBlock = _isBlockedElement(
+    n,
+    blockClass,
+    blockSelector,
+    unblockSelector,
+  );
   const tagName = getValidTagName(n);
   let attributes: attributes = {};
   const len = n.attributes.length;
@@ -584,6 +756,8 @@ function serializeElementNode(
         tagName,
         toLowerCase(attr.name),
         attr.value,
+        n,
+        maskAttributeFn,
       );
     }
   }
@@ -618,21 +792,27 @@ function serializeElementNode(
   if (['input', 'textarea', 'select'].includes(tagName)) {
     const value = (n as HTMLInputElement | HTMLTextAreaElement).value;
     const checked = (n as HTMLInputElement).checked;
-    if (
+    const isValueField =
       attributes.type !== 'radio' &&
       attributes.type !== 'checkbox' &&
       attributes.type !== 'submit' &&
-      attributes.type !== 'button' &&
-      value
-    ) {
-      attributes.value = maskInputValue({
+      attributes.type !== 'button';
+    if (isValueField && value) {
+      // `unmaskInputSelector` opts an input out of value masking — never a sensitive one (resolveInputValue).
+      attributes.value = resolveInputValue({
         element: n,
         type: getInputType(n),
         tagName,
         value,
         maskInputOptions,
         maskInputFn,
+        unmaskInputSelector,
       });
+    } else if (isValueField) {
+      // The live value is empty (the user cleared the field), so the copied `value` ATTRIBUTE is the
+      // server-rendered default: it is neither what the page shows nor masked. Drop it, or a cleared
+      // field (a password included) replays its default in the clear.
+      delete attributes.value;
     } else if (checked) {
       attributes.checked = checked;
     }
@@ -928,15 +1108,20 @@ export function serializeNodeWithId(
     mirror: Mirror;
     blockClass: string | RegExp;
     blockSelector: string | null;
+    unblockSelector?: string | null;
+    unmaskInputSelector?: string | null;
     maskTextClass: string | RegExp;
     maskTextSelector: string | null;
+    unmaskTextClass?: string | RegExp | null;
+    unmaskTextSelector?: string | null;
+    maskAllText?: boolean;
     skipChild: boolean;
     inlineStylesheet: boolean;
     newlyAddedElement?: boolean;
     maskInputOptions?: MaskInputOptions;
-    needsMask?: boolean;
     maskTextFn: MaskTextFn | undefined;
     maskInputFn: MaskInputFn | undefined;
+    maskAttributeFn: MaskAttributeFn | undefined;
     slimDOMOptions: SlimDOMOptions;
     dataURLOptions?: DataURLOptions;
     keepIframeSrcFn?: KeepIframeSrcFn;
@@ -962,13 +1147,19 @@ export function serializeNodeWithId(
     mirror,
     blockClass,
     blockSelector,
+    unblockSelector,
+    unmaskInputSelector,
     maskTextClass,
     maskTextSelector,
+    unmaskTextClass = null,
+    unmaskTextSelector = null,
+    maskAllText = false,
     skipChild = false,
     inlineStylesheet = true,
     maskInputOptions = {},
     maskTextFn,
     maskInputFn,
+    maskAttributeFn,
     slimDOMOptions,
     dataURLOptions = {},
     inlineImages = false,
@@ -982,30 +1173,32 @@ export function serializeNodeWithId(
     newlyAddedElement = false,
     cssCaptured = false,
   } = options;
-  let { needsMask } = options;
   let { preserveWhiteSpace = true } = options;
 
-  if (!needsMask) {
-    // perf: if needsMask = true, children won't also need to check
-    const checkAncestors = needsMask === undefined; // if false, we've already checked ancestors
-    needsMask = needMaskingText(
-      n as Element,
-      maskTextClass,
-      maskTextSelector,
-      checkAncestors,
-    );
-  }
+  // Per-node mask decision (nearest mask-vs-unmask ancestor wins), so a `.unmask` subtree can opt out even
+  // under `maskAllText`. Evaluated per node rather than inherited so unmask overrides are honoured.
+  const needsMask = needMaskingText(
+    n,
+    maskTextClass,
+    maskTextSelector,
+    unmaskTextClass,
+    unmaskTextSelector,
+    maskAllText,
+  );
 
   const _serializedNode = serializeNode(n, {
     doc,
     mirror,
     blockClass,
     blockSelector,
+    unblockSelector,
+    unmaskInputSelector,
     needsMask,
     inlineStylesheet,
     maskInputOptions,
     maskTextFn,
     maskInputFn,
+    maskAttributeFn,
     dataURLOptions,
     inlineImages,
     recordCanvas,
@@ -1046,8 +1239,12 @@ export function serializeNodeWithId(
     onSerialize(n);
   }
   let recordChild = !skipChild;
+  // A blocked element is only a placeholder: for an iframe that includes its document, which is a child in
+  // every way that matters (it must never be serialized, attached or observed).
+  let isBlockedNode = false;
   if (serializedNode.type === NodeType.Element) {
-    recordChild = recordChild && !serializedNode.needBlock;
+    isBlockedNode = Boolean(serializedNode.needBlock);
+    recordChild = recordChild && !isBlockedNode;
     // this property was not needed in replay side
     delete serializedNode.needBlock;
     const shadowRootEl = dom.shadowRoot(n);
@@ -1072,14 +1269,19 @@ export function serializeNodeWithId(
       mirror,
       blockClass,
       blockSelector,
-      needsMask,
+      unblockSelector,
+      unmaskInputSelector,
       maskTextClass,
       maskTextSelector,
+      unmaskTextClass,
+      unmaskTextSelector,
+      maskAllText,
       skipChild,
       inlineStylesheet,
       maskInputOptions,
       maskTextFn,
       maskInputFn,
+      maskAttributeFn,
       slimDOMOptions,
       dataURLOptions,
       inlineImages,
@@ -1137,11 +1339,23 @@ export function serializeNodeWithId(
   if (
     serializedNode.type === NodeType.Element &&
     serializedNode.tagName === 'iframe' &&
-    !_isBlockedElement(n as HTMLElement, blockClass, blockSelector)
+    !isBlockedNode
   ) {
     onceIframeLoaded(
       n as HTMLIFrameElement,
       () => {
+        // The iframe may have become blocked since it was serialized (class/attribute change): re-check at the
+        // time the document is read, fail closed if the check itself throws.
+        if (
+          _isBlockedInContext(
+            n as HTMLIFrameElement,
+            blockClass,
+            blockSelector,
+            unblockSelector,
+          )
+        ) {
+          return;
+        }
         const iframeDoc = (n as HTMLIFrameElement).contentDocument;
         if (iframeDoc && onIframeLoad) {
           const serializedIframeNode = serializeNodeWithId(iframeDoc, {
@@ -1149,14 +1363,19 @@ export function serializeNodeWithId(
             mirror,
             blockClass,
             blockSelector,
-            needsMask,
+            unblockSelector,
+            unmaskInputSelector,
             maskTextClass,
             maskTextSelector,
+            unmaskTextClass,
+            unmaskTextSelector,
+            maskAllText,
             skipChild: false,
             inlineStylesheet,
             maskInputOptions,
             maskTextFn,
             maskInputFn,
+            maskAttributeFn,
             slimDOMOptions,
             dataURLOptions,
             inlineImages,
@@ -1201,14 +1420,19 @@ export function serializeNodeWithId(
             mirror,
             blockClass,
             blockSelector,
-            needsMask,
+            unblockSelector,
+            unmaskInputSelector,
             maskTextClass,
             maskTextSelector,
+            unmaskTextClass,
+            unmaskTextSelector,
+            maskAllText,
             skipChild: false,
             inlineStylesheet,
             maskInputOptions,
             maskTextFn,
             maskInputFn,
+            maskAttributeFn,
             slimDOMOptions,
             dataURLOptions,
             inlineImages,
@@ -1243,12 +1467,18 @@ function snapshot(
     mirror?: Mirror;
     blockClass?: string | RegExp;
     blockSelector?: string | null;
+    unblockSelector?: string | null;
+    unmaskInputSelector?: string | null;
     maskTextClass?: string | RegExp;
     maskTextSelector?: string | null;
+    unmaskTextClass?: string | RegExp | null;
+    unmaskTextSelector?: string | null;
+    maskAllText?: boolean;
     inlineStylesheet?: boolean;
     maskAllInputs?: boolean | MaskInputOptions;
     maskTextFn?: MaskTextFn;
     maskInputFn?: MaskInputFn;
+    maskAttributeFn?: MaskAttributeFn;
     slimDOM?: 'all' | boolean | SlimDOMOptions;
     dataURLOptions?: DataURLOptions;
     inlineImages?: boolean;
@@ -1272,14 +1502,20 @@ function snapshot(
     mirror = new Mirror(),
     blockClass = 'rr-block',
     blockSelector = null,
+    unblockSelector = null,
+    unmaskInputSelector = null,
     maskTextClass = 'rr-mask',
     maskTextSelector = null,
+    unmaskTextClass = null,
+    unmaskTextSelector = null,
+    maskAllText = false,
     inlineStylesheet = true,
     inlineImages = false,
     recordCanvas = false,
     maskAllInputs = false,
     maskTextFn,
     maskInputFn,
+    maskAttributeFn,
     slimDOM = false,
     dataURLOptions,
     preserveWhiteSpace,
@@ -1309,6 +1545,7 @@ function snapshot(
           textarea: true,
           select: true,
           password: true,
+          hidden: true,
         }
       : maskAllInputs === false
       ? {
@@ -1322,13 +1559,19 @@ function snapshot(
     mirror,
     blockClass,
     blockSelector,
+    unblockSelector,
+    unmaskInputSelector,
     maskTextClass,
     maskTextSelector,
+    unmaskTextClass,
+    unmaskTextSelector,
+    maskAllText,
     skipChild: false,
     inlineStylesheet,
     maskInputOptions,
     maskTextFn,
     maskInputFn,
+    maskAttributeFn,
     slimDOMOptions,
     dataURLOptions,
     inlineImages,

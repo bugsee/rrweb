@@ -9,6 +9,8 @@ import snapshot, {
   classMatchesRegex,
   IGNORED_NODE,
   genId,
+  _isBlockedElement,
+  _isBlockedInContext,
 } from './snapshot';
 import rebuild, {
   buildNodeWithSN,
@@ -40,4 +42,6 @@ export {
   classMatchesRegex,
   IGNORED_NODE,
   genId,
+  _isBlockedElement,
+  _isBlockedInContext,
 };

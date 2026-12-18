@@ -47,6 +47,8 @@ export type MaskInputOptions = Partial<{
   textarea: boolean;
   select: boolean;
   password: boolean;
+  // anti-forgery / CSRF tokens and other server state ride in hidden inputs
+  hidden: boolean;
 }>;
 
 export type SlimDOMOptions = Partial<{
@@ -68,6 +70,11 @@ export type SlimDOMOptions = Partial<{
 
 export type MaskTextFn = (text: string, element: HTMLElement | null) => string;
 export type MaskInputFn = (text: string, element: HTMLElement) => string;
+export type MaskAttributeFn = (
+  key: string,
+  value: string,
+  element: HTMLElement,
+) => string;
 
 export type KeepIframeSrcFn = (src: string) => boolean;
 

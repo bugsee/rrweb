@@ -6,10 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import snapshot, {
   _isBlockedElement,
+  _isBlockedInContext,
+  needMaskingText,
   ignoreAttribute,
   serializeNodeWithId,
+  transformAttribute,
 } from '../src/snapshot';
 import { elementNode, serializedNodeWithId } from '../src/types';
+import type { serializedElementNodeWithId } from '@rrweb/types';
 import { Mirror, absolutifyURLs } from '../src/utils';
 
 const serializeNode = (node: Node): serializedNodeWithId | null => {
@@ -182,6 +186,28 @@ describe('isBlockedElement()', () => {
     expect(
       subject('<div data-rr-block />', { blockSelector: '[data-rr-block]' }),
     ).toEqual(true);
+  });
+
+  it('unblock wins: an element matching unblockSelector is not blocked (overrides block class)', () => {
+    expect(
+      _isBlockedElement(
+        render('<div class="rr-block bugsee-show" />'),
+        'rr-block',
+        null,
+        '.bugsee-show',
+      ),
+    ).toBe(false);
+  });
+
+  it('still blocks when unblockSelector does not match', () => {
+    expect(
+      _isBlockedElement(
+        render('<div class="rr-block" />'),
+        'rr-block',
+        null,
+        '.bugsee-show',
+      ),
+    ).toBe(true);
   });
 });
 
@@ -424,5 +450,692 @@ describe('jsdom snapshot', () => {
     expect(sn).toMatchObject({
       type: 0,
     });
+  });
+});
+
+describe('input values in a snapshot — unmaskInputSelector', () => {
+  const valueOf = (html: string, unmaskInputSelector: string | null) => {
+    document.write(`<!DOCTYPE html><body>${html}</body>`);
+    const el = document.getElementById('f') as HTMLInputElement;
+    el.value = 'secret';
+    const sn = serializeNodeWithId(el, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'rr-block',
+      blockSelector: null,
+      unmaskInputSelector,
+      maskTextClass: 'rr-mask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskInputOptions: { text: true, password: true },
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      maskAttributeFn: undefined,
+      slimDOMOptions: {},
+    }) as { attributes: Record<string, unknown> };
+    return sn.attributes.value;
+  };
+
+  it('keeps the real value of an unmasked input', () => {
+    expect(
+      valueOf(
+        '<input id="f" type="text" class="bugsee-unmask">',
+        '.bugsee-unmask',
+      ),
+    ).toBe('secret');
+  });
+
+  it('masks an input that is not unmasked', () => {
+    expect(valueOf('<input id="f" type="text">', '.bugsee-unmask')).toBe(
+      '******',
+    );
+  });
+
+  it('never un-masks a password field, even when it matches the unmask selector', () => {
+    expect(
+      valueOf(
+        '<input id="f" type="password" class="bugsee-unmask">',
+        '.bugsee-unmask',
+      ),
+    ).toBe('******');
+  });
+});
+
+describe('needMaskingText — maskAllText + selective unmask (nearest-ancestor-wins)', () => {
+  // Build a DOM tree and return the deepest leaf element, so we can test the mask/unmask decision
+  // from the perspective of a text node's containing element.
+  function leaf(html: string): HTMLElement {
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    document.body.appendChild(root);
+    let el: Element = root;
+    while (el.firstElementChild) el = el.firstElementChild;
+    return el as HTMLElement;
+  }
+  const call = (
+    el: Node,
+    opts: {
+      maskClass?: string;
+      maskSel?: string | null;
+      unmaskClass?: string | null;
+      unmaskSel?: string | null;
+      maskAll?: boolean;
+    } = {},
+  ) =>
+    needMaskingText(
+      el,
+      opts.maskClass ?? 'rr-mask',
+      opts.maskSel ?? null,
+      opts.unmaskClass ?? null,
+      opts.unmaskSel ?? null,
+      opts.maskAll ?? false,
+    );
+
+  it('maskAllText=true masks a plain element with no unmask ancestor', () => {
+    expect(call(leaf('<p>hi</p>'), { maskAll: true })).toBe(true);
+  });
+
+  it('maskAllText=true is overridden by an unmask ancestor (selector)', () => {
+    expect(
+      call(leaf('<div class="ok"><p>hi</p></div>'), {
+        maskAll: true,
+        unmaskSel: '.ok',
+      }),
+    ).toBe(false);
+  });
+
+  it('maskAllText=false does NOT mask when nothing matches', () => {
+    expect(call(leaf('<p>hi</p>'), { maskAll: false })).toBe(false);
+  });
+
+  it('maskAllText=false masks when a mask selector matches', () => {
+    expect(
+      call(leaf('<div class="secret"><p>hi</p></div>'), { maskSel: '.secret' }),
+    ).toBe(true);
+  });
+
+  it('nearest ancestor wins: mask nearer than unmask → masked', () => {
+    // unmask is the outer ancestor, mask is nearer → masked
+    const el = leaf(
+      '<div class="unmask"><div class="mask"><p>hi</p></div></div>',
+    );
+    expect(
+      call(el, { maskSel: '.mask', unmaskSel: '.unmask', maskAll: true }),
+    ).toBe(true);
+  });
+
+  it('nearest ancestor wins: unmask nearer than mask → unmasked', () => {
+    const el = leaf(
+      '<div class="mask"><div class="unmask"><p>hi</p></div></div>',
+    );
+    expect(
+      call(el, { maskSel: '.mask', unmaskSel: '.unmask', maskAll: true }),
+    ).toBe(false);
+  });
+
+  it('honours a mask class (not just selector)', () => {
+    expect(
+      call(leaf('<div class="rr-mask"><p>hi</p></div>'), {
+        maskClass: 'rr-mask',
+      }),
+    ).toBe(true);
+  });
+});
+
+describe('attribute-value masking', () => {
+  const asterisk = (_name: string, value: string) => '*'.repeat(value.length);
+
+  describe('transformAttribute', () => {
+    it('applies maskAttributeFn to a plain attribute value', () => {
+      const el = document.createElement('input');
+      expect(
+        transformAttribute(
+          document,
+          'input',
+          'placeholder',
+          'you@host.com',
+          el,
+          asterisk,
+        ),
+      ).toBe('************');
+    });
+
+    it('passes (name, value, element) through to maskAttributeFn', () => {
+      const el = document.createElement('div');
+      const seen: Array<[string, string, Element]> = [];
+      transformAttribute(
+        document,
+        'div',
+        'title',
+        'secret',
+        el,
+        (name, value, element) => {
+          seen.push([name, value, element]);
+          return 'X';
+        },
+      );
+      expect(seen).toEqual([['title', 'secret', el]]);
+    });
+
+    it('does NOT mask URL/style attributes — the special-cases take precedence', () => {
+      const el = document.createElement('img');
+      // src is absolutified, never handed to maskAttributeFn
+      expect(
+        transformAttribute(document, 'img', 'src', '/a/b.png', el, asterisk),
+      ).not.toContain('*');
+    });
+
+    it('leaves the value unchanged when no maskAttributeFn is given (regression)', () => {
+      const el = document.createElement('div');
+      expect(
+        transformAttribute(document, 'div', 'title', 'hello', el, undefined),
+      ).toBe('hello');
+    });
+  });
+
+  it('threads maskAttributeFn through serializeNodeWithId → serialized attributes are masked', () => {
+    const el = document.createElement('input');
+    el.setAttribute('placeholder', 'you@host.com');
+    el.setAttribute('aria-label', 'Email address');
+    const sn = serializeNodeWithId(el, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'blockblock',
+      blockSelector: null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      maskAttributeFn: asterisk,
+      slimDOMOptions: {},
+    }) as serializedElementNodeWithId;
+    expect(sn.attributes.placeholder).toBe('************');
+    expect(sn.attributes['aria-label']).toBe('*************');
+  });
+});
+
+describe('_isBlockedElement() fails closed', () => {
+  const el = () => JSDOM.fragment('<div class="x" />').querySelector('div')!;
+
+  it('treats an invalid blockSelector as blocked, not as visible', () => {
+    expect(_isBlockedElement(el(), 'rr-block', ':::bad(')).toBe(true);
+  });
+
+  it('does not let an invalid unblockSelector unblock the element', () => {
+    expect(
+      _isBlockedElement(
+        JSDOM.fragment('<div class="rr-block" />').querySelector('div')!,
+        'rr-block',
+        null,
+        ':::bad(',
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('blocked iframes are never entered', () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  const serialize = (
+    iframe: HTMLIFrameElement,
+    onIframeLoad: (...args: unknown[]) => void,
+    opts: {
+      blockClass?: string;
+      blockSelector?: string | null;
+      unblockSelector?: string | null;
+    } = {},
+  ) =>
+    serializeNodeWithId(iframe, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: opts.blockClass ?? 'rr-block',
+      blockSelector: opts.blockSelector ?? null,
+      unblockSelector: opts.unblockSelector ?? null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      slimDOMOptions: {},
+      onIframeLoad,
+      iframeLoadTimeout: 10,
+    } as unknown as Parameters<typeof serializeNodeWithId>[1]) as serializedElementNodeWithId;
+
+  const makeIframe = (className = '') => {
+    const iframe = document.createElement('iframe');
+    iframe.className = className;
+    document.body.appendChild(iframe);
+    iframe.contentDocument!.body.innerHTML = '<p>SECRET</p>';
+    return iframe;
+  };
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('serializes a blocked iframe as a placeholder and never reads its document', async () => {
+    const iframe = makeIframe('rr-block');
+    let loaded = 0;
+    const sn = serialize(iframe, () => loaded++);
+    iframe.dispatchEvent(new Event('load'));
+    await tick();
+    expect(sn.childNodes).toEqual([]);
+    expect(sn.attributes).toHaveProperty('rr_width');
+    expect(JSON.stringify(sn)).not.toContain('SECRET');
+    expect(loaded).toBe(0);
+  });
+
+  it('does not even start waiting for the load of a blocked iframe', () => {
+    const iframe = makeIframe('rr-block');
+    const listen = vi.spyOn(iframe, 'addEventListener');
+    serialize(iframe, () => undefined);
+    expect(listen).not.toHaveBeenCalled();
+  });
+
+  it('control: an iframe that is not blocked waits for its load', () => {
+    const iframe = makeIframe();
+    const listen = vi.spyOn(iframe, 'addEventListener');
+    serialize(iframe, () => undefined);
+    expect(listen).toHaveBeenCalledWith('load', expect.any(Function));
+  });
+
+  it('control: an iframe that is not blocked still reports its document', async () => {
+    const iframe = makeIframe();
+    const loaded: unknown[][] = [];
+    serialize(iframe, (...args) => loaded.push(args));
+    await tick();
+    expect(loaded.length).toBeGreaterThan(0);
+    expect(JSON.stringify(loaded)).toContain('SECRET');
+  });
+
+  it('honours unblockSelector: an iframe matching it is recorded although the selector blocks every iframe', async () => {
+    const iframe = makeIframe('allowed');
+    const loaded: unknown[][] = [];
+    serialize(iframe, (...args) => loaded.push(args), {
+      blockSelector: 'iframe',
+      unblockSelector: '.allowed',
+    });
+    await tick();
+    expect(JSON.stringify(loaded)).toContain('SECRET');
+  });
+
+  it('re-checks when the document is read: an iframe blocked after it was serialized is not entered', async () => {
+    const iframe = makeIframe();
+    let loaded = 0;
+    serialize(iframe, () => loaded++);
+    iframe.className = 'rr-block'; // becomes blocked before the load listener fires
+    iframe.dispatchEvent(new Event('load'));
+    await tick();
+    expect(loaded).toBe(0);
+  });
+});
+
+describe('_isBlockedInContext()', () => {
+  const tree = (html: string) => {
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    document.body.appendChild(root);
+    return root;
+  };
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('is blocked by itself, by a blocked ancestor, or not at all', () => {
+    const root = tree(
+      '<div class="rr-block"><section><iframe id="a"></iframe></section></div><iframe id="b" class="rr-block"></iframe><iframe id="c"></iframe>',
+    );
+    const f = (id: string) => root.querySelector(`#${id}`) as HTMLElement;
+    expect(_isBlockedInContext(f('a'), 'rr-block', null)).toBe(true);
+    expect(_isBlockedInContext(f('b'), 'rr-block', null)).toBe(true);
+    expect(_isBlockedInContext(f('c'), 'rr-block', null)).toBe(false);
+  });
+
+  it('honours blockSelector on ancestors too', () => {
+    const root = tree('<div data-private><iframe id="a"></iframe></div>');
+    expect(
+      _isBlockedInContext(
+        root.querySelector('#a') as HTMLElement,
+        'rr-block',
+        '[data-private]',
+      ),
+    ).toBe(true);
+  });
+
+  it('unblockSelector opts the element itself back in, never an ancestor block', () => {
+    const root = tree(
+      '<iframe id="a" class="rr-block ok"></iframe><div class="rr-block"><iframe id="b" class="ok"></iframe></div>',
+    );
+    expect(
+      _isBlockedInContext(
+        root.querySelector('#a') as HTMLElement,
+        'rr-block',
+        null,
+        '.ok',
+      ),
+    ).toBe(false);
+    expect(
+      _isBlockedInContext(
+        root.querySelector('#b') as HTMLElement,
+        'rr-block',
+        null,
+        '.ok',
+      ),
+    ).toBe(true);
+    // an ancestor matching the unblock selector is still blocked
+    const root2 = tree(
+      '<div class="rr-block ok"><iframe id="c"></iframe></div>',
+    );
+    expect(
+      _isBlockedInContext(
+        root2.querySelector('#c') as HTMLElement,
+        'rr-block',
+        null,
+        '.ok',
+      ),
+    ).toBe(true);
+  });
+
+  it('looks through shadow roots to their hosts', () => {
+    const root = tree('<div class="rr-block" id="host"></div>');
+    const shadow = (root.querySelector('#host') as HTMLElement).attachShadow({
+      mode: 'open',
+    });
+    const inner = document.createElement('iframe');
+    shadow.appendChild(inner);
+    expect(_isBlockedInContext(inner, 'rr-block', null)).toBe(true);
+    const free = tree('<div id="h2"></div>');
+    const s2 = (free.querySelector('#h2') as HTMLElement).attachShadow({
+      mode: 'open',
+    });
+    const inner2 = document.createElement('iframe');
+    s2.appendChild(inner2);
+    expect(_isBlockedInContext(inner2, 'rr-block', null)).toBe(false);
+  });
+
+  it('fails closed when a selector throws', () => {
+    const root = tree('<div><iframe id="a"></iframe></div>');
+    expect(
+      _isBlockedInContext(
+        root.querySelector('#a') as HTMLElement,
+        'rr-block',
+        ':::bad(',
+      ),
+    ).toBe(true);
+    expect(_isBlockedInContext(null as never, 'rr-block', null)).toBe(true);
+  });
+});
+
+describe('an iframe whose container becomes blocked is not entered when its document loads', () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('serializeNodeWithId does not read the document once an ancestor is blocked', async () => {
+    const wrap = document.createElement('div');
+    const iframe = document.createElement('iframe');
+    wrap.appendChild(iframe);
+    document.body.appendChild(wrap);
+    iframe.contentDocument!.body.innerHTML = '<p>SECRET</p>';
+    let loaded = 0;
+    serializeNodeWithId(iframe, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'rr-block',
+      blockSelector: null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      slimDOMOptions: {},
+      onIframeLoad: () => loaded++,
+      iframeLoadTimeout: 10,
+    } as unknown as Parameters<typeof serializeNodeWithId>[1]);
+    wrap.className = 'rr-block'; // the container is blocked before the document is read
+    iframe.dispatchEvent(new Event('load'));
+    await tick();
+    expect(loaded).toBe(0);
+  });
+});
+
+describe('a cleared input never leaks its server-rendered default `value`', () => {
+  const serialize = (
+    html: string,
+    mutate: (el: HTMLInputElement) => void,
+    maskInputOptions: Record<string, boolean>,
+  ) => {
+    document.write(`<!DOCTYPE html><body>${html}</body>`);
+    const el = document.getElementById('f') as HTMLInputElement;
+    mutate(el);
+    return serializeNodeWithId(el, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'rr-block',
+      blockSelector: null,
+      maskTextClass: 'rr-mask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskInputOptions,
+      slimDOMOptions: {},
+    }) as { attributes: Record<string, unknown> };
+  };
+
+  it('drops the default when the user cleared a text field (masking off)', () => {
+    const sn = serialize(
+      '<input id="f" type="text" value="server-default">',
+      (el) => (el.value = ''),
+      {},
+    );
+    expect(sn.attributes.value).toBeUndefined();
+  });
+
+  it('drops the default when the user cleared a text field (masking on)', () => {
+    const sn = serialize(
+      '<input id="f" type="text" value="server-default">',
+      (el) => (el.value = ''),
+      { text: true },
+    );
+    expect(sn.attributes.value).toBeUndefined();
+  });
+
+  it('drops the default of a cleared password field', () => {
+    const sn = serialize(
+      '<input id="f" type="password" value="hunter2">',
+      (el) => (el.value = ''),
+      { password: true },
+    );
+    expect(sn.attributes.value).toBeUndefined();
+  });
+
+  it('still records (and masks) a non-empty live value', () => {
+    const sn = serialize(
+      '<input id="f" type="text" value="server-default">',
+      (el) => (el.value = 'typed'),
+      { text: true },
+    );
+    expect(sn.attributes.value).toBe('*****');
+  });
+
+  it('keeps the value attribute of a button-like input (not a text field)', () => {
+    const sn = serialize(
+      '<input id="f" type="submit" value="Send">',
+      () => undefined,
+      { text: true },
+    );
+    expect(sn.attributes.value).toBe('Send');
+  });
+});
+
+describe('hidden inputs are masked by maskAllInputs', () => {
+  const serializeHidden = (maskAllInputs: boolean) => {
+    document.write(
+      '<!DOCTYPE html><body><input id="f" type="hidden" value="csrf-token-123"></body>',
+    );
+    const el = document.getElementById('f') as HTMLInputElement;
+    const mirror = new Mirror();
+    snapshot(document, { mirror, maskAllInputs });
+    return (mirror.getMeta(el) as { attributes: Record<string, unknown> })
+      .attributes.value;
+  };
+
+  it('masks the token under maskAllInputs: true', () => {
+    expect(serializeHidden(true)).toBe('*'.repeat('csrf-token-123'.length));
+  });
+
+  it('leaves it alone under maskAllInputs: false (opt-out is honoured)', () => {
+    expect(serializeHidden(false)).toBe('csrf-token-123');
+  });
+
+  it('masks it when asked per type', () => {
+    document.write(
+      '<!DOCTYPE html><body><input id="f" type="hidden" value="tok"></body>',
+    );
+    const el = document.getElementById('f') as HTMLInputElement;
+    const mirror = new Mirror();
+    snapshot(document, { mirror, maskAllInputs: { hidden: true } });
+    expect(
+      (mirror.getMeta(el) as { attributes: Record<string, unknown> })
+        .attributes.value,
+    ).toBe('***');
+  });
+});
+
+describe('text masking crosses a shadow-host boundary', () => {
+  function inShadow(hostClass: string, build: (root: ShadowRoot) => Node) {
+    const host = document.createElement('div');
+    host.className = hostClass;
+    document.body.appendChild(host);
+    const root = host.attachShadow({ mode: 'open' });
+    return build(root);
+  }
+  const call = (
+    node: Node,
+    o: { maskSel?: string; unmaskSel?: string; maskAll?: boolean } = {},
+  ) =>
+    needMaskingText(
+      node,
+      'rr-mask',
+      o.maskSel ?? null,
+      null,
+      o.unmaskSel ?? null,
+      o.maskAll ?? false,
+    );
+
+  it('masks an element inside a shadow root whose HOST matches the mask selector', () => {
+    const p = inShadow('secret', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskSel: '.secret' })).toBe(true);
+  });
+
+  it('masks a text node placed directly in the shadow root of a masked host', () => {
+    const t = inShadow('secret', (root) =>
+      root.appendChild(document.createTextNode('hi')),
+    );
+    expect(call(t, { maskSel: '.secret' })).toBe(true);
+  });
+
+  it('masks through a mask CLASS on the host as well', () => {
+    const p = inShadow('rr-mask', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p)).toBe(true);
+  });
+
+  it('does not mask when neither host nor shadow content matches', () => {
+    const p = inShadow('plain', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskSel: '.secret' })).toBe(false);
+  });
+
+  it('fail-closed: an unmask on the HOST does not unmask shadow content under maskAllText', () => {
+    const p = inShadow('ok', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(true);
+  });
+
+  it('fail-closed: an unmask on an ANCESTOR of the host does not unmask shadow content', () => {
+    const wrapper = document.createElement('section');
+    wrapper.className = 'ok';
+    document.body.appendChild(wrapper);
+    const host = document.createElement('div');
+    wrapper.appendChild(host);
+    const p = host
+      .attachShadow({ mode: 'open' })
+      .appendChild(document.createElement('p'));
+    const t = host.shadowRoot!.appendChild(document.createTextNode('x'));
+    expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(true);
+    expect(call(t, { maskAll: true, unmaskSel: '.ok' })).toBe(true);
+  });
+
+  it('fail-closed without maskAllText: an unmask on the host does not beat a mask above it', () => {
+    const wrapper = document.createElement('section');
+    wrapper.className = 'secret';
+    document.body.appendChild(wrapper);
+    const host = document.createElement('div');
+    host.className = 'ok';
+    wrapper.appendChild(host);
+    const p = host
+      .attachShadow({ mode: 'open' })
+      .appendChild(document.createElement('p'));
+    expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(true);
+  });
+
+  it('an unmask INSIDE the shadow root still unmasks under maskAllText', () => {
+    const p = inShadow('plain', (root) => {
+      const el = document.createElement('p');
+      el.className = 'ok';
+      return root.appendChild(el);
+    });
+    expect(call(p, { maskAll: true, unmaskSel: '.ok' })).toBe(false);
+  });
+
+  it('maskAllText masks a text node placed directly in a shadow root', () => {
+    const t = inShadow('plain', (root) =>
+      root.appendChild(document.createTextNode('hi')),
+    );
+    expect(call(t, { maskAll: true })).toBe(true);
+  });
+
+  it('a direct shadow text node under an unmasked host is not masked without maskAllText', () => {
+    const t = inShadow('plain', (root) =>
+      root.appendChild(document.createTextNode('hi')),
+    );
+    expect(call(t, { maskSel: '.secret' })).toBe(false);
+  });
+
+  it('maskAllText masks shadow content with no unmask anywhere', () => {
+    const p = inShadow('plain', (root) =>
+      root.appendChild(document.createElement('p')),
+    );
+    expect(call(p, { maskAll: true })).toBe(true);
+  });
+
+  it('nearest wins across the boundary: an unmask on the shadow element beats a mask on the host', () => {
+    const p = inShadow('secret', (root) => {
+      const el = document.createElement('p');
+      el.className = 'ok';
+      return root.appendChild(el);
+    });
+    expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(false);
+  });
+
+  it('nearest wins across the boundary: a mask on the shadow element beats an unmask on the host', () => {
+    const p = inShadow('ok', (root) => {
+      const el = document.createElement('p');
+      el.className = 'secret';
+      return root.appendChild(el);
+    });
+    expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(true);
   });
 });

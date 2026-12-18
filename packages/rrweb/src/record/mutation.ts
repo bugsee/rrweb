@@ -5,7 +5,7 @@ import {
   ignoreAttribute,
   isShadowRoot,
   needMaskingText,
-  maskInputValue,
+  resolveInputValue,
   isNativeShadowDom,
   getInputType,
   toLowerCase,
@@ -74,12 +74,18 @@ export default class MutationBuffer {
   private mutationCb: observerParam['mutationCb'];
   private blockClass: observerParam['blockClass'];
   private blockSelector: observerParam['blockSelector'];
+  private unblockSelector: observerParam['unblockSelector'];
+  private unmaskInputSelector: observerParam['unmaskInputSelector'];
   private maskTextClass: observerParam['maskTextClass'];
   private maskTextSelector: observerParam['maskTextSelector'];
+  private unmaskTextClass: observerParam['unmaskTextClass'];
+  private unmaskTextSelector: observerParam['unmaskTextSelector'];
+  private maskAllText: observerParam['maskAllText'];
   private inlineStylesheet: observerParam['inlineStylesheet'];
   private maskInputOptions: observerParam['maskInputOptions'];
   private maskTextFn: observerParam['maskTextFn'];
   private maskInputFn: observerParam['maskInputFn'];
+  private maskAttributeFn: observerParam['maskAttributeFn'];
   private keepIframeSrcFn: observerParam['keepIframeSrcFn'];
   private recordCanvas: observerParam['recordCanvas'];
   private inlineImages: observerParam['inlineImages'];
@@ -100,12 +106,18 @@ export default class MutationBuffer {
         'mutationCb',
         'blockClass',
         'blockSelector',
+        'unblockSelector',
+        'unmaskInputSelector',
         'maskTextClass',
         'maskTextSelector',
+        'unmaskTextClass',
+        'unmaskTextSelector',
+        'maskAllText',
         'inlineStylesheet',
         'maskInputOptions',
         'maskTextFn',
         'maskInputFn',
+        'maskAttributeFn',
         'keepIframeSrcFn',
         'recordCanvas',
         'inlineImages',
@@ -306,14 +318,20 @@ export default class MutationBuffer {
         mirror: this.mirror,
         blockClass: this.blockClass,
         blockSelector: this.blockSelector,
+        unblockSelector: this.unblockSelector,
         maskTextClass: this.maskTextClass,
         maskTextSelector: this.maskTextSelector,
+        unmaskTextClass: this.unmaskTextClass,
+        unmaskTextSelector: this.unmaskTextSelector,
+        maskAllText: this.maskAllText,
+        unmaskInputSelector: this.unmaskInputSelector,
         skipChild: true,
         newlyAddedElement: true,
         inlineStylesheet: this.inlineStylesheet,
         maskInputOptions: this.maskInputOptions,
         maskTextFn: this.maskTextFn,
         maskInputFn: this.maskInputFn,
+        maskAttributeFn: this.maskAttributeFn,
         slimDOMOptions: this.slimDOMOptions,
         dataURLOptions: this.dataURLOptions,
         recordCanvas: this.recordCanvas,
@@ -336,8 +354,9 @@ export default class MutationBuffer {
           }
         },
         onIframeLoad: (iframe, childSn) => {
-          this.iframeManager.attachIframe(iframe, childSn);
-          this.shadowDomManager.observeAttachShadow(iframe);
+          // a refused (blocked) iframe is not observed in any way
+          if (this.iframeManager.attachIframe(iframe, childSn))
+            this.shadowDomManager.observeAttachShadow(iframe);
         },
         onStylesheetLoad: (link, childSn) => {
           this.stylesheetManager.attachLinkElement(link, childSn);
@@ -443,13 +462,14 @@ export default class MutationBuffer {
       dom.childNodes(textarea),
       (cn) => dom.textContent(cn) || '',
     ).join('');
-    item.attributes.value = maskInputValue({
+    item.attributes.value = resolveInputValue({
       element: textarea,
       maskInputOptions: this.maskInputOptions,
       tagName: textarea.tagName,
       type: getInputType(textarea),
       value,
       maskInputFn: this.maskInputFn,
+      unmaskInputSelector: this.unmaskInputSelector,
     });
   };
 
@@ -471,7 +491,9 @@ export default class MutationBuffer {
                 m.target,
                 this.maskTextClass,
                 this.maskTextSelector,
-                true, // checkAncestors
+                this.unmaskTextClass,
+                this.unmaskTextSelector,
+                this.maskAllText,
               ) && value
                 ? this.maskTextFn
                   ? this.maskTextFn(value, closestElementOfNode(m.target))
@@ -491,19 +513,22 @@ export default class MutationBuffer {
         if (attributeName === 'value') {
           const type = getInputType(target);
 
-          value = maskInputValue({
+          value = resolveInputValue({
             element: target,
             maskInputOptions: this.maskInputOptions,
             tagName: target.tagName,
             type,
             value,
             maskInputFn: this.maskInputFn,
+            unmaskInputSelector: this.unmaskInputSelector,
           });
         }
         if (
           isBlocked(m.target, this.blockClass, this.blockSelector, false) ||
           value === m.oldValue
         ) {
+          // The change itself is not recorded, but it may be the one that blocks an iframe (or its container).
+          this.iframeManager.releaseBlockedIframes(m.target);
           return;
         }
 
@@ -549,6 +574,8 @@ export default class MutationBuffer {
             tagNameLower,
             toLowerCase(attributeName),
             value,
+            target,
+            this.maskAttributeFn,
           );
           if (attributeName === 'style') {
             const old = this.doc.createElement('span');

@@ -264,6 +264,57 @@ export function createMirror(): Mirror {
   return new Mirror();
 }
 
+/**
+ * `autocomplete` values that mark an input as carrying credit-card, password or one-time-code
+ * data. Such fields are always masked, regardless of type or the configured options.
+ */
+const SENSITIVE_AUTOCOMPLETE = new Set([
+  'current-password',
+  'new-password',
+  'cc-number',
+  'cc-exp',
+  'cc-exp-month',
+  'cc-exp-year',
+  'cc-csc',
+  'one-time-code',
+]);
+
+/**
+ * Decide whether an input's value must be masked. Adds a privacy hard-floor on top of the
+ * `maskInputOptions` lookup so sensitive inputs are masked even when global input-masking is off:
+ *  - `type=password` is ALWAYS masked (never unmaskable);
+ *  - an input whose `autocomplete` marks it as a credit-card / password / OTP field is always masked;
+ *  - an `<option>` is masked according to its `<select>` option;
+ *  - an `<input>` with no `type` defaults to the `text` option.
+ */
+export function shouldMaskInput({
+  maskInputOptions,
+  tagName,
+  type,
+  element,
+}: {
+  maskInputOptions: MaskInputOptions;
+  tagName: string;
+  type: string | null;
+  element?: HTMLElement;
+}): boolean {
+  // An <option>'s masking follows its containing <select>.
+  const effectiveTag =
+    tagName.toUpperCase() === 'OPTION' ? 'SELECT' : tagName.toUpperCase();
+  const actualType = type && toLowerCase(type);
+  const autocomplete = element?.getAttribute('autocomplete');
+  return Boolean(
+    maskInputOptions[effectiveTag.toLowerCase() as keyof MaskInputOptions] ||
+      (actualType && maskInputOptions[actualType as keyof MaskInputOptions]) ||
+      // Hard-floor: passwords are always masked, regardless of the configured options.
+      actualType === 'password' ||
+      // Hard-floor: credit-card / password / one-time-code autocomplete fields are always masked.
+      (autocomplete && SENSITIVE_AUTOCOMPLETE.has(toLowerCase(autocomplete))) ||
+      // Inputs without an explicit type behave like `type="text"`.
+      (effectiveTag === 'INPUT' && !actualType && maskInputOptions['text']),
+  );
+}
+
 export function maskInputValue({
   element,
   maskInputOptions,
@@ -280,12 +331,8 @@ export function maskInputValue({
   maskInputFn?: MaskInputFn;
 }): string {
   let text = value || '';
-  const actualType = type && toLowerCase(type);
 
-  if (
-    maskInputOptions[tagName.toLowerCase() as keyof MaskInputOptions] ||
-    (actualType && maskInputOptions[actualType as keyof MaskInputOptions])
-  ) {
+  if (shouldMaskInput({ maskInputOptions, tagName, type, element })) {
     if (maskInputFn) {
       text = maskInputFn(text, element);
     } else {
@@ -293,6 +340,66 @@ export function maskInputValue({
     }
   }
   return text;
+}
+
+/**
+ * Is this input sensitive by the hard floor — a password, or an `autocomplete` that marks a credit card,
+ * password or one-time code? Such a value is masked no matter what any option or unmask mark says.
+ */
+function isSensitiveInput(element: HTMLElement, type: string | null): boolean {
+  if (type && toLowerCase(type) === 'password') return true;
+  const autocomplete = element.getAttribute('autocomplete');
+  return Boolean(
+    autocomplete && SENSITIVE_AUTOCOMPLETE.has(toLowerCase(autocomplete)),
+  );
+}
+
+/**
+ * The ONE resolution of an input's recorded value, shared by every recording path: the full snapshot, the
+ * live input observer and the mutation observer's value paths.
+ *
+ * An input matching `unmaskInputSelector` keeps its real value — EXCEPT a sensitive input, which the hard
+ * floor masks first, so an unmask mark on a password or card field can never expose it. A selector that
+ * throws counts as no match: masked, never leaked. Otherwise the value is masked exactly as
+ * `maskInputValue` decides.
+ *
+ * Before this, the snapshot alone honoured the unmask selector (a value typed while recording stayed
+ * masked) and there it short-circuited the whole masking call, hard floor included.
+ */
+export function resolveInputValue({
+  element,
+  maskInputOptions,
+  tagName,
+  type,
+  value,
+  maskInputFn,
+  unmaskInputSelector,
+}: {
+  element: HTMLElement;
+  maskInputOptions: MaskInputOptions;
+  tagName: string;
+  type: string | null;
+  value: string | null;
+  maskInputFn?: MaskInputFn;
+  unmaskInputSelector?: string | null;
+}): string {
+  if (unmaskInputSelector && !isSensitiveInput(element, type)) {
+    let unmasked = false;
+    try {
+      unmasked = element.matches(unmaskInputSelector);
+    } catch {
+      unmasked = false;
+    }
+    if (unmasked) return value || '';
+  }
+  return maskInputValue({
+    element,
+    maskInputOptions,
+    tagName,
+    type,
+    value,
+    maskInputFn,
+  });
 }
 
 export function toLowerCase<T extends string>(str: T): Lowercase<T> {

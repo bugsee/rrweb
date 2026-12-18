@@ -21,7 +21,9 @@ export async function launchPuppeteer(
   options?: Parameters<(typeof puppeteer)['launch']>[0],
 ) {
   return await puppeteer.launch({
-    headless: process.env.PUPPETEER_HEADLESS ? 'new' : false,
+    // Always headless (the modern headless mode, which has GPU/WebGL like headed Chrome): a visible window steals
+    // focus on every local run.
+    headless: 'new',
     defaultViewport: {
       width: 1920,
       height: 1080,
