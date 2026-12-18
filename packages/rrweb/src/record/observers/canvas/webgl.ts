@@ -6,7 +6,7 @@ import {
   type IWindow,
   type listenerHandler,
 } from '@rrweb/types';
-import { hookSetter, isBlocked } from '../../../utils';
+import { hookSetter, isBlockedForRecord } from '../../../utils';
 import { patch } from '@rrweb/utils';
 import { saveWebGLVar, serializeArgs } from './serialize-args';
 
@@ -17,6 +17,7 @@ function patchGLPrototype(
   blockClass: blockClass,
   blockSelector: string | null,
   win: IWindow,
+  unblockSelector: string | null = null,
 ): listenerHandler[] {
   const handlers: listenerHandler[] = [];
 
@@ -50,7 +51,13 @@ function patchGLPrototype(
             saveWebGLVar(result, win, this);
             if (
               'tagName' in this.canvas &&
-              !isBlocked(this.canvas, blockClass, blockSelector, true)
+              !isBlockedForRecord(
+                this.canvas,
+                blockClass,
+                blockSelector,
+                unblockSelector,
+                true,
+              )
             ) {
               const recordArgs = serializeArgs(args, win, this);
               const mutation: canvasMutationWithType = {
@@ -74,7 +81,13 @@ function patchGLPrototype(
           // An OffscreenCanvas (no `tagName`) is not in the DOM, so it cannot be blocked.
           if (
             'tagName' in this.canvas &&
-            isBlocked(this.canvas, blockClass, blockSelector, true)
+            isBlockedForRecord(
+              this.canvas,
+              blockClass,
+              blockSelector,
+              unblockSelector,
+              true,
+            )
           )
             return;
           // TODO: this could potentially also be an OffscreenCanvas as well as HTMLCanvasElement
@@ -99,6 +112,7 @@ export default function initCanvasWebGLMutationObserver(
   win: IWindow,
   blockClass: blockClass,
   blockSelector: string | null,
+  unblockSelector: string | null = null,
 ): listenerHandler {
   const handlers: listenerHandler[] = [];
 
@@ -111,6 +125,7 @@ export default function initCanvasWebGLMutationObserver(
         blockClass,
         blockSelector,
         win,
+        unblockSelector,
       ),
     );
   }
@@ -124,6 +139,7 @@ export default function initCanvasWebGLMutationObserver(
         blockClass,
         blockSelector,
         win,
+        unblockSelector,
       ),
     );
   }

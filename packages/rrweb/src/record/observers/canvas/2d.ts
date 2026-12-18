@@ -5,7 +5,7 @@ import {
   type IWindow,
   type listenerHandler,
 } from '@rrweb/types';
-import { hookSetter, isBlocked } from '../../../utils';
+import { hookSetter, isBlockedForRecord } from '../../../utils';
 import { patch } from '@rrweb/utils';
 import { serializeArgs } from './serialize-args';
 
@@ -14,6 +14,7 @@ export default function initCanvas2DMutationObserver(
   win: IWindow,
   blockClass: blockClass,
   blockSelector: string | null,
+  unblockSelector: string | null = null,
 ): listenerHandler {
   const handlers: listenerHandler[] = [];
   const props2D = Object.getOwnPropertyNames(
@@ -41,7 +42,15 @@ export default function initCanvas2DMutationObserver(
             this: CanvasRenderingContext2D,
             ...args: Array<unknown>
           ) {
-            if (!isBlocked(this.canvas, blockClass, blockSelector, true)) {
+            if (
+              !isBlockedForRecord(
+                this.canvas,
+                blockClass,
+                blockSelector,
+                unblockSelector,
+                true,
+              )
+            ) {
               // Using setTimeout as toDataURL can be heavy
               // and we'd rather not block the main thread
               setTimeout(() => {
@@ -65,7 +74,16 @@ export default function initCanvas2DMutationObserver(
         {
           set(v) {
             // A blocked canvas records nothing, property setters included (same check as the method wrapper).
-            if (isBlocked(this.canvas, blockClass, blockSelector, true)) return;
+            if (
+              isBlockedForRecord(
+                this.canvas,
+                blockClass,
+                blockSelector,
+                unblockSelector,
+                true,
+              )
+            )
+              return;
             // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-member-access
             cb(this.canvas, {
               type: CanvasContext['2D'],

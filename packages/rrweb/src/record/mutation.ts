@@ -20,7 +20,7 @@ import type {
   addedNodeMutation,
 } from '@rrweb/types';
 import {
-  isBlocked,
+  isBlockedForRecord,
   isAncestorRemoved,
   isIgnored,
   isSerialized,
@@ -346,6 +346,22 @@ export default class MutationBuffer {
               // not bad, just moved
               ancestorBad = false;
             }
+            // P10: nothing is added under a blocked element, decided against the live DOM here. The check when the
+            // record was processed is not enough: its target may have been detached by then (content built in a
+            // container that was moved out and removed), where `closest()` no longer sees the blocked ancestor, and a
+            // blocked placeholder has a valid id. A move does not lift it. Once per parent, reused by its siblings.
+            if (
+              !ancestorBad &&
+              isBlockedForRecord(
+                isShadowRoot(parentNode) ? getShadowHost(n) : parentNode,
+                this.blockClass,
+                this.blockSelector,
+                this.unblockSelector,
+                true,
+              )
+            ) {
+              ancestorBad = true;
+            }
           }
 
           if (this.addedSet.has(dom.lastChild(parentNode) as Node)) {
@@ -581,7 +597,13 @@ export default class MutationBuffer {
         const value = dom.textContent(m.target);
 
         if (
-          !isBlocked(m.target, this.blockClass, this.blockSelector, false) &&
+          !isBlockedForRecord(
+            m.target,
+            this.blockClass,
+            this.blockSelector,
+            this.unblockSelector,
+            false,
+          ) &&
           value !== m.oldValue
         ) {
           this.texts.push({
@@ -623,7 +645,13 @@ export default class MutationBuffer {
           });
         }
         if (
-          isBlocked(m.target, this.blockClass, this.blockSelector, false) ||
+          isBlockedForRecord(
+            m.target,
+            this.blockClass,
+            this.blockSelector,
+            this.unblockSelector,
+            false,
+          ) ||
           value === m.oldValue
         ) {
           // The change itself is not recorded, but it may be the one that blocks an iframe (or its container).
@@ -718,7 +746,15 @@ export default class MutationBuffer {
         /**
          * Parent is blocked, ignore all child mutations
          */
-        if (isBlocked(m.target, this.blockClass, this.blockSelector, true))
+        if (
+          isBlockedForRecord(
+            m.target,
+            this.blockClass,
+            this.blockSelector,
+            this.unblockSelector,
+            true,
+          )
+        )
           return;
 
         if ((m.target as Element).tagName === 'TEXTAREA') {
@@ -737,7 +773,13 @@ export default class MutationBuffer {
             ? this.mirror.getId(dom.host(m.target))
             : this.mirror.getId(m.target);
           if (
-            isBlocked(m.target, this.blockClass, this.blockSelector, false) ||
+            isBlockedForRecord(
+              m.target,
+              this.blockClass,
+              this.blockSelector,
+              this.unblockSelector,
+              false,
+            ) ||
             isIgnored(n, this.mirror, this.slimDOMOptions) ||
             !isSerialized(n, this.mirror)
           ) {
@@ -834,7 +876,15 @@ export default class MutationBuffer {
 
     // if this node is blocked `serializeNode` will turn it into a placeholder element
     // but we have to remove it's children otherwise they will be added as placeholders too
-    if (!isBlocked(n, this.blockClass, this.blockSelector, false)) {
+    if (
+      !isBlockedForRecord(
+        n,
+        this.blockClass,
+        this.blockSelector,
+        this.unblockSelector,
+        false,
+      )
+    ) {
       dom.childNodes(n).forEach((childN) => this.genAdds(childN));
       if (hasShadowRoot(n)) {
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion

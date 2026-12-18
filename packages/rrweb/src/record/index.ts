@@ -330,6 +330,7 @@ function record<T = eventWithTime>(
     win: window,
     blockClass,
     blockSelector,
+    unblockSelector,
     mirror,
     sampling: sampling.canvas,
     dataURLOptions,

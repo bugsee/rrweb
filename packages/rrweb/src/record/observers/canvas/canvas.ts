@@ -1,6 +1,6 @@
 import type { ICanvas } from 'rrweb-snapshot';
 import type { blockClass, IWindow, listenerHandler } from '@rrweb/types';
-import { isBlocked } from '../../../utils';
+import { isBlockedForRecord } from '../../../utils';
 import { patch } from '@rrweb/utils';
 
 function getNormalizedContextName(contextType: string) {
@@ -12,6 +12,7 @@ export default function initCanvasContextObserver(
   blockClass: blockClass,
   blockSelector: string | null,
   setPreserveDrawingBufferToTrue: boolean,
+  unblockSelector: string | null = null,
 ): listenerHandler {
   const handlers: listenerHandler[] = [];
   try {
@@ -30,7 +31,15 @@ export default function initCanvasContextObserver(
           contextType: string,
           ...args: Array<unknown>
         ) {
-          if (!isBlocked(this, blockClass, blockSelector, true)) {
+          if (
+            !isBlockedForRecord(
+              this,
+              blockClass,
+              blockSelector,
+              unblockSelector,
+              true,
+            )
+          ) {
             const ctxName = getNormalizedContextName(contextType);
             if (!('__context' in this)) (this as ICanvas).__context = ctxName;
 

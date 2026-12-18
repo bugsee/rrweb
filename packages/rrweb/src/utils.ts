@@ -16,6 +16,7 @@ import {
   IGNORED_NODE,
   classMatchesRegex,
   _isBlockedInContext,
+  _isBlockedElement,
 } from 'rrweb-snapshot';
 import type { RRNode, RRIFrameElement } from 'rrdom';
 import dom from '@rrweb/utils';
@@ -226,6 +227,59 @@ export function isBlocked(
     if (checkAncestors && el.closest(blockSelector) !== null) return true;
   }
   return false;
+}
+
+/**
+ * Bugsee (P10): the block decision the recorder applies to what it observes (added subtrees, child-list, text and
+ * attribute changes, input, scroll, media, mouse and selection events), matching the serializer's: an element that
+ * matches `unblockSelector` is recorded with its content even if it also matches the block class/selector, an
+ * ancestor's block is never lifted, and an invalid `unblockSelector` blocks everything (fail closed, as the snapshot
+ * does). `isBlocked` alone ignored `unblockSelector`, so an unblocked element was snapshotted with its children but
+ * added by a mutation without them, and nothing inside it was observed after the snapshot.
+ *
+ * Without `unblockSelector` this is exactly `isBlocked`. With it, the common case (nothing blocked) costs one cached
+ * selector-validity check more; only a node that `isBlocked` reports is re-checked with the unblock rule.
+ */
+export function isBlockedForRecord(
+  node: Node | null,
+  blockClass: blockClass,
+  blockSelector: string | null,
+  unblockSelector: string | null | undefined,
+  checkAncestors: boolean,
+): boolean {
+  const blocked = isBlocked(node, blockClass, blockSelector, checkAncestors);
+  if (!unblockSelector) return blocked;
+  const el = node && closestElementOfNode(node);
+  if (!el) return blocked;
+  if (!blocked) {
+    // not blocked: still blocked if the unblock selector is invalid (fail closed); the validity is cached
+    return _isBlockedElement(el, blockClass, blockSelector, unblockSelector);
+  }
+  if (!checkAncestors)
+    return _isBlockedElement(el, blockClass, blockSelector, unblockSelector);
+  // The snapshot's rule, not `_isBlockedInContext`'s (which, for iframes, also treats an unblocked ancestor as blocked):
+  // the snapshot serializes an unblocked element WITH its children, so only an ancestor (shadow hosts included) that is
+  // blocked under the unblock rule hides what is inside it.
+  try {
+    let node: Node | null = el;
+    while (node) {
+      if (
+        node.nodeType === node.ELEMENT_NODE &&
+        _isBlockedElement(
+          node as HTMLElement,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+        )
+      )
+        return true;
+      const parent: Node | null = dom.parentNode(node);
+      node = parent ?? (isShadowRoot(node) ? dom.host(node) : null);
+    }
+    return false;
+  } catch {
+    return true; // fail closed
+  }
 }
 
 /**
