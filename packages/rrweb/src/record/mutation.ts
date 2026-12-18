@@ -176,6 +176,8 @@ export default class MutationBuffer {
 
   public unlock() {
     this.locked = false;
+    this.lockedTargets.clear();
+    this.lockedChanged = false;
     this.emit();
   }
 
@@ -243,6 +245,27 @@ export default class MutationBuffer {
     this.mapRemoves = [];
     this.resetBuffer();
   }
+
+  /** P11: whether this buffer holds `n` as added or moved (a sliced snapshot leaves it to the mutation). */
+  public holdsAdded(n: Node): boolean {
+    return this.addedSet.has(n) || this.movedSet.has(n);
+  }
+
+  /**
+   * P11: the elements whose attributes changed, and the nodes inserted anywhere, while this buffer was locked, whether
+   * or not the change is recorded. A change that blocks its own element is not recorded, nor is a move into a blocked
+   * element, and those are exactly the ones a sliced snapshot must re-apply to what it serialized before.
+   */
+  public changedTargets(): Node[] {
+    return Array.from(this.lockedTargets);
+  }
+  private lockedTargets = new Set<Node>();
+
+  /** P11: whether any mutation was observed while this buffer was locked, recorded or not. */
+  public changedWhileLocked(): boolean {
+    return this.lockedChanged;
+  }
+  private lockedChanged = false;
 
   private resetBuffer() {
     this.texts = [];
@@ -589,6 +612,7 @@ export default class MutationBuffer {
   };
 
   private processMutation = (m: mutationRecord) => {
+    if (this.locked) this.lockedChanged = true;
     if (isIgnored(m.target, this.mirror, this.slimDOMOptions)) {
       return;
     }
@@ -626,6 +650,7 @@ export default class MutationBuffer {
         break;
       }
       case 'attributes': {
+        if (this.locked) this.lockedTargets.add(m.target);
         const target = m.target as HTMLElement;
         const tagNameLower = toLowerCase(target.tagName);
         let attributeName = m.attributeName as string;
@@ -743,6 +768,7 @@ export default class MutationBuffer {
         break;
       }
       case 'childList': {
+        if (this.locked) m.addedNodes.forEach((n) => this.lockedTargets.add(n));
         /**
          * Parent is blocked, ignore all child mutations
          */

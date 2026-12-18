@@ -3,8 +3,16 @@ import {
   slimDOMDefaults,
   type MaskInputOptions,
   createMirror,
+  createSerializeSlice,
+  resumeSerializeSlice,
+  revalidateSerialized,
+  hasNonLocalSelectors,
 } from 'rrweb-snapshot';
-import { initObservers, mutationBuffers } from './observer';
+import {
+  initObservers,
+  mutationBuffers,
+  setNewBuffersLocked,
+} from './observer';
 import {
   on,
   getWindowWidth,
@@ -47,6 +55,33 @@ import dom from '@rrweb/utils';
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
 
 let takeFullSnapshot!: (isCheckout?: boolean) => void;
+// P11: completes a time-sliced snapshot in progress at once (recording stops)
+let completeSlicedSnapshot: () => void = () => undefined;
+
+/**
+ * P11: run `fn` in a new task, after the page had its turn: `scheduler.yield()` where available (it lets input in
+ * first), else a MessageChannel message (not `setTimeout(0)`, which is clamped, nor `requestIdleCallback`, which may not
+ * run for long on a busy page).
+ */
+function yieldToPage(fn: () => void) {
+  const scheduler = (
+    globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } }
+  ).scheduler;
+  if (scheduler && typeof scheduler.yield === 'function') {
+    void scheduler.yield().then(fn);
+    return;
+  }
+  if (typeof MessageChannel !== 'undefined') {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      fn();
+    };
+    channel.port2.postMessage(null);
+    return;
+  }
+  setTimeout(fn, 0);
+}
 let canvasManager!: CanvasManager;
 let recording = false;
 
@@ -109,6 +144,7 @@ function record<T = eventWithTime>(
     ignoreCSSAttributes = new Set([]),
     errorHandler,
     mutationStorm,
+    sliceSnapshot,
   } = options;
 
   registerErrorHandler(errorHandler);
@@ -193,7 +229,16 @@ function record<T = eventWithTime>(
     }
     return e as unknown as T;
   };
+  // P11: the time-sliced snapshot in progress, and the events held back until it is emitted
+  let sliced: { complete: () => void } | null = null;
+  const heldBack: Array<[eventWithoutTime, boolean | undefined]> = [];
+
   wrappedEmit = (r: eventWithoutTime, isCheckout?: boolean) => {
+    if (sliced) {
+      // nothing may come between the snapshot's Meta and its FullSnapshot; re-stamped when released
+      heldBack.push([r, isCheckout]);
+      return;
+    }
     const e = r as eventWithTime;
     e.timestamp = nowTimestamp();
     if (
@@ -370,10 +415,24 @@ function record<T = eventWithTime>(
     mirror,
   });
 
+  const nonLocalSelectors = hasNonLocalSelectors([
+    maskTextSelector,
+    unmaskTextSelector,
+    blockSelector,
+    unblockSelector,
+    unmaskInputSelector,
+  ]);
+  const sliceBudgetMs = sliceSnapshot ? sliceSnapshot.budgetMs ?? 30 : 0;
+  const sliceMaxMs = sliceSnapshot ? sliceSnapshot.maxDurationMs ?? 2000 : 0;
+  const clock = () =>
+    typeof performance !== 'undefined' ? performance.now() : Date.now();
+
   takeFullSnapshot = (isCheckout = false) => {
     if (!recordDOM) {
       return;
     }
+    // one at a time: the snapshot in progress is at least as recent as what asked for another
+    if (sliced) return;
     wrappedEmit(
       {
         type: EventType.Meta,
@@ -395,73 +454,200 @@ function record<T = eventWithTime>(
     mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
     // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
     mutationBuffers.forEach((buf) => buf.dropStorm());
-    const node = snapshot(document, {
-      mirror,
-      blockClass,
-      blockSelector,
-      unblockSelector,
-      unmaskInputSelector,
-      maskTextClass,
-      maskTextSelector,
-      unmaskTextClass,
-      unmaskTextSelector,
-      maskAllText,
-      inlineStylesheet,
-      maskAllInputs: maskInputOptions,
-      maskTextFn,
-      maskInputFn,
-      maskAttributeFn,
-      slimDOM: slimDOMOptions,
-      dataURLOptions,
-      recordCanvas,
-      inlineImages,
-      onSerialize: (n) => {
-        if (isSerializedIframe(n, mirror)) {
-          iframeManager.addIframe(n as HTMLIFrameElement);
-        }
-        if (isSerializedStylesheet(n, mirror)) {
-          stylesheetManager.trackLinkElement(n as HTMLLinkElement);
-        }
-        if (hasShadowRoot(n)) {
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-          shadowDomManager.addShadowRoot(dom.shadowRoot(n as Node)!, document);
-        }
-      },
-      onIframeLoad: (iframe, childSn) => {
-        // a refused (blocked) iframe is not observed in any way
-        if (iframeManager.attachIframe(iframe, childSn))
-          shadowDomManager.observeAttachShadow(iframe);
-      },
-      onStylesheetLoad: (linkEl, childSn) => {
-        stylesheetManager.attachLinkElement(linkEl, childSn);
-      },
-      keepIframeSrcFn,
-    });
 
-    if (!node) {
-      return console.warn('Failed to snapshot the document');
+    // P11: the pass stops when the slice's budget is spent (checked every 64 nodes; sticky, so every level of the
+    // recursion stops), unless it must complete now
+    let completeNow = false;
+    let over = false;
+    let calls = 0;
+    let deadline = 0;
+    const slice = sliceSnapshot
+      ? createSerializeSlice(
+          () => {
+            if (completeNow) return false;
+            if (over) return true;
+            if ((++calls & 63) === 0 && clock() >= deadline) over = true;
+            return over;
+          },
+          (n) => {
+            for (const buf of mutationBuffers)
+              if (buf.holdsAdded(n)) return true;
+            return false;
+          },
+        )
+      : undefined;
+    if (slice) {
+      setNewBuffersLocked(true);
+      deadline = clock() + sliceBudgetMs;
+    }
+    const started = clock();
+    let node: ReturnType<typeof snapshot>;
+    try {
+      node = snapshot(document, {
+        mirror,
+        blockClass,
+        blockSelector,
+        unblockSelector,
+        unmaskInputSelector,
+        maskTextClass,
+        maskTextSelector,
+        unmaskTextClass,
+        unmaskTextSelector,
+        maskAllText,
+        inlineStylesheet,
+        maskAllInputs: maskInputOptions,
+        maskTextFn,
+        maskInputFn,
+        maskAttributeFn,
+        slimDOM: slimDOMOptions,
+        dataURLOptions,
+        recordCanvas,
+        inlineImages,
+        onSerialize: (n) => {
+          if (isSerializedIframe(n, mirror)) {
+            iframeManager.addIframe(n as HTMLIFrameElement);
+          }
+          if (isSerializedStylesheet(n, mirror)) {
+            stylesheetManager.trackLinkElement(n as HTMLLinkElement);
+          }
+          if (hasShadowRoot(n)) {
+            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+            shadowDomManager.addShadowRoot(
+              dom.shadowRoot(n as Node)!,
+              document,
+            );
+          }
+        },
+        onIframeLoad: (iframe, childSn) => {
+          // a refused (blocked) iframe is not observed in any way
+          if (iframeManager.attachIframe(iframe, childSn))
+            shadowDomManager.observeAttachShadow(iframe);
+        },
+        onStylesheetLoad: (linkEl, childSn) => {
+          stylesheetManager.attachLinkElement(linkEl, childSn);
+        },
+        keepIframeSrcFn,
+        slice,
+      });
+    } catch (e) {
+      if (slice) setNewBuffersLocked(false);
+      throw e;
     }
 
-    wrappedEmit(
-      {
-        type: EventType.FullSnapshot,
-        data: {
-          node,
-          initialOffset: getWindowScroll(window),
-        },
-      },
-      isCheckout,
-    );
-    canvasManager.unlock();
-    mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
+    const release = () => {
+      sliced = null;
+      if (slice) setNewBuffersLocked(false);
+    };
+    const releaseHeldBack = () => {
+      for (const [r, checkout] of heldBack.splice(0)) wrappedEmit(r, checkout);
+    };
 
-    // Some old browsers don't support adoptedStyleSheets.
-    if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)
-      stylesheetManager.adoptStyleSheets(
-        document.adoptedStyleSheets,
-        mirror.getId(document),
+    const finish = () => {
+      release();
+      if (slice && node) {
+        // Option (b) of #484: mask and block as of emission whatever changed while the pass ran
+        let roots: Iterable<Node> = [];
+        const targets = new Set<Node>();
+        let changed = false;
+        for (const buf of mutationBuffers) {
+          for (const t of buf.changedTargets()) targets.add(t);
+          changed = changed || buf.changedWhileLocked();
+        }
+        if (nonLocalSelectors && changed) roots = [document];
+        else roots = targets;
+        revalidateSerialized(roots, slice, {
+          doc: document,
+          mirror,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+          unmaskInputSelector,
+          maskTextClass,
+          maskTextSelector,
+          unmaskTextClass,
+          unmaskTextSelector,
+          maskAllText,
+          inlineStylesheet,
+          maskInputOptions,
+          maskTextFn,
+          maskInputFn,
+          maskAttributeFn,
+          slimDOMOptions,
+        });
+      }
+      if (!node) {
+        canvasManager.unlock();
+        mutationBuffers.forEach((buf) => buf.unlock());
+        releaseHeldBack();
+        return console.warn('Failed to snapshot the document');
+      }
+
+      wrappedEmit(
+        {
+          type: EventType.FullSnapshot,
+          data: {
+            node,
+            initialOffset: getWindowScroll(window),
+          },
+        },
+        isCheckout,
       );
+      canvasManager.unlock();
+      mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
+      releaseHeldBack();
+
+      // Some old browsers don't support adoptedStyleSheets.
+      if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)
+        stylesheetManager.adoptStyleSheets(
+          document.adoptedStyleSheets,
+          mirror.getId(document),
+        );
+    };
+
+    if (!slice || !node || slice.pending.length === 0) {
+      finish();
+      return;
+    }
+
+    // An error mid-way must not leave the recorder holding everything back: unlock and let go.
+    const abort = () => {
+      release();
+      canvasManager.unlock();
+      mutationBuffers.forEach((buf) => buf.unlock());
+      releaseHeldBack();
+    };
+    const state = {
+      complete: () => {
+        if (sliced !== state) return;
+        completeNow = true;
+        try {
+          resumeSerializeSlice(slice);
+        } catch (e) {
+          abort();
+          throw e;
+        }
+        finish();
+      },
+    };
+    sliced = state;
+    const step = callbackWrapper(() => {
+      if (sliced !== state) return; // completed meanwhile (recording stopped)
+      if (clock() - started >= sliceMaxMs) return state.complete();
+      over = false;
+      deadline = clock() + sliceBudgetMs;
+      let done: boolean;
+      try {
+        done = resumeSerializeSlice(slice);
+      } catch (e) {
+        abort();
+        throw e;
+      }
+      if (done) finish();
+      else yieldToPage(step);
+    });
+    yieldToPage(step);
   };
+  completeSlicedSnapshot = () => sliced?.complete();
   mutationStormManager.bind(takeFullSnapshot, (doc) =>
     iframeManager.isDocBlocked(doc),
   );
@@ -675,6 +861,7 @@ function record<T = eventWithTime>(
       );
     }
     return () => {
+      completeSlicedSnapshot(); // a snapshot in progress is emitted whole before the observers go
       [...handlers, ...iframeObservers.values()].forEach((handler) => {
         try {
           handler();

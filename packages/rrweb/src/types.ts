@@ -72,6 +72,13 @@ export type recordOptions<T> = {
    * See `MutationStormOptions`.
    */
   mutationStorm?: MutationStormOptions;
+  /**
+   * Bugsee (P11): serialize full snapshots in slices of about `budgetMs` (default 30) of main-thread time, yielding to
+   * the page in between, so no snapshot is one long task. Events of other kinds are held back until the snapshot is
+   * emitted. A snapshot still running after `maxDurationMs` (default 2000), or when recording stops, completes at once.
+   * Masking and blocking are re-applied before emission to whatever changed during it. Off when absent.
+   */
+  sliceSnapshot?: { budgetMs?: number; maxDurationMs?: number };
   blockClass?: blockClass;
   blockSelector?: string;
   unblockSelector?: string | null;

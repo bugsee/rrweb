@@ -1246,6 +1246,287 @@ function slimDOMExcluded(
   return false;
 }
 
+/**
+ * Bugsee (P11, bugsee-javascript#484): a time-sliced serialization pass. The recursion stops when `expired()` says the
+ * slice's budget is spent, and the children of each element it did not reach become a continuation, resumed in a later
+ * task by {@link resumeSerializeSlice}. The DOM can change between slices; the rules that keep the snapshot exact:
+ * - a continuation re-reads its parent's children from the live DOM, so a child removed meanwhile is not serialized
+ *   (and a continuation of a detached parent is dropped: its removal is a mutation the replay applies);
+ * - a child the recorder holds as added or moved since the pass began (`skip`) is not serialized: the mutation emitted
+ *   after the snapshot places it. Without this a node moved from a serialized region into an unserialized one would be
+ *   serialized twice with one id;
+ * - a node is serialized at most once per pass (`seen`).
+ * Masking and blocking are decided when each node is serialized; {@link revalidateSerialized} re-applies them to what
+ * was serialized before a change, so the emitted snapshot is masked as of its emission.
+ */
+export type SerializeSlice = {
+  expired: () => boolean;
+  skip: (n: Node) => boolean;
+  /** Nodes serialized in this pass. */
+  seen: Set<Node>;
+  /** Elements serialized as blocked placeholders in this pass. */
+  blocked: Set<Node>;
+  pending: SliceContinuation[];
+};
+
+type SerializeOptions = Parameters<typeof serializeNodeWithId>[1];
+
+type SliceContinuation = {
+  node: Node;
+  serialized: serializedNodeWithId & { childNodes: serializedNodeWithId[] };
+  shadow: boolean;
+  options: SerializeOptions;
+};
+
+export function createSerializeSlice(
+  expired: () => boolean,
+  skip: (n: Node) => boolean,
+): SerializeSlice {
+  return { expired, skip, seen: new Set(), blocked: new Set(), pending: [] };
+}
+
+function serializeChildList(
+  n: Node,
+  serializedNode: serializedNodeWithId,
+  shadow: boolean,
+  options: SerializeOptions,
+) {
+  const parent = shadow ? dom.shadowRoot(n as Element) : n;
+  if (!parent) return;
+  const { slice } = options;
+  const children = Array.from(dom.childNodes(parent));
+  const out = (serializedNode as { childNodes: serializedNodeWithId[] })
+    .childNodes;
+  for (const childN of children) {
+    if (slice) {
+      if (slice.expired()) {
+        slice.pending.push({
+          node: n,
+          serialized: serializedNode as SliceContinuation['serialized'],
+          shadow,
+          options,
+        });
+        return;
+      }
+      if (slice.seen.has(childN) || slice.skip(childN)) continue;
+    }
+    const serializedChildNode = serializeNodeWithId(childN, options);
+    if (serializedChildNode) {
+      if (shadow && isNativeShadowDom(parent as ShadowRoot))
+        serializedChildNode.isShadow = true;
+      out.push(serializedChildNode);
+    }
+  }
+}
+
+/**
+ * Continue a sliced pass until its budget is spent again. Returns true when nothing is left. Continuations run in the
+ * order they were left, so each parent's children are appended in document order.
+ */
+export function resumeSerializeSlice(slice: SerializeSlice): boolean {
+  let c: SliceContinuation | undefined;
+  while ((c = slice.pending[0])) {
+    if (slice.expired()) return false;
+    slice.pending.shift();
+    if (!c.node.isConnected) continue; // removed meanwhile: the replay removes it
+    serializeChildList(c.node, c.serialized, c.shadow, c.options);
+  }
+  return true;
+}
+
+// Selectors whose match for one element can change with a change elsewhere than on it or its ancestors.
+const NON_LOCAL_SELECTOR =
+  /[+~]|:has\(|:(?:nth|first|last|only)-|:empty|:root|:scope/i;
+
+/** Whether a change anywhere may change a mask or block decision outside the changed element's own subtree. */
+export function hasNonLocalSelectors(
+  selectors: Array<string | null | undefined>,
+): boolean {
+  return selectors.some((s) => !!s && NON_LOCAL_SELECTOR.test(s));
+}
+
+/**
+ * Bugsee (P11): re-apply masking and blocking, as the live DOM says now, to what a sliced pass serialized under each of
+ * `roots` (an element whose attributes changed during the pass; the document when a change may matter anywhere). Only
+ * tightens what decides privacy: an element that is now blocked becomes a placeholder (its serialized descendants leave
+ * the tree and the mirror), and text that now needs masking is masked. Attributes and input values are recomputed from
+ * the live element with the attribute and input masking rules. Nothing is unmasked or unblocked.
+ */
+export function revalidateSerialized(
+  roots: Iterable<Node>,
+  slice: SerializeSlice,
+  options: Omit<SerializeOptions, 'slice' | 'maskCache' | 'skipChild'>,
+) {
+  const {
+    doc,
+    mirror,
+    blockClass,
+    blockSelector,
+    unblockSelector = null,
+    unmaskInputSelector = null,
+    maskTextClass,
+    maskTextSelector,
+    unmaskTextClass = null,
+    unmaskTextSelector = null,
+    maskAllText = false,
+    maskInputOptions = {},
+    maskTextFn,
+    maskInputFn,
+    maskAttributeFn,
+  } = options;
+  const maskCache = createMaskCache(); // the decisions of the pass are stale: that is the point
+  const maskText = (n: Node, serialized: serializedNodeWithId) => {
+    const text = dom.textContent(n) || '';
+    (serialized as { textContent: string }).textContent = maskTextFn
+      ? maskTextFn(text, dom.parentElement(n))
+      : text.replace(/[\S]/g, '*');
+  };
+  const toPlaceholder = (
+    el: HTMLElement,
+    meta: serializedElementNodeWithId,
+  ) => {
+    const placeholder = serializeElementNode(el, {
+      doc,
+      blockClass,
+      blockSelector,
+      unblockSelector,
+      inlineStylesheet: false,
+      maskInputOptions,
+      maskInputFn,
+      maskAttributeFn,
+      unmaskInputSelector,
+      inlineImages: false,
+      recordCanvas: false,
+      keepIframeSrcFn: () => false,
+      rootId: meta.rootId,
+    }) as serializedElementNodeWithId | false;
+    if (placeholder) meta.attributes = placeholder.attributes;
+    for (const child of meta.childNodes) {
+      const node = mirror.getNode(child.id);
+      if (node) mirror.removeNodeFromMap(node);
+    }
+    meta.childNodes = [];
+    slice.blocked.add(el);
+  };
+  // A root may have MOVED under a blocked ancestor: what was serialized of it goes, as its new place hides it.
+  const underBlockedAncestor = (n: Node): boolean => {
+    for (
+      let p: Node | null =
+        dom.parentNode(n) ?? (isShadowRoot(n) ? dom.host(n) : null);
+      p;
+      p = dom.parentNode(p) ?? (isShadowRoot(p) ? dom.host(p) : null)
+    ) {
+      if (
+        p.nodeType === p.ELEMENT_NODE &&
+        _isBlockedElement(
+          p as HTMLElement,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+        )
+      )
+        return true;
+    }
+    return false;
+  };
+  const isBlockedEl = (n: Node) =>
+    n.nodeType === n.ELEMENT_NODE &&
+    _isBlockedElement(
+      n as HTMLElement,
+      blockClass,
+      blockSelector,
+      unblockSelector,
+    );
+  const done = new Set<Node>();
+  // [node, whether it is inside a blocked element]. Under one, whatever was serialized is stripped (elements) or masked
+  // (text), whether or not the blocked element was serialized itself: it may have been inserted, or a serialized node
+  // moved into it, during the pass.
+  const stack: Array<[Node, boolean]> = [];
+  for (const root of roots)
+    if (root.isConnected) stack.push([root, underBlockedAncestor(root)]);
+  let item: [Node, boolean] | undefined;
+  while ((item = stack.pop())) {
+    const [n, underBlock] = item;
+    if (done.has(n)) continue;
+    done.add(n);
+    const serialized = slice.seen.has(n) ? mirror.getMeta(n) : null;
+    let blocksBelow = underBlock;
+    if (serialized && n.nodeType === n.TEXT_NODE) {
+      const parentTag = (dom.parentNode(n) as Element | null)?.tagName;
+      if (
+        underBlock ||
+        (parentTag !== 'STYLE' &&
+          parentTag !== 'SCRIPT' &&
+          needMaskingTextCached(
+            n,
+            maskTextClass,
+            maskTextSelector,
+            unmaskTextClass,
+            unmaskTextSelector,
+            maskAllText,
+            maskCache,
+          ))
+      ) {
+        maskText(n, serialized);
+      }
+      continue;
+    }
+    if (n.nodeType !== n.ELEMENT_NODE && n.nodeType !== n.DOCUMENT_NODE) {
+      continue;
+    }
+    if (serialized && n.nodeType === n.ELEMENT_NODE) {
+      const el = n as HTMLElement;
+      const meta = serialized as serializedElementNodeWithId;
+      if (underBlock || isBlockedEl(el)) {
+        if (!slice.blocked.has(el)) toPlaceholder(el, meta);
+        blocksBelow = true;
+      } else {
+        const tagName = getValidTagName(el);
+        for (let i = 0; i < el.attributes.length; i++) {
+          const attr = el.attributes[i];
+          const name = toLowerCase(attr.name);
+          if (typeof meta.attributes[attr.name] !== 'string') continue;
+          if (
+            name === 'value' &&
+            ['input', 'textarea', 'select'].includes(tagName)
+          )
+            continue; // the live value, below
+          meta.attributes[attr.name] = transformAttribute(
+            doc,
+            tagName,
+            name,
+            attr.value,
+            el,
+            maskAttributeFn,
+          );
+        }
+        if (
+          ['input', 'textarea', 'select'].includes(tagName) &&
+          typeof meta.attributes.value === 'string'
+        ) {
+          meta.attributes.value = resolveInputValue({
+            element: el,
+            type: getInputType(el),
+            tagName,
+            value: (el as HTMLInputElement).value,
+            maskInputOptions,
+            maskInputFn,
+            unmaskInputSelector,
+          });
+        }
+      }
+    } else if (!serialized && isBlockedEl(n)) {
+      blocksBelow = true;
+    }
+    for (const child of Array.from(dom.childNodes(n)))
+      stack.push([child, blocksBelow]);
+    const shadowRootEl = isElement(n) ? dom.shadowRoot(n) : null;
+    if (shadowRootEl)
+      for (const child of Array.from(dom.childNodes(shadowRootEl)))
+        stack.push([child, blocksBelow]);
+  }
+}
+
 export function serializeNodeWithId(
   n: Node,
   options: {
@@ -1287,6 +1568,8 @@ export function serializeNodeWithId(
     cssCaptured?: boolean;
     /** The mask decisions of the current pass (see {@link MaskCache}); without one every text node walks its ancestors. */
     maskCache?: MaskCache;
+    /** A time-sliced pass (see {@link SerializeSlice}): children left when its budget runs out become continuations. */
+    slice?: SerializeSlice;
   },
 ): serializedNodeWithId | null {
   const {
@@ -1320,6 +1603,7 @@ export function serializeNodeWithId(
     newlyAddedElement = false,
     cssCaptured = false,
     maskCache,
+    slice,
   } = options;
   let { preserveWhiteSpace = true } = options;
 
@@ -1386,6 +1670,7 @@ export function serializeNodeWithId(
   if (id === IGNORED_NODE) {
     return null; // slimDOM
   }
+  if (slice) slice.seen.add(n);
 
   if (onSerialize) {
     onSerialize(n);
@@ -1397,6 +1682,7 @@ export function serializeNodeWithId(
   if (serializedNode.type === NodeType.Element) {
     isBlockedNode = Boolean(serializedNode.needBlock);
     recordChild = recordChild && !isBlockedNode;
+    if (isBlockedNode && slice) slice.blocked.add(n);
     // this property was not needed in replay side. Set to undefined, not deleted: JSON drops an undefined value
     // (same output), while `delete` turned every element object into a slow dictionary, which also made every later
     // JSON.stringify of the event ~30 % slower.
@@ -1449,6 +1735,7 @@ export function serializeNodeWithId(
       keepIframeSrcFn,
       cssCaptured: false,
       maskCache,
+      slice,
     };
 
     if (
@@ -1465,24 +1752,11 @@ export function serializeNodeWithId(
       ) {
         bypassOptions.cssCaptured = true;
       }
-      for (const childN of Array.from(dom.childNodes(n))) {
-        const serializedChildNode = serializeNodeWithId(childN, bypassOptions);
-        if (serializedChildNode) {
-          serializedNode.childNodes.push(serializedChildNode);
-        }
-      }
+      serializeChildList(n, serializedNode, false, bypassOptions);
     }
 
-    let shadowRootEl: ShadowRoot | null = null;
-    if (isElement(n) && (shadowRootEl = dom.shadowRoot(n))) {
-      for (const childN of Array.from(dom.childNodes(shadowRootEl))) {
-        const serializedChildNode = serializeNodeWithId(childN, bypassOptions);
-        if (serializedChildNode) {
-          isNativeShadowDom(shadowRootEl) &&
-            (serializedChildNode.isShadow = true);
-          serializedNode.childNodes.push(serializedChildNode);
-        }
-      }
+    if (isElement(n) && dom.shadowRoot(n)) {
+      serializeChildList(n, serializedNode, true, bypassOptions);
     }
   }
 
@@ -1655,6 +1929,8 @@ function snapshot(
     ) => unknown;
     stylesheetLoadTimeout?: number;
     keepIframeSrcFn?: KeepIframeSrcFn;
+    /** Time-slice the pass (see {@link SerializeSlice}): the result is complete once `resumeSerializeSlice` says so. */
+    slice?: SerializeSlice;
   },
 ): serializedNodeWithId | null {
   const {
@@ -1684,6 +1960,7 @@ function snapshot(
     onStylesheetLoad,
     stylesheetLoadTimeout,
     keepIframeSrcFn = () => false,
+    slice,
   } = options || {};
   const maskInputOptions: MaskInputOptions =
     maskAllInputs === true
@@ -1744,6 +2021,7 @@ function snapshot(
     keepIframeSrcFn,
     newlyAddedElement: false,
     maskCache: createMaskCache(),
+    slice,
   });
 }
 
