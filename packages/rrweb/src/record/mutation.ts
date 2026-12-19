@@ -360,6 +360,15 @@ export default class MutationBuffer {
   }
 
   /** P12: a sliced batch is in progress (its walk or its emit continues in a later task). */
+  /** Whether a batch is held for a later task (sliced, waiting for the frame, coalesced): its nodes have no ids yet. */
+  public holdsBatch(): boolean {
+    return (
+      this.walkStack.length > 0 ||
+      this.continuationScheduled ||
+      this.coalesceTimer !== null
+    );
+  }
+
   public hasSlicedWork(): boolean {
     return this.walkStack.length > 0 || this.continuationScheduled;
   }

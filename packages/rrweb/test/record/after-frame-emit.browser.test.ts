@@ -211,6 +211,77 @@ describe('after-frame mutation emit (real browser)', function () {
     await page.close();
   });
 
+  it('holds a click and a selection on nodes the waiting batch adds until it is sent, in order', async () => {
+    const page = await open();
+    const r = await page.evaluate(async (html) => {
+      const w = window as unknown as IWindow;
+      const before = w.__ev.length;
+      const list = document.getElementById('list')!;
+      list.insertAdjacentHTML('beforeend', html);
+      list.insertAdjacentHTML('beforeend', '<button id="btn">go</button>');
+      await Promise.resolve(); // deferred to the frame
+      const btn = document.getElementById('btn')!;
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      const range = document.createRange();
+      range.selectNodeContents(btn);
+      document.getSelection()!.removeAllRanges();
+      document.getSelection()!.addRange(range);
+      await new Promise((res) => setTimeout(res, 0)); // selectionchange
+      // a click on a node that has an id, after the held one: it stays after it
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      const inTask = w.__ev.length - before;
+      await new Promise((res) =>
+        requestAnimationFrame(() => setTimeout(res, 0)),
+      );
+      await new Promise((res) => setTimeout(res, 50));
+      return { inTask, after: w.__ev.slice(before) };
+    }, rows(30));
+    expect(r.inTask).toBe(0);
+    const kinds = r.after
+      .filter((e) => e.type === EventType.IncrementalSnapshot)
+      .map((e) => (e.data as { source: number }).source);
+    const mutationAt = kinds.indexOf(IncrementalSource.Mutation);
+    const clicks = r.after.filter(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.MouseInteraction,
+    );
+    expect(clicks).toHaveLength(2);
+    expect(mutationAt).toBe(0);
+    const adds = (
+      mutations(r.after)[0].data as {
+        adds: Array<{ node: { id: number; attributes?: { id?: string } } }>;
+      }
+    ).adds;
+    const btnId = adds.find((a) => a.node.attributes?.id === 'btn')!.node.id;
+    expect((clicks[0].data as { id: number }).id).toBe(btnId);
+    expect((clicks[1].data as { id: number }).id).not.toBe(-1);
+    expect(clicks[0].timestamp).toBeLessThanOrEqual(clicks[1].timestamp);
+    const selection = r.after.find(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.Selection,
+    )!;
+    expect(
+      (selection.data as { ranges: Array<{ start: number }> }).ranges[0].start,
+    ).toBe(btnId);
+    // in order: the held click, then the selection, then the later click
+    const order = r.after
+      .filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          (e.data.source === IncrementalSource.MouseInteraction ||
+            e.data.source === IncrementalSource.Selection),
+      )
+      .map((e) => (e.data as { source: number }).source);
+    expect(order).toEqual([
+      IncrementalSource.MouseInteraction,
+      IncrementalSource.Selection,
+      IncrementalSource.MouseInteraction,
+    ]);
+    await page.close();
+  });
+
   it('emits a small batch in its own task, as before', async () => {
     const page = await open();
     const inTask = await page.evaluate(async (html) => {

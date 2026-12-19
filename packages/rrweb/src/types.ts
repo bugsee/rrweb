@@ -193,6 +193,11 @@ export type observerParam = {
   mutationStormManager: MutationStormManager;
   /** Scroll targets of this recording, so snapshots read offsets only where they can be non-zero (see ScrollTracker). */
   scrollTracker?: ScrollTracker;
+  /**
+   * Bugsee: an interaction on nodes a pending mutation batch has not sent yet (no id) is held until it is, and every
+   * interaction after it too, in order. Returns false when `emit` is not held (call it now).
+   */
+  awaitIds?: (nodes: Node[], emit: () => void) => boolean;
   ignoreCSSAttributes: Set<string>;
   plugins: Array<{
     observer: (

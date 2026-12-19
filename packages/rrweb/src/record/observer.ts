@@ -216,6 +216,7 @@ function initMoveObserver({
 
 function initMouseInteractionObserver({
   mouseInteractionCb,
+  awaitIds,
   doc,
   mirror,
   blockClass,
@@ -302,15 +303,19 @@ function initMouseInteractionObserver({
       if (!e) {
         return;
       }
-      const id = mirror.getId(target);
       const { clientX, clientY } = e;
-      callbackWrapper(mouseInteractionCb)({
-        type: MouseInteractions[thisEventKey],
-        id,
-        x: clientX,
-        y: clientY,
-        ...(pointerType !== null && { pointerType }),
-      });
+      const type = MouseInteractions[thisEventKey];
+      const pointer = pointerType;
+      // the id when emitted: a target a held mutation batch adds has one once the batch is sent (`awaitIds`)
+      const send = () =>
+        callbackWrapper(mouseInteractionCb)({
+          type,
+          id: mirror.getId(target),
+          x: clientX,
+          y: clientY,
+          ...(pointer !== null && { pointerType: pointer }),
+        });
+      if (!awaitIds?.([target], send)) send();
     };
   };
   Object.keys(MouseInteractions)
@@ -1226,6 +1231,7 @@ function initSelectionObserver(param: observerParam): listenerHandler {
     blockSelector,
     unblockSelector,
     selectionCb,
+    awaitIds,
   } = param;
   let collapsed = true;
 
@@ -1236,7 +1242,7 @@ function initSelectionObserver(param: observerParam): listenerHandler {
 
     collapsed = selection.isCollapsed || false;
 
-    const ranges: SelectionRange[] = [];
+    const ends: Array<[Node, number, Node, number]> = [];
     const count = selection.rangeCount || 0;
 
     for (let i = 0; i < count; i++) {
@@ -1262,15 +1268,28 @@ function initSelectionObserver(param: observerParam): listenerHandler {
 
       if (blocked) continue;
 
-      ranges.push({
-        start: mirror.getId(startContainer),
-        startOffset,
-        end: mirror.getId(endContainer),
-        endOffset,
-      });
+      ends.push([startContainer, startOffset, endContainer, endOffset]);
     }
 
-    selectionCb({ ranges });
+    // the ids when emitted (`awaitIds`)
+    const send = () => {
+      const ranges: SelectionRange[] = ends.map(
+        ([start, startOffset, end, endOffset]) => ({
+          start: mirror.getId(start),
+          startOffset,
+          end: mirror.getId(end),
+          endOffset,
+        }),
+      );
+      selectionCb({ ranges });
+    };
+    if (
+      !awaitIds?.(
+        ends.flatMap(([s, , e]) => [s, e]),
+        send,
+      )
+    )
+      send();
   });
 
   updateSelection();
