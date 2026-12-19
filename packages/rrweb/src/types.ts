@@ -100,16 +100,17 @@ export type recordOptions<T> = {
    */
   sliceMutations?: { budgetMs?: number; afterFrameMinNodes?: number };
   /**
-   * Bugsee (P16): an element moved within its parent (removed and added back under the same parent in one batch, as
-   * a sort or a reorder does) is recorded as one add of the element itself, with the id it has: its subtree is not
-   * serialized again, the replay keeps it. This needs a replayer that reuses the node it has for an add of a known id
-   * whose serialized form is unchanged (`buildNodeWithSN` with `isNodeMetaEqual`, in rrweb since 2.0; checked against
-   * 2.2.2), and every transformation of events between recorder and replayer must be a function of the node alone.
-   * The element is serialized again when the batch is emitted and compared with what was sent for it last; a move
-   * that differs in any way (attributes, a block or mask decision), whose parent moved, was added or is blocked,
-   * inside a shadow root, of a `<style>`, `<link>` or `<iframe>`, under selectors that depend on position or on other
-   * elements, or while a snapshot pass holds the buffer or a batch is emitted in parts, is recorded as before (a
-   * removal and an add of the whole subtree with new ids). Off when absent.
+   * Bugsee (P16): an element moved (removed and added back in one batch, as a sort, a reorder or a drag does) is
+   * recorded as one add of the element itself, with the id it has: its subtree is not serialized again, the replay
+   * keeps it. The add carries the element as it was sent, which makes the replayer reuse the node it has
+   * (`buildNodeWithSN` with `isNodeMetaEqual`, in rrweb since 2.0; checked against 2.2.2); attribute changes since then
+   * reached the replay as attribute mutations. Every transformation of events between recorder and replayer must be a
+   * function of the node alone. Recorded as before (a removal and an add of the whole subtree with new ids): an element
+   * whose block state changed, or an attribute or class a block or mask rule reads; a move to another parent when a
+   * selector relates elements to their ancestors (a combinator), or the two parents differ in what they mask, block or
+   * unmask; a move whose parent moved, was added or is blocked; inside a shadow root; `<style>`, `<link>`, `<iframe>`;
+   * under selectors that depend on position or on other elements; while a snapshot pass holds the buffer or a batch is
+   * emitted in parts. Off when absent.
    */
   moveInPlace?: boolean;
   blockClass?: blockClass;

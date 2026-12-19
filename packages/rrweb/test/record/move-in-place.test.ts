@@ -136,12 +136,77 @@ describe('moves within one parent (P16)', () => {
     expect(on).toEqual(shape());
   };
 
-  it('records an ordinary move when the moved element changed', () =>
-    demoted(() => {
+  /** Moves in place only: no removal, one add per moved element, the live page replayed. */
+  const inPlace = async (
+    act: () => void,
+    adds: number,
+    before?: () => void,
+    extra = {},
+  ) => {
+    page(10);
+    start(extra);
+    await settle();
+    if (before) {
+      before();
+      await settle();
+    }
+    const from = muts().length;
+    act();
+    await settle();
+    const after = muts().slice(from);
+    expect(after.flatMap((m) => m.removes)).toHaveLength(0);
+    expect(after.flatMap((m) => m.adds)).toHaveLength(adds);
+    expect(replay(events)).toBe(expectedFor({ ...OPTS, ...extra }));
+  };
+
+  it('keeps in place an element whose attributes changed in the batch (no rule reads them)', () =>
+    inPlace(() => {
       const a = $('a');
       $('i3').setAttribute('title', 'new');
+      $('i3').classList.add('zz');
+      $('i3').style.color = 'red';
       a.insertBefore($('i3'), a.firstChild);
-    }));
+    }, 1));
+
+  it('sends the element alone, not the subtree a snapshot stored for it', async () => {
+    page(10);
+    start();
+    await settle();
+    const a = $('a');
+    a.insertBefore($('i3'), a.firstChild);
+    await settle();
+    const add = muts()[0].adds[0] as unknown as {
+      node: { childNodes: unknown[] };
+    };
+    expect(add.node.childNodes).toEqual([]);
+    expect(JSON.stringify(muts())).not.toContain('deep 3');
+  });
+
+  it('keeps in place an element whose attributes changed in an earlier batch', () =>
+    inPlace(
+      () => {
+        const a = $('a');
+        a.insertBefore($('i3'), a.firstChild);
+        a.appendChild($('i4'));
+      },
+      2,
+      () => {
+        $('i3').setAttribute('title', 'earlier');
+        $('i4').className = 'zz yy';
+        $('i4').removeAttribute('id');
+        $('a').children[9].id = 'i4';
+      },
+    ));
+
+  it('records an ordinary move when a rule reads the attribute that changed', () =>
+    demoted(
+      () => {
+        const a = $('a');
+        $('i3').setAttribute('data-x', '2');
+        a.appendChild($('i3'));
+      },
+      { blockSelector: '.blk, [data-x="1"]' },
+    ));
 
   it('records an ordinary move when the moved element became masked', () =>
     demoted(() => {
@@ -157,12 +222,32 @@ describe('moves within one parent (P16)', () => {
       a.classList.add('blk');
     }));
 
-  it('records an ordinary move when the parent moved to another parent', () =>
-    demoted(() => {
+  it('keeps in place an element and its parent moved to another parent', () =>
+    inPlace(() => {
       const a = $('a');
       a.appendChild($('i3'));
       $('box').appendChild(a);
-    }));
+    }, 2));
+
+  it('records an ordinary move to another parent that masks differently', async () => {
+    page(10);
+    $('box').classList.add('mk'); // before recording (text already sent is not re-masked when an ancestor changes)
+    start();
+    await settle();
+    $('c').appendChild($('i3'));
+    await settle();
+    expect(muts()[0].removes).toHaveLength(1);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+    expect(JSON.stringify(muts())).not.toContain('deep 3'); // re-serialized, masked
+  });
+
+  it('records an ordinary move to another parent when a selector has a combinator', () =>
+    demoted(
+      () => {
+        $('b').appendChild($('i3'));
+      },
+      { maskTextSelector: '#box span' },
+    ));
 
   it('records both moves in place when the parent moved within its own parent', async () => {
     page(10);
@@ -187,10 +272,11 @@ describe('moves within one parent (P16)', () => {
       { blockSelector: 'li:first-child' },
     ));
 
-  it('records an ordinary move of an element moved to another parent', () =>
-    demoted(() => {
+  it('keeps in place an element moved to another parent', () =>
+    inPlace(() => {
       $('b').appendChild($('i3'));
-    }));
+      $('c').insertBefore($('i4'), $('c').firstChild);
+    }, 2));
 
   it('records the removal of an element moved in place and then removed in the same batch', async () => {
     page(10);
@@ -269,7 +355,7 @@ describe('moves within one parent (P16)', () => {
           const ref = pick([...Array.from(from.children), null]);
           if (ref !== li) from.insertBefore(li, ref);
         } else if (x < 0.47) {
-          const to = from === a ? b : a;
+          const to = pick([a, b, c].filter((l) => l !== from));
           to.insertBefore(li, pick([...Array.from(to.children), null]));
         } else if (x < 0.52) li.remove();
         else if (x < 0.6) {
@@ -279,6 +365,7 @@ describe('moves within one parent (P16)', () => {
         } else if (x < 0.67) li.querySelector('u')!.textContent = 'chg' + k;
         else if (x < 0.73)
           li.classList.toggle(pick(marks ? ['mk', 'blk', 'zz'] : ['zz', 'yy']));
+        else if (x < 0.76) li.setAttribute('title', 't' + k + round);
         else if (x < 0.78) li.querySelector('span')?.remove();
         else if (x < 0.83) {
           const s = document.createElement('em');

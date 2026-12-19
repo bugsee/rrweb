@@ -12,7 +12,9 @@ import {
   createMaskCache,
   type ScrollPass,
   hasNonLocalSelectors,
-  isNodeMetaEqual,
+  ruleReferences,
+  ruleReadsChange,
+  type RuleReferences,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
 import { NodeType } from '@rrweb/types';
@@ -43,7 +45,10 @@ import { yieldToPage, afterFrame } from './yield';
 
 /** P16: a removal that may be half of a move within the parent, and whether `removes` still holds its entry. */
 type InPlaceMove = {
+  /** where it is added: the parent it left, or another one (no rule then relates an element to its ancestors) */
   parent: Node;
+  /** the parent it left */
+  from: Node;
   entry: removedNodeMutation;
   /** its removal was taken out of `removes` (a part decided to keep it) */
   dropped?: boolean;
@@ -223,6 +228,8 @@ export default class MutationBuffer {
   private partEmitted = false;
   /** The block and mask selectors depend on position or on other elements (null: not computed yet). */
   private positionalSelectors: boolean | null = null;
+  /** P16: what the block and mask rules read of an element (`ruleReferences`), once known */
+  private ruleRefs: RuleReferences | null = null;
 
   public init(options: MutationBufferParam) {
     (
@@ -1243,17 +1250,99 @@ export default class MutationBuffer {
         this.unmaskInputSelector,
       ]);
     if (this.positionalSelectors) return false;
-    // in this document, not in a shadow tree or a detached one
-    return parent.getRootNode() === this.doc;
+    return this.inPlaceParent(parent);
+  }
+
+  /** P16: a parent a move in place may be under: in this document, not in a shadow tree or a detached one. */
+  private inPlaceParent(parent: Node): boolean {
+    return !isShadowRoot(parent) && parent.getRootNode() === this.doc;
+  }
+
+  private rules(): RuleReferences {
+    return (this.ruleRefs ||= ruleReferences(
+      [
+        this.blockSelector,
+        this.unblockSelector,
+        this.maskTextSelector,
+        this.unmaskTextSelector,
+        this.unmaskInputSelector,
+      ],
+      [this.blockClass, this.maskTextClass, this.unmaskTextClass],
+    ));
+  }
+
+  /**
+   * P16: whether the replay can keep `n` as it has it: the same kind of node, blocked or not as it was, and every
+   * attribute that differs from what was sent (changes since, applied by their attribute mutations) one no block or
+   * mask rule reads, so that nothing under it would be serialized differently either.
+   */
+  private keepsAsSent(sent: serializedNodeWithId, now: serializedNodeWithId) {
+    if (sent.type !== NodeType.Element || now.type !== NodeType.Element)
+      return false;
+    if (
+      sent.tagName !== now.tagName ||
+      !!sent.isSVG !== !!now.isSVG ||
+      !!sent.needBlock !== !!now.needBlock
+    )
+      return false;
+    const refs = this.rules();
+    const a = sent.attributes;
+    const b = now.attributes;
+    for (const name of Object.keys(a).concat(Object.keys(b))) {
+      // rr_ values are taken at serialization (scroll offsets, sizes, media state): not rules, not kept in sync
+      if (name.startsWith('rr_')) continue;
+      if (ruleReadsChange(refs, name, a[name], b[name])) return false;
+    }
+    return true;
+  }
+
+  /**
+   * P16, a move to another parent: whether everything under `n` is masked and blocked the same under both parents. With
+   * no selector relating an element to its ancestors, an element's state is its own rules' or, without one, its
+   * parent chain's: the same for both chains when each parent is neither blocked nor under a blocked element, masks text
+   * alike, and is alike under the input unmask rule.
+   */
+  private sameContext(from: Node, to: Node): boolean {
+    // (never asked with a combinator or an unreadable rule: `genAdds` keeps such a move ordinary)
+    for (const p of [from, to])
+      if (
+        isBlockedForRecord(
+          p,
+          this.blockClass,
+          this.blockSelector,
+          this.unblockSelector,
+          true,
+        )
+      )
+        return false;
+    const masks = (p: Node) =>
+      needMaskingText(
+        p,
+        this.maskTextClass,
+        this.maskTextSelector,
+        this.unmaskTextClass,
+        this.unmaskTextSelector,
+        this.maskAllText,
+      );
+    if (masks(from) !== masks(to)) return false;
+    const unmaskInput = this.unmaskInputSelector;
+    if (unmaskInput) {
+      const under = (p: Node) =>
+        p.nodeType === Node.ELEMENT_NODE &&
+        !!(p as Element).closest(unmaskInput);
+      if (under(from) !== under(to)) return false;
+    }
+    return (from as Element).namespaceURI === (to as Element).namespaceURI;
   }
 
   /**
    * P16: decide the moves in place of this batch against the live DOM, before the mirror forgets the removed subtrees.
-   * A move stays one only if the node is still under the parent it left, that parent and its ancestors are neither
-   * added, moved nor removed in the batch (a move in place of an ancestor is fine: its subtree is kept as well) and
-   * the parent is not blocked, and the node serializes exactly as the replay has it (`isNodeMetaEqual`, the check the
-   * replayer makes before it reuses a node). The others are demoted to an ordinary move. Returns the serialized form of
-   * each move kept, for this emit only (a part emitted later decides again).
+   * A move stays one only if the node is still under the parent it was added to, that parent and its ancestors are
+   * neither added, moved nor removed in the batch (a move in place of an ancestor is fine: its subtree is kept as well)
+   * and the parent is not blocked; a move to another parent also needs the parent it left in the page and alike
+   * (`sameContext`); and the replay can keep the node as it has it (`keepsAsSent`). The others are demoted to an
+   * ordinary move. Returns, for each move kept, what was sent for it (the add then makes the replayer reuse the node),
+   * for this emit only (a part emitted later decides again).
    */
   private decideInPlace(): Map<Node, serializedNodeWithId> {
     const kept = new Map<Node, serializedNodeWithId>();
@@ -1266,6 +1355,12 @@ export default class MutationBuffer {
         inDom(move.parent) &&
         this.mirror.hasNode(n) &&
         this.mirror.hasNode(move.parent);
+      // another parent: the one it left still in the page (its context is read live), and alike
+      if (ok && move.from !== move.parent)
+        ok =
+          inDom(move.from) &&
+          !this.removesSubTreeCache.has(move.from) &&
+          this.sameContext(move.from, move.parent);
       for (let a: Node | null = move.parent; ok && a; a = dom.parentNode(a))
         if (
           ((this.addedSet.has(a) || this.movedSet.has(a)) &&
@@ -1288,8 +1383,19 @@ export default class MutationBuffer {
       if (ok) {
         const sent = this.mirror.getMeta(n);
         const sn = this.serializeAdded(n, false, maskCache);
-        ok = !!sn && !!sent && isNodeMetaEqual(sent, sn);
-        if (ok && sn) kept.set(n, sn);
+        ok = !!sn && !!sent && this.keepsAsSent(sent, sn);
+        if (ok && sent) {
+          // the add carries what the replay has, so that it reuses the node (`isNodeMetaEqual` on what it stored);
+          // the attribute changes since then were applied by their attribute mutations, and this batch's follow it
+          this.mirror.add(n, sent);
+          // the element alone: what a snapshot stored for it holds its serialized subtree (not compared, not sent)
+          kept.set(
+            n,
+            sent.type === NodeType.Element && sent.childNodes.length
+              ? { ...sent, childNodes: [] }
+              : sent,
+          );
+        }
       }
       if (!ok) {
         this.demoteInPlace(n);
@@ -1630,7 +1736,11 @@ export default class MutationBuffer {
             // P16: maybe half of a move within the parent: its subtree is cached at the end of the callback, unless
             // it is added back under the same parent before then
             if (this.inPlaceEligible(n, m.target))
-              this.inPlaceRemoved.set(n, { parent: m.target, entry });
+              this.inPlaceRemoved.set(n, {
+                parent: m.target,
+                from: m.target,
+                entry,
+              });
             else processRemoves(n, this.removesSubTreeCache);
           }
           this.mapRemoves.push(n);
@@ -1687,8 +1797,16 @@ export default class MutationBuffer {
       }
       // P16: back under the parent it left in this callback: one add for it, its subtree is not walked
       const removed = this.inPlaceRemoved.get(n);
-      if (removed && removed.parent === target) {
+      if (
+        removed &&
+        target &&
+        (removed.from === target ||
+          (this.inPlaceParent(target) &&
+            !this.rules().combinators &&
+            !this.rules().all))
+      ) {
         this.inPlaceRemoved.delete(n);
+        removed.parent = target;
         this.inPlaceMoves.set(n, removed);
         this.callbackAdds++;
         return;
