@@ -26,12 +26,19 @@ export class MutationStormManager {
   private isDocBlocked: (doc: Document) => boolean = () => false;
   /** P12: the main-thread time one mutation emit may take before it emits what it has and yields (null: no limit). */
   public readonly emitBudgetMs: number | null;
+  /** P15: a sliced batch adding or moving at least this many nodes is serialized after the next frame (Infinity: off). */
+  public readonly afterFrameMinNodes: number;
 
   constructor(
     options: MutationStormOptions | undefined,
     emitBudgetMs: number | null = null,
+    afterFrameMinNodes: number | null = null,
   ) {
     this.emitBudgetMs = emitBudgetMs;
+    this.afterFrameMinNodes =
+      emitBudgetMs !== null && afterFrameMinNodes !== null
+        ? Math.max(1, afterFrameMinNodes)
+        : Infinity;
     const snapshot = options ? options.snapshot ?? {} : false;
     const coalesce = options ? options.coalesce ?? {} : false;
     this.snapshotEnabled = snapshot !== false;

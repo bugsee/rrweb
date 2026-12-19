@@ -36,7 +36,7 @@ import {
 import dom from '@rrweb/utils';
 import { AddRate, MutationStormManager } from './mutation-storm';
 import { callbackWrapper } from './error-handler';
-import { yieldToPage } from './yield';
+import { yieldToPage, afterFrame } from './yield';
 
 // a buffer built without one (direct construction, as in tests) has the storm handling off
 const NO_STORM = new MutationStormManager(undefined);
@@ -197,6 +197,8 @@ export default class MutationBuffer {
   private pendingTakenByRemoval = false;
   /** The deadline of the observer callback in progress, which its `emit` shares (it walked first). */
   private callbackDeadline: number | null = null;
+  /** P15: this batch is emitted after the next frame; the batches of the callbacks before then join it. */
+  private frameDeferred = false;
 
   public init(options: MutationBufferParam) {
     (
@@ -324,6 +326,20 @@ export default class MutationBuffer {
         // emitted in a later task: what was captured is re-masked under the rules of then (`remaskHeld`)
         this.heldAcrossTasks = true;
         return;
+      }
+    }
+    // P15: a large batch waits for the next frame (see `sliceMutations.afterFrameMinNodes`), and what later callbacks
+    // add before then joins it. Not a storm (its checkout is taken now, as before), nor while a snapshot pass holds
+    // the buffer or the page is frozen (nothing is emitted then anyway).
+    if (!this.stormed && !this.locked && !this.frozen) {
+      if (this.frameDeferred) return;
+      if (
+        this.callbackDeadline !== null &&
+        this.addedSet.size + this.movedSet.size >=
+          this.mutationStormManager.afterFrameMinNodes
+      ) {
+        this.frameDeferred = true;
+        return this.scheduleContinuation(true);
       }
     }
     this.emit(); // clears buffer if not locked/frozen
@@ -1089,14 +1105,18 @@ export default class MutationBuffer {
     return true;
   }
 
-  /** P12: continue a sliced emit in a later task, once the page had its turn. */
-  private scheduleContinuation() {
+  /**
+   * P12: continue a sliced emit in a later task, once the page had its turn. P15: or after the next frame, for a batch
+   * deferred to it (a continuation already scheduled is sooner, and it emits the batch).
+   */
+  private scheduleContinuation(nextFrame = false) {
     this.heldAcrossTasks = true;
     if (this.continuationScheduled) return;
     this.continuationScheduled = true;
-    yieldToPage(
+    (nextFrame ? afterFrame : yieldToPage)(
       callbackWrapper(() => {
         this.continuationScheduled = false;
+        this.frameDeferred = false;
         this.emit(); // nothing if a change in between already emitted the rest, or the buffer is locked or frozen
       }),
     );

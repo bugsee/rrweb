@@ -401,6 +401,7 @@ function record<T = eventWithTime>(
   const mutationStormManager = new MutationStormManager(
     mutationStorm,
     sliceMutations ? sliceMutations.budgetMs ?? 30 : null,
+    sliceMutations ? sliceMutations.afterFrameMinNodes ?? null : null,
   );
 
   canvasManager = new CanvasManager({
