@@ -301,7 +301,7 @@ describe('sliced mutation emit', () => {
       // (a re-add without a remove is how rrweb records some moves, sliced or not: only the replay is compared)
       expect(replay(events)).toBe(expectedFor(OPTS));
     }
-  });
+  }, 30_000); // ~1.6 s locally; CI runners are several times slower, and vitest 5 runs more files at once
 
   it('walks a large insertion across tasks too, against the DOM as it is then', async () => {
     document.body.innerHTML = '<main id="m"></main><aside id="a"></aside>';
