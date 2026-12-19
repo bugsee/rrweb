@@ -76,7 +76,7 @@ function patchGLPrototype(
       handlers.push(restoreHandler);
     } catch {
       const hookHandler = hookSetter<typeof prototype>(prototype, prop, {
-        set(v) {
+        set(this: WebGLRenderingContext | WebGL2RenderingContext, v) {
           // A blocked canvas records nothing, property setters included (same check as the method wrapper).
           // An OffscreenCanvas (no `tagName`) is not in the DOM, so it cannot be blocked.
           if (

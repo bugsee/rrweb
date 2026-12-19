@@ -72,7 +72,7 @@ export default function initCanvas2DMutationObserver(
         win.CanvasRenderingContext2D.prototype,
         prop,
         {
-          set(v) {
+          set(this: CanvasRenderingContext2D, v) {
             // A blocked canvas records nothing, property setters included (same check as the method wrapper).
             if (
               isBlockedForRecord(

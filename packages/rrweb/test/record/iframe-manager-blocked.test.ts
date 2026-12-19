@@ -548,8 +548,9 @@ describe('IframeManager: the unblock signal (bugsee-javascript#147)', () => {
     withMirror(t);
     t.manager.attachIframe(t.iframe, t.childSn);
     let blocked = true;
-    (t.manager as unknown as { isIframeBlocked: () => boolean }).isIframeBlocked =
-      () => blocked;
+    (
+      t.manager as unknown as { isIframeBlocked: () => boolean }
+    ).isIframeBlocked = () => blocked;
     t.manager.releaseBlockedIframes(t.iframe);
     t.mutationCb.mockClear();
     expect(t.manager.attachIframe(t.iframe, t.childSn)).toBe(false);
@@ -575,9 +576,9 @@ describe('IframeManager: the unblock signal (bugsee-javascript#147)', () => {
   it('refuses an attach whose iframe lives in a document that was released (gated until the next full snapshot)', () => {
     const t = setup(() => false);
     withMirror(t);
-    (t.manager as unknown as { releasedDocs: WeakSet<Document> }).releasedDocs.add(
-      t.iframe.ownerDocument,
-    );
+    (
+      t.manager as unknown as { releasedDocs: WeakSet<Document> }
+    ).releasedDocs.add(t.iframe.ownerDocument);
     expect(t.manager.attachIframe(t.iframe, t.childSn)).toBe(false);
     expect(t.mutationCb).not.toHaveBeenCalled();
     expect(t.loadListener).not.toHaveBeenCalled();

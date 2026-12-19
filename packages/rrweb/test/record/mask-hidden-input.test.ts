@@ -60,8 +60,11 @@ describe('record — hidden inputs under maskAllInputs', () => {
       )
       .flatMap(
         (e) =>
-          (e.data as { attributes: Array<{ attributes: Record<string, unknown> }> })
-            .attributes,
+          (
+            e.data as {
+              attributes: Array<{ attributes: Record<string, unknown> }>;
+            }
+          ).attributes,
       )
       .map((a) => a.attributes.value)
       .filter((v) => v !== undefined);

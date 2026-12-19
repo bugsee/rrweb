@@ -1,7 +1,9 @@
 name: ESLint Check
 
 on:
+  # PRs run on pull_request; push only for main, so a PR's branch is not linted twice
   push:
+    branches: [main]
     paths-ignore:
       - '**/*.md'
       - '.changeset/**'
@@ -15,23 +17,23 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  eslint_check_upload:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+  eslint_check:
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    name: ESLint Check and Report Upload
+    name: ESLint Check
 
     steps:
       - name: Checkout pull request head
         if: github.event_name == 'pull_request'
-        uses: useblacksmith/checkout@v1
+        uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Checkout current branch
         if: github.event_name != 'pull_request'
-        uses: useblacksmith/checkout@v1
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Setup Node
@@ -49,15 +51,3 @@ jobs:
           PUPPETEER_SKIP_DOWNLOAD: true
       - name: Eslint Check
         run: yarn turbo run lint
-      - name: Publish package previews
-        if: github.event_name == 'pull_request'
-        run: yarn pkg-pr-new publish './packages/*' './packages/plugins/*' --previewVersion --no-template --commentWithSha --no-compact
-      - name: Save Code Linting Report JSON
-        run: yarn lint:report
-        # Continue to the next step even if this fails
-        continue-on-error: true
-      - name: Upload ESLint Report
-        uses: actions/upload-artifact@v4
-        with:
-          name: eslint_report.json
-          path: eslint_report.json

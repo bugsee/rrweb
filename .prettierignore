@@ -110,3 +110,6 @@
 packages/rrweb-player/.svelte-kit/generated/*
 packages/rrweb-player/.svelte-kit/ambient.d.ts
 packages/rrweb-player/.svelte-kit/non-ambient.d.ts
+
+# Bugsee: the port ledger is a table of long rows, edited by every fork PR; reformatting it would conflict them all
+BUGSEE_PORT.md

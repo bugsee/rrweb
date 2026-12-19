@@ -376,7 +376,9 @@ describe('blocked same-origin iframes in a real browser', function () {
     await new Promise((r) => setTimeout(r, 300));
     const attaches = events
       .map((e) => e.data as any)
-      .filter((d) => d.source === IncrementalSource.Mutation && d.isAttachIframe);
+      .filter(
+        (d) => d.source === IncrementalSource.Mutation && d.isAttachIframe,
+      );
     expect(attaches).toHaveLength(1);
     expect(attaches[0].adds).toHaveLength(1);
     expect(attaches[0].attributes).toEqual([
