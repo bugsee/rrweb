@@ -243,11 +243,51 @@ describe('scroll tracker (real browser)', function () {
       (a) => a.node.type === NodeType.Element && a.node.attributes.id === 'sc',
     );
     expect(add).toBeDefined();
-    const fromScroll = scrolls(events).find((s) => s.id === add!.node.id);
     expect(
       (add!.node as { attributes: Record<string, unknown> }).attributes
-        .rr_scrollTop ?? fromScroll?.y,
+        .rr_scrollTop,
     ).toBe(250);
+    // the replayer applies no rr_scrollTop to an added node: a Scroll event with its id follows the add
+    const addAt = events.findIndex(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.Mutation &&
+        e.data.adds.some((a) => a.node.id === add!.node.id),
+    );
+    const scrollAt = events.findIndex(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.Scroll &&
+        e.data.id === add!.node.id,
+    );
+    expect(scrollAt).toBeGreaterThan(addAt);
+    expect(events[scrollAt].data).toMatchObject({ y: 250 });
+    await page.close();
+  });
+
+  it('reads every element in a checkout of a hidden page (it dispatches no scroll events)', async () => {
+    const { page, events, frame, settle } = await open(
+      `${scroller('seen')}${scroller('unseen')}${rows(50)}`,
+      {},
+    );
+    await settle();
+    await page.evaluate(() => {
+      document.getElementById('seen')!.scrollTop = 40;
+    });
+    await frame();
+    // the page is hidden: a scroll by script has no event until it renders again
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => true,
+      });
+      document.getElementById('unseen')!.scrollTop = 70;
+      (window as unknown as IWindow).rrweb.record.takeFullSnapshot(true);
+    });
+    await settle();
+    const checkout = byId(fullSnapshots(events)[1].data.node);
+    expect(checkout.get('seen').attributes.rr_scrollTop).toBe(40);
+    expect(checkout.get('unseen').attributes.rr_scrollTop).toBe(70);
     await page.close();
   });
 

@@ -11,6 +11,11 @@
  *
  * Remembered elements are read live: an offset that went back to 0 (a scroll back, a removal) is seen.
  *
+ * Scroll events are dispatched with the next rendering of the page, not when the offset changes, and a hidden page
+ * does not render. So while a document is hidden a pass reads all of its elements; and an element scrolled by script
+ * in the frame a pass runs in is missed by that pass and corrected by its Scroll event right after it (a player that
+ * starts at that snapshot shows it unscrolled until then).
+ *
  * Not covered: elements inside a shadow root (their scroll events reach only that root's listener, which may start
  * after they scrolled); a pass reads them as one without a tracker does.
  */
@@ -55,8 +60,15 @@ export class ScrollTracker {
   public mustRead(el: Element, pass: ScrollPass, newlyAdded: boolean) {
     if (this.scrolled.has(el)) return true;
     if (newlyAdded) return false;
-    const since = this.watched.get(el.ownerDocument);
-    return since === undefined || since >= pass.tick;
+    const doc = el.ownerDocument;
+    const since = this.watched.get(doc);
+    if (since === undefined || since >= pass.tick) return true;
+    // a hidden page dispatches no scroll events (they wait for its rendering): an offset may have changed unseen
+    if (pass.doc !== doc) {
+      pass.doc = doc;
+      pass.hidden = !!doc.hidden;
+    }
+    return pass.hidden === true;
   }
 
   /** Remember an element a read found at a non-zero offset. */
@@ -69,4 +81,7 @@ export class ScrollTracker {
 export type ScrollPass = {
   tracker: ScrollTracker;
   tick: number;
+  /** the document last asked about, and whether it is hidden (read once per document and pass) */
+  doc?: Document;
+  hidden?: boolean;
 };

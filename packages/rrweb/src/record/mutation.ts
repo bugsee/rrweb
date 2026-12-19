@@ -13,6 +13,7 @@ import {
   type ScrollPass,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
+import { NodeType } from '@rrweb/types';
 import type {
   mutationRecord,
   textCursor,
@@ -112,6 +113,7 @@ export default class MutationBuffer {
   private removesSubTreeCache = new Set<Node>();
 
   private mutationCb: observerParam['mutationCb'];
+  private scrollCb: observerParam['scrollCb'] | undefined;
   private blockClass: observerParam['blockClass'];
   private blockSelector: observerParam['blockSelector'];
   private unblockSelector: observerParam['unblockSelector'];
@@ -146,6 +148,12 @@ export default class MutationBuffer {
    * element that scrolled before a sliced emit reached it has no id for its scroll event, so the add carries it.
    */
   private scrollPass: ScrollPass | undefined;
+  /**
+   * P14: added elements this batch serialized with a scroll offset. The replayer does not apply `rr_scrollLeft/Top` to
+   * an added node (only a full snapshot's rebuild does), so each gets a Scroll event once the batch is complete (its
+   * content too: a part may send the element before its children).
+   */
+  private addedScrolled: Node[] = [];
 
   // Bugsee P9 (mutation storms, see mutation-storm.ts)
   /** This batch is replaced by a checkout: nothing more is collected and `emit` serializes nothing. */
@@ -194,6 +202,7 @@ export default class MutationBuffer {
     (
       [
         'mutationCb',
+        'scrollCb',
         'blockClass',
         'blockSelector',
         'unblockSelector',
@@ -590,6 +599,7 @@ export default class MutationBuffer {
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
+    this.addedScrolled = [];
   }
 
   public emit = () => {
@@ -870,6 +880,11 @@ export default class MutationBuffer {
           node: sn,
         });
         addedIds.add(sn.id);
+        if (
+          sn.type === NodeType.Element &&
+          (sn.attributes.rr_scrollLeft || sn.attributes.rr_scrollTop)
+        )
+          this.addedScrolled.push(n);
       }
     }
 
@@ -955,14 +970,23 @@ export default class MutationBuffer {
 
     // the batch is complete: its state goes, even when nothing in it is emitted (a move left in `movedSet` would hide a
     // later move of the same node from `genAdds`)
+    const scrolled = this.addedScrolled;
     this.resetBuffer();
 
-    if (empty) {
-      return;
-    }
-
-    this.mutationCb(payload);
+    if (!empty) this.mutationCb(payload);
+    if (scrolled.length) this.emitAddedScrolls(scrolled);
   };
+
+  /** P14: the offsets of scrolled elements this batch added, as Scroll events after the batch (see `addedScrolled`). */
+  private emitAddedScrolls(scrolled: Node[]) {
+    if (!this.scrollCb) return;
+    for (const n of scrolled) {
+      const id = this.mirror.getId(n);
+      if (id === -1 || !inDom(n)) continue; // removed meanwhile
+      const el = n as Element;
+      this.scrollCb({ id, x: el.scrollLeft, y: el.scrollTop });
+    }
+  }
 
   /**
    * P12, one step of the walk (`walkPending`, budgeted): below a node sent already (in the mirror), each node not

@@ -201,6 +201,7 @@ export type observerParam = {
 export type MutationBufferParam = Pick<
   observerParam,
   | 'mutationCb'
+  | 'scrollCb'
   | 'blockClass'
   | 'blockSelector'
   | 'unblockSelector'

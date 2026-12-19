@@ -17,7 +17,7 @@ import dom, { patch } from '@rrweb/utils';
 
 type BypassOptions = Omit<
   MutationBufferParam,
-  'doc' | 'mutationCb' | 'mirror' | 'shadowDomManager'
+  'doc' | 'mutationCb' | 'scrollCb' | 'mirror' | 'shadowDomManager'
 > & {
   sampling: SamplingStrategy;
 };
@@ -70,6 +70,9 @@ export class ShadowDomManager {
         doc,
         mutationCb: (m) => {
           if (!this.isDocBlocked(ownerDoc)) this.mutationCb(m);
+        },
+        scrollCb: (p) => {
+          if (!this.isDocBlocked(ownerDoc)) this.scrollCb(p);
         },
         mirror: this.mirror,
         shadowDomManager: this,
