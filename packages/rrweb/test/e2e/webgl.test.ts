@@ -105,7 +105,7 @@ describe('e2e webgl', () => {
     );
 
     await waitForRAF(page);
-    await page.waitForTimeout(100);
+    await new Promise((r) => setTimeout(r, 100));
     const snapshots: eventWithTime[] = (await page.evaluate(
       'window.snapshots',
     )) as eventWithTime[];

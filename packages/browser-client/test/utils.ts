@@ -15,7 +15,7 @@ export async function launchPuppeteer(
   ];
 
   return await puppeteer.launch({
-    headless: process.env.PUPPETEER_HEADLESS ? 'new' : false,
+    headless: !!process.env.PUPPETEER_HEADLESS,
     defaultViewport: {
       width: 1920,
       height: 1080,

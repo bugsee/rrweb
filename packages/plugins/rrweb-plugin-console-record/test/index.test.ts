@@ -21,12 +21,12 @@ export async function launchPuppeteer(
 
 export function assertSnapshot(snapshots: eventWithTime[]) {
   expect(snapshots).toBeDefined();
-  // the line:column of a frame in the evaluated test function depends on how the test file was transpiled, not on the
-  // plugin: keep the frame, drop its position
+  // A frame in the evaluated test function: its line:column depends on how the test file was transpiled, and its
+  // name on the Puppeteer version (`pptr:<caller>` since 22). Neither is the plugin's: keep the frame, as one name.
   expect(
     stringifySnapshots(snapshots).replace(
-      /(__puppeteer_evaluation_script__):\d+:\d+/g,
-      '$1:<line>:<column>',
+      /(?:__puppeteer_evaluation_script__|pptr:[^:"\\]*):\d+:\d+/g,
+      '__puppeteer_evaluation_script__:<line>:<column>',
     ),
   ).toMatchSnapshot();
 }
