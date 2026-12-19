@@ -44,6 +44,27 @@ const clock = () =>
 const moveKey = (id: number, parentId: number) => `${id}@${parentId}`;
 
 /**
+ * P11/P12: a held value under the masking rules as they are now. Only tightens, and never masks a masked value twice
+ * when the raw value is known (`raw`; `plain` is what capture makes of it with no masking rule): a value no rule
+ * redacts now keeps what was captured (a redaction made at capture stays); one not redacted at capture gets the
+ * redaction of now, from the raw value; one redacted the same way both times stays. Redacted at capture and now
+ * differently, or with no raw value kept, the rules of now apply to the captured value (both redactions hold).
+ */
+function tighten(
+  captured: string,
+  raw: string | null,
+  plain: string | null,
+  mask: (v: string) => string,
+): string {
+  if (raw === null || plain === null) return mask(captured);
+  const now = mask(raw);
+  if (now === raw) return captured;
+  if (captured === plain) return now;
+  if (now === captured) return captured;
+  return mask(captured);
+}
+
+/**
  * controls behaviour of a MutationObserver
  */
 export default class MutationBuffer {
@@ -145,6 +166,8 @@ export default class MutationBuffer {
    * also says that what is below them is moved, not removed (their pending descendants are under a removed subtree).
    */
   private movedEmitted = new Set<Node>();
+  /** The moves of `movedSet` not in `movedEmitted`: what `emit` adds (each part goes over these only). */
+  private movesPending = new Set<Node>();
   /**
    * Subtrees of added or moved nodes not walked yet (`genAdds`, sliced): [node, target]. They are walked against the live
    * DOM, under the same budget, before anything is serialized, so `addedSet` is complete whenever `emit` serializes.
@@ -198,9 +221,12 @@ export default class MutationBuffer {
   }
 
   public freeze() {
-    // P12: work accepted before the freeze (a sliced batch in progress) is emitted now, not held with what follows
-    if (this.hasSlicedWork()) this.emitUnbudgeted();
-    this.frozen = true;
+    try {
+      // P12: work accepted before the freeze (a sliced batch in progress) is emitted now, not held with what follows
+      if (this.hasSlicedWork()) this.emitUnbudgeted();
+    } finally {
+      this.frozen = true; // frozen even if that emit failed
+    }
   }
 
   public unfreeze() {
@@ -255,8 +281,12 @@ export default class MutationBuffer {
     if (
       this.callbackDeadline !== null &&
       !this.walkPending(this.callbackDeadline)
-    )
+    ) {
+      // what this callback walked counts toward the coalescing rate (P9) now; the rest as it is walked (`walkPending`)
+      if (this.mutationStormManager.coalesces)
+        this.addRate.add(Date.now(), this.callbackAdds);
       return this.scheduleContinuation();
+    }
     if (!this.stormed) this.checkStorm();
     const storm = this.mutationStormManager;
     if (storm.coalesces && !this.stormed) {
@@ -448,18 +478,16 @@ export default class MutationBuffer {
           this.maskAllText,
         )
       ) {
-        // the raw value, so a value masked at capture is not masked twice
-        const raw = this.rawTexts.has(t) ? this.rawTexts.get(t) : t.value;
-        if (raw)
-          t.value = this.maskTextFn
-            ? this.maskTextFn(raw, closestElementOfNode(t.node))
-            : raw.replace(/[\S]/g, '*');
+        const el = closestElementOfNode(t.node);
+        const mask = (v: string) =>
+          this.maskTextFn ? this.maskTextFn(v, el) : v.replace(/[\S]/g, '*');
+        const raw = this.rawTexts.get(t);
+        t.value = tighten(t.value, raw ?? null, raw ?? null, mask);
       }
       return true;
     });
     this.attributes = this.attributes.filter((a) => !blocked(a.node));
-    // Attribute and input values under the rules as they are now. Only tightens: a value is replaced only when its
-    // rule redacts it now; one redacted at capture stays so if a rule allows more now. An emptied field stays empty.
+    // Attribute and input values under the rules as they are now (see `tighten`). An emptied field stays empty.
     for (const a of this.attributes) {
       const el = a.node as HTMLElement;
       const tagName = toLowerCase(el.tagName);
@@ -467,26 +495,29 @@ export default class MutationBuffer {
       for (const [name, captured] of Object.entries(a.attributes)) {
         if (typeof captured !== 'string' || !captured || name === 'style')
           continue;
-        // the rules apply to the raw value, so a value masked at capture is not masked twice; it is replaced only
-        // when a rule redacts it now (from the raw value), so a redaction made at capture is kept
-        const value = rawOf && name in rawOf ? rawOf[name] : captured;
-        if (value === null) continue;
+        const attr = toLowerCase(name);
+        const raw = rawOf && name in rawOf ? rawOf[name] : null;
+        // the value as captured with no masking rule at all
+        const plain =
+          raw === null
+            ? null
+            : transformAttribute(this.doc, tagName, attr, raw, el, undefined);
         if (
           name === 'value' &&
           ['input', 'textarea', 'select'].includes(tagName)
         ) {
           // as when captured: the input rules, then the attribute rule (`maskAttributeFn` sees the value too)
-          const resolved = resolveInputValue({
-            element: el,
-            type: getInputType(el),
-            tagName,
-            value,
-            maskInputOptions: this.maskInputOptions,
-            maskInputFn: this.maskInputFn,
-            unmaskInputSelector: this.unmaskInputSelector,
-          });
-          let masked = resolved;
-          if (this.maskAttributeFn) {
+          const mask = (v: string) => {
+            const resolved = resolveInputValue({
+              element: el,
+              type: getInputType(el),
+              tagName,
+              value: v,
+              maskInputOptions: this.maskInputOptions,
+              maskInputFn: this.maskInputFn,
+              unmaskInputSelector: this.unmaskInputSelector,
+            });
+            if (!this.maskAttributeFn) return resolved;
             const viaFn = transformAttribute(
               this.doc,
               tagName,
@@ -495,8 +526,7 @@ export default class MutationBuffer {
               el,
               this.maskAttributeFn,
             );
-            if (
-              viaFn !==
+            return viaFn !==
               transformAttribute(
                 this.doc,
                 tagName,
@@ -505,33 +535,22 @@ export default class MutationBuffer {
                 el,
                 undefined,
               )
-            )
-              masked = viaFn ?? ''; // redacted: an absent value is an empty one
-          }
-          if (masked !== value) a.attributes[name] = masked;
+              ? viaFn ?? '' // redacted: an absent value is an empty one
+              : resolved;
+          };
+          a.attributes[name] = tighten(captured, raw, plain, mask);
           continue;
         }
         if (!this.maskAttributeFn) continue;
-        const masked = transformAttribute(
-          this.doc,
-          tagName,
-          toLowerCase(name),
-          value,
-          el,
-          this.maskAttributeFn,
-        );
-        if (
-          masked !==
-          transformAttribute(
-            this.doc,
-            tagName,
-            toLowerCase(name),
-            value,
-            el,
-            undefined,
-          )
-        )
-          a.attributes[name] = masked;
+        const fn = this.maskAttributeFn;
+        const mask = (v: string) => {
+          const masked = transformAttribute(this.doc, tagName, attr, v, el, fn);
+          return masked !==
+            transformAttribute(this.doc, tagName, attr, v, el, undefined)
+            ? masked ?? ''
+            : v;
+        };
+        a.attributes[name] = tighten(captured, raw, plain, mask);
       }
     }
   }
@@ -550,6 +569,7 @@ export default class MutationBuffer {
     this.addedSet = new Set<Node>();
     this.movedSet = new Set<Node>();
     this.movedEmitted = new Set<Node>();
+    this.movesPending = new Set<Node>();
     this.walkStack = [];
     this.pendingTakenByRemoval = false;
     this.heldAcrossTasks = false;
@@ -600,8 +620,7 @@ export default class MutationBuffer {
       this.mirror.removeNodeFromMap(this.mapRemoves.shift()!);
     }
 
-    for (const n of this.movedSet) {
-      if (this.movedEmitted.has(n)) continue; // P12: serialized by an earlier part of this batch
+    for (const n of this.movesPending) {
       const parentNode = dom.parentNode(n);
       if (
         this.removesSubTreeCache.has(parentNode as Node) &&
@@ -897,8 +916,12 @@ export default class MutationBuffer {
       this.attributes = [];
       this.attributeMap = new WeakMap<Node, attributeCursor>();
       this.removes = [];
-      for (const m of this.movedSet)
-        if (!this.addedSet.has(m)) this.movedEmitted.add(m);
+      // the moves this part took (serialized or dropped) are done; it goes over the pending ones only
+      for (const m of this.movesPending)
+        if (!this.addedSet.has(m)) {
+          this.movesPending.delete(m);
+          this.movedEmitted.add(m);
+        }
       this.scheduleContinuation();
       if (!empty) this.mutationCb(payload);
       return;
@@ -983,6 +1006,21 @@ export default class MutationBuffer {
    * meanwhile is walked where it is now: the walk reads the live DOM, as `emit` does.
    */
   private walkPending(deadline: number): boolean {
+    // P9: the nodes a walk outside an observer callback adds count toward the coalescing rate too
+    const before = this.callbackAdds;
+    try {
+      return this.walkPendingUntil(deadline);
+    } finally {
+      if (
+        this.callbackDeadline === null &&
+        this.mutationStormManager.coalesces &&
+        this.callbackAdds > before
+      )
+        this.addRate.add(Date.now(), this.callbackAdds - before);
+    }
+  }
+
+  private walkPendingUntil(deadline: number): boolean {
     let walked = 0;
     while (this.walkStack.length) {
       // a checkout replaces this batch: it is handled in the emit that follows, in this task
@@ -1293,6 +1331,7 @@ export default class MutationBuffer {
             !this.movedEmitted.has(n)
           ) {
             deepDelete(this.movedSet, n);
+            deepDelete(this.movesPending, n);
           } else {
             this.removes.push({
               parentId,
@@ -1323,7 +1362,7 @@ export default class MutationBuffer {
     if (this.processedNodeManager.inOtherBuffer(n, this)) return;
 
     // P12: moved again after an earlier part emitted its move: a new move, added again in its new place
-    if (this.movedEmitted.delete(n)) this.movedSet.delete(n);
+    if (this.movedEmitted.delete(n)) this.movedSet.delete(n); // (not pending)
     // P12: a pending node (not serialized yet) added again, live, out of a subtree whose removal cached it (an earlier
     // part sent that subtree's root, then the page moved it): what is under it is not removed. Unsliced, a removed
     // subtree is either all serialized or dropped whole, so this never happens.
@@ -1347,6 +1386,7 @@ export default class MutationBuffer {
         return;
       }
       this.movedSet.add(n);
+      this.movesPending.add(n);
       let targetId: number | null = null;
       if (target && this.mirror.hasNode(target)) {
         targetId = this.mirror.getId(target);

@@ -485,6 +485,15 @@ function record<T = eventWithTime>(
     // consumer that starts a segment on a checkout's Meta never holds a Meta without its FullSnapshot
     if (!sliceSnapshot) emitMeta();
 
+    // P12: a synchronous checkout covers everything pending, so the buffers are locked and their sliced work dropped
+    // before the shadow observers are reset: stopping one flushes its buffer, which must not emit (an emit could
+    // even start a nested checkout, with `checkoutEveryNth`).
+    if (!sliceSnapshot)
+      mutationBuffers.forEach((buf) => {
+        buf.lock();
+        buf.discardSlicedWork();
+      });
+
     // When we take a full snapshot, old tracked StyleSheets need to be removed.
     stylesheetManager.reset();
 
@@ -494,9 +503,6 @@ function record<T = eventWithTime>(
     mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
     // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
     mutationBuffers.forEach((buf) => buf.dropStorm());
-    // and so is the rest of a sliced mutation batch (P12), unless the pass leaves it to the mutation (P11)
-    if (!sliceSnapshot)
-      mutationBuffers.forEach((buf) => buf.discardSlicedWork());
 
     const snapshotOptions = (
       slice?: SerializeSlice,
@@ -1258,7 +1264,16 @@ record.addAnnotation = (annotation: annotationData) => {
 
 record.freezePage = () => {
   canvasManager.freeze();
-  mutationBuffers.forEach((buf) => buf.freeze());
+  // every buffer is frozen even if one fails (P12: a buffer emits a batch in progress first); the first error after
+  const failures: unknown[] = [];
+  mutationBuffers.forEach((buf) => {
+    try {
+      buf.freeze();
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+  });
+  if (failures.length) throw failures[0];
 };
 
 record.takeFullSnapshot = (isCheckout?: boolean) => {

@@ -642,6 +642,47 @@ describe('sliced mutation emit', () => {
       expect(text).not.toContain('<<typed>>');
     });
 
+    it('keeps a redaction made at capture when its rule no longer matches', async () => {
+      document.body.innerHTML =
+        '<main id="m"></main><input id="in" class="priv" value="a"><p id="p" class="priv">x</p>';
+      events = [];
+      stop = record({
+        emit: (e) => events.push(e),
+        ...OPTS,
+        maskInputOptions: { text: true },
+        maskInputFn: (v: string) => v[0] + '*'.repeat(v.length - 1), // keeps the first character
+        maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+          (key === 'value' || key === 'data-secret') &&
+          el.classList.contains('priv')
+            ? '#####'
+            : value,
+        sliceMutations: { budgetMs: 0 },
+      });
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      const input = document.getElementById('in')!;
+      input.setAttribute('value', 'typed'); // captured as '#####'
+      const p = document.getElementById('p')!;
+      p.setAttribute('data-secret', 'hidden'); // captured as '#####'
+      await flushObserver();
+      input.classList.remove('priv'); // the attribute rule no longer redacts it
+      p.classList.remove('priv'); // nor this one: no rule redacts it now
+      await drain();
+      const values = mutations().flatMap((e) =>
+        (
+          e.data as {
+            attributes: Array<{ attributes: Record<string, unknown> }>;
+          }
+        ).attributes
+          .map((a) => a.attributes.value)
+          .filter((v) => v !== undefined),
+      );
+      expect(values.length).toBeGreaterThan(0);
+      for (const v of values) expect(v).not.toMatch(/^t/); // nothing of the raw value
+      expect(JSON.stringify(events)).not.toContain('hidden');
+    });
+
     it('records a change made in the same task as the stop', async () => {
       for (const sliced of [true, false]) {
         document.body.innerHTML = '<main id="m"></main>';
@@ -658,6 +699,81 @@ describe('sliced mutation emit', () => {
         stop = undefined;
         expect(replay(events)).toBe(live);
       }
+    });
+  });
+
+  describe('review round 5', () => {
+    it('counts a walk deferred to later tasks toward the coalescing rate', async () => {
+      document.body.innerHTML = '<main id="m"></main>';
+      start(OPTS, {
+        mutationStorm: {
+          snapshot: false,
+          coalesce: { nodesPerSecond: 500, windowMs: 60_000 },
+        },
+      });
+      await drain();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300)); // ~1,500 nodes, walked in parts
+      await flushObserver();
+      await drain();
+      const before = mutations().length;
+      document.getElementById('m')!.append('more'); // within the same second: coalesced
+      await flushObserver();
+      expect(mutations().length).toBe(before);
+    });
+
+    it('freezes every buffer even when the flush before a freeze fails', async () => {
+      document.body.innerHTML = '<main id="m"></main><div id="host"></div>';
+      const shadow = document
+        .getElementById('host')!
+        .attachShadow({ mode: 'open' });
+      shadow.innerHTML = '<section id="s"></section>';
+      let fail = false;
+      events = [];
+      stop = record({
+        emit: (e) => {
+          if (fail) throw new Error('sink failed');
+          events.push(e);
+        },
+        ...OPTS,
+        sliceMutations: { budgetMs: 0 },
+      });
+      // the shadow root's buffer (made by the first snapshot, so frozen first) has a batch in progress
+      shadow.getElementById('s')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      fail = true;
+      expect(() => record.freezePage()).toThrow('sink failed');
+      fail = false;
+      const count = events.length;
+      document.getElementById('m')!.append('while frozen'); // the document's buffer comes after the one that failed
+      shadow.append('while frozen'); // and the one that failed is frozen too
+      await drain();
+      expect(events.length).toBe(count); // frozen: nothing is emitted
+    });
+
+    it('emits nothing from a shadow buffer during a synchronous checkout', async () => {
+      document.body.innerHTML = '<main id="m"></main><div id="host"></div>';
+      const host = document.getElementById('host')!;
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = '<section id="s"></section>';
+      start(OPTS, { checkoutEveryNth: 1 });
+      await drain();
+      shadow.getElementById('s')!.insertAdjacentHTML('beforeend', rows(300)); // a sliced batch in the shadow buffer
+      await flushObserver();
+      // a change not delivered yet, then a checkout: its shadow observers are reset, which stops (and flushes) the
+      // shadow buffer
+      shadow.getElementById('s')!.append('same task');
+      record.takeFullSnapshot(true);
+      await drain();
+      // every Meta is followed by its FullSnapshot, with no checkout nested in another
+      const kinds = events
+        .map((e) => e.type)
+        .filter((t) => t === EventType.Meta || t === EventType.FullSnapshot);
+      for (let k = 0; k < kinds.length; k += 2) {
+        expect(kinds[k]).toBe(EventType.Meta);
+        expect(kinds[k + 1]).toBe(EventType.FullSnapshot);
+      }
+      expect(replay(events)).toBe(expectedFor(OPTS));
     });
   });
 });
