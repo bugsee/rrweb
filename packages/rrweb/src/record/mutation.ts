@@ -168,6 +168,8 @@ export default class MutationBuffer {
   private movedEmitted = new Set<Node>();
   /** The moves of `movedSet` not in `movedEmitted`: what `emit` adds (each part goes over these only). */
   private movesPending = new Set<Node>();
+  // the pending moves recorded since the last part seeded `addedSet` (each is seeded once, not rescanned every part)
+  private movesUnseeded = new Set<Node>();
   /**
    * Subtrees of added or moved nodes not walked yet (`genAdds`, sliced): [node, target]. They are walked against the live
    * DOM, under the same budget, before anything is serialized, so `addedSet` is complete whenever `emit` serializes.
@@ -301,6 +303,8 @@ export default class MutationBuffer {
             storm.coalesceWindowMs,
           );
         }
+        // emitted in a later task: what was captured is re-masked under the rules of then (`remaskHeld`)
+        this.heldAcrossTasks = true;
         return;
       }
     }
@@ -570,6 +574,7 @@ export default class MutationBuffer {
     this.movedSet = new Set<Node>();
     this.movedEmitted = new Set<Node>();
     this.movesPending = new Set<Node>();
+    this.movesUnseeded = new Set<Node>();
     this.walkStack = [];
     this.pendingTakenByRemoval = false;
     this.heldAcrossTasks = false;
@@ -620,16 +625,23 @@ export default class MutationBuffer {
       this.mirror.removeNodeFromMap(this.mapRemoves.shift()!);
     }
 
-    for (const n of this.movesPending) {
+    // The pending moves this part takes out of `addedSet` (serialized, dropped, or not seeded): done when it ends. Seeded
+    // are the moves recorded since the last part; the others are still in `addedSet`, unless a removal took pending nodes
+    // out of it (`pendingTakenByRemoval`), in which case every pending move is seeded again, and checked at the end.
+    const movesTaken: Node[] = [];
+    const rescan = this.pendingTakenByRemoval;
+    for (const n of rescan ? this.movesPending : this.movesUnseeded) {
       const parentNode = dom.parentNode(n);
       if (
         this.removesSubTreeCache.has(parentNode as Node) &&
         !this.movedSet.has(parentNode as Node)
       ) {
+        movesTaken.push(n);
         continue;
       }
       this.addedSet.add(n);
     }
+    this.movesUnseeded.clear();
 
     // P12: a budget for this emit. When it runs out, what was serialized so far is emitted and the rest of `addedSet`
     // stays in the buffer for a later task. That rest is a valid batch of its own: the walk below serializes a node
@@ -747,6 +759,7 @@ export default class MutationBuffer {
       }
 
       this.addedSet.delete(n); // don't re-iterate
+      if (this.movesPending.has(n)) movesTaken.push(n);
 
       if (!parentNode || parentId === -1) {
         missingParents.add(n); // ensure any added child nodes can also early-out
@@ -920,8 +933,8 @@ export default class MutationBuffer {
       this.attributeMap = new WeakMap<Node, attributeCursor>();
       this.removes = [];
       // the moves this part took (serialized or dropped) are done; it goes over the pending ones only
-      for (const m of this.movesPending)
-        if (!this.addedSet.has(m)) {
+      for (const m of rescan ? Array.from(this.movesPending) : movesTaken)
+        if (this.movesPending.has(m) && !this.addedSet.has(m)) {
           this.movesPending.delete(m);
           this.movedEmitted.add(m);
         }
@@ -930,11 +943,13 @@ export default class MutationBuffer {
       return;
     }
 
+    // the batch is complete: its state goes, even when nothing in it is emitted (a move left in `movedSet` would hide a
+    // later move of the same node from `genAdds`)
+    this.resetBuffer();
+
     if (empty) {
       return;
     }
-
-    this.resetBuffer();
 
     this.mutationCb(payload);
   };
@@ -1083,7 +1098,11 @@ export default class MutationBuffer {
 
   /** Whether what is captured now may be emitted in a later task (and re-masked then: `remaskHeld`). */
   private mayHold(): boolean {
-    return this.locked || this.mutationStormManager.emitBudgetMs !== null;
+    return (
+      this.locked ||
+      this.mutationStormManager.emitBudgetMs !== null ||
+      this.mutationStormManager.coalesces
+    );
   }
 
   private setRawAttribute(
@@ -1335,6 +1354,7 @@ export default class MutationBuffer {
           ) {
             deepDelete(this.movedSet, n);
             deepDelete(this.movesPending, n);
+            deepDelete(this.movesUnseeded, n);
           } else {
             this.removes.push({
               parentId,
@@ -1390,6 +1410,7 @@ export default class MutationBuffer {
       }
       this.movedSet.add(n);
       this.movesPending.add(n);
+      this.movesUnseeded.add(n);
       let targetId: number | null = null;
       if (target && this.mirror.hasNode(target)) {
         targetId = this.mirror.getId(target);

@@ -83,6 +83,8 @@ type SlicedPass = {
   /** Events are held from the pass's Meta until its FullSnapshot is emitted. */
   holding: boolean;
   held: HeldEvent[];
+  /** The pass's own Meta or FullSnapshot, being emitted: the one event that is not held (a sink's reentrant one is). */
+  own: eventWithoutTime | null;
   complete: () => void;
 };
 
@@ -240,6 +242,7 @@ function record<T = eventWithTime>(
   // P11: the time-sliced snapshot in progress. It refuses checkouts from its start until it has fully settled
   // (FullSnapshot emitted, buffers unlocked, held events delivered), so no other pass ever owns the buffers meanwhile.
   let pass: SlicedPass | null = null;
+  let settingUp = false;
   let stopping = false;
   let stopped = false;
   // A pass failed before its FullSnapshot was emitted: the mirror holds ids the replay never got, so incrementals are
@@ -250,7 +253,7 @@ function record<T = eventWithTime>(
   let emittingDoc: Document | null = null;
 
   wrappedEmit = (r: eventWithoutTime, isCheckout?: boolean) => {
-    if (pass && pass.holding) {
+    if (pass && pass.holding && r !== pass.own) {
       // nothing may come between the snapshot's Meta and its FullSnapshot; re-checked and re-stamped when released
       pass.held.push({
         r,
@@ -467,20 +470,18 @@ function record<T = eventWithTime>(
     if (!recordDOM) {
       return;
     }
-    // one at a time: the snapshot in progress is at least as recent as what asked for another; none while stopping
-    if (pass || stopping) return;
-    const emitMeta = () =>
-      wrappedEmit(
-        {
-          type: EventType.Meta,
-          data: {
-            href: window.location.href,
-            width: getWindowWidth(),
-            height: getWindowHeight(),
-          },
-        },
-        isCheckout,
-      );
+    // one at a time: the snapshot in progress is at least as recent as what asked for another; none while stopping, nor
+    // while one sets up (resetting the shadow observers flushes their buffers, whose emit can ask for a checkout)
+    if (pass || stopping || settingUp) return;
+    const metaEvent = (): eventWithoutTime => ({
+      type: EventType.Meta,
+      data: {
+        href: window.location.href,
+        width: getWindowWidth(),
+        height: getWindowHeight(),
+      },
+    });
+    const emitMeta = () => wrappedEmit(metaEvent(), isCheckout);
     // P11: a sliced pass emits its Meta when it ends, right before its FullSnapshot, so the two are never apart: a
     // consumer that starts a segment on a checkout's Meta never holds a Meta without its FullSnapshot
     if (!sliceSnapshot) emitMeta();
@@ -488,21 +489,28 @@ function record<T = eventWithTime>(
     // P12: a synchronous checkout covers everything pending, so the buffers are locked and their sliced work dropped
     // before the shadow observers are reset: stopping one flushes its buffer, which must not emit (an emit could
     // even start a nested checkout, with `checkoutEveryNth`).
-    if (!sliceSnapshot)
-      mutationBuffers.forEach((buf) => {
-        buf.lock();
-        buf.discardSlicedWork();
-      });
+    settingUp = true;
+    try {
+      if (!sliceSnapshot)
+        mutationBuffers.forEach((buf) => {
+          buf.lock();
+          buf.discardSlicedWork();
+        });
 
-    // When we take a full snapshot, old tracked StyleSheets need to be removed.
-    stylesheetManager.reset();
+      // When we take a full snapshot, old tracked StyleSheets need to be removed.
+      stylesheetManager.reset();
 
-    shadowDomManager.init();
+      shadowDomManager.init();
 
-    canvasManager.lock();
-    mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
-    // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
-    mutationBuffers.forEach((buf) => buf.dropStorm());
+      canvasManager.lock();
+      mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
+      // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
+      mutationBuffers.forEach((buf) => buf.dropStorm());
+    } finally {
+      // from here the buffers are locked (nothing they hold is emitted), until the pass owns them (`pass`) or the
+      // synchronous snapshot is done
+      settingUp = false;
+    }
 
     const snapshotOptions = (
       slice?: SerializeSlice,
@@ -602,6 +610,7 @@ function record<T = eventWithTime>(
       slice,
       holding: true,
       held: [],
+      own: null,
       complete: () => {
         // single entry: a stop called from the sink while the pass delivers does not deliver again
         if (pass !== state || finishing) return;
@@ -727,27 +736,31 @@ function record<T = eventWithTime>(
         );
         mutationBuffers.forEach((buf) => buf.remaskHeld());
       }
-      state.holding = false;
-      const held = state.held;
-      state.held = [];
       if (!node) {
+        state.holding = false;
+        const held = state.held;
+        state.held = [];
         published = true; // nothing to wait for: deliver what was held, as a synchronous failure would
         cleanup();
         releaseHeld(held, false, slice);
         settle();
         return console.warn('Failed to snapshot the document');
       }
-      emitMeta(); // as of now, as the snapshot is
-      wrappedEmit(
-        {
-          type: EventType.FullSnapshot,
-          data: {
-            node,
-            initialOffset: getWindowScroll(window),
-          },
+      // Still holding: an event the sink causes while it takes the Meta (e.g. `addCustomEvent`) waits for the FullSnapshot
+      state.own = metaEvent(); // as of now, as the snapshot is
+      wrappedEmit(state.own, isCheckout);
+      state.own = {
+        type: EventType.FullSnapshot,
+        data: {
+          node,
+          initialOffset: getWindowScroll(window),
         },
-        isCheckout,
-      );
+      };
+      wrappedEmit(state.own, isCheckout);
+      state.own = null;
+      state.holding = false;
+      const held = state.held;
+      state.held = [];
       published = true; // only once the sink took it: until then, a failure discards what depends on it
       failedPasses = 0;
       if (stopped) return settle(); // the sink stopped the recording: nothing more goes out

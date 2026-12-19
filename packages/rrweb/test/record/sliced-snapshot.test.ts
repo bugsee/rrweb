@@ -1041,6 +1041,71 @@ describe('sliced full snapshot: third review round (PR #11)', () => {
     expect(JSON.stringify(full())).not.toContain('held-title');
   });
 
+  it('applies the rule of now to a serialized attribute whose live value no longer shows it (emptied, then marked)', async () => {
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'data-x' && el.classList.contains('private')
+          ? value.replace(/./g, '*')
+          : value,
+    };
+    page(4, 50);
+    const el = document.getElementById('p0-0')!;
+    el.setAttribute('data-x', 'early-secret');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    el.classList.add('private');
+    el.setAttribute('data-x', ''); // masks to itself: the live value cannot say the serialized one needs redaction
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('early-secret');
+  });
+
+  it('keeps a redaction made at serialization when an element-aware rule allows more now', async () => {
+    // the rule reads the live attribute, not its argument: asked about the redacted value, it answers with the raw one
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'title'
+          ? el.classList.contains('private')
+            ? '***'
+            : el.getAttribute('title') ?? value
+          : value,
+    };
+    page(4, 50);
+    const el = document.getElementById('p0-0')!;
+    el.setAttribute('title', 'raw-secret');
+    el.classList.add('private');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    el.classList.remove('private'); // allows more now: the redaction made when it was serialized stays
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('raw-secret');
+  });
+
+  it('keeps a sink-caused event behind the FullSnapshot: a custom event added while the sink takes the Meta', async () => {
+    page(4, 50);
+    events = [];
+    let added = false;
+    stop = record({
+      emit: (e) => {
+        events.push(e);
+        if (e.type === EventType.Meta && !added) {
+          added = true;
+          record.addCustomEvent('on-meta', {});
+        }
+      },
+      ...OPTS,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSnapshot();
+    for (let i = 0; i < 5; i++) await tick();
+    expect(events.map((e) => e.type).slice(0, 3)).toEqual([
+      EventType.Meta,
+      EventType.FullSnapshot,
+      EventType.Custom,
+    ]);
+  });
+
   it('drops a captured attribute removed since, when maskAttributeFn would redact it now', async () => {
     const opts = {
       ...OPTS,

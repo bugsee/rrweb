@@ -751,6 +751,31 @@ describe('sliced mutation emit', () => {
       expect(events.length).toBe(count); // frozen: nothing is emitted
     });
 
+    it('a sliced checkout starts no nested checkout while it resets the shadow observers', async () => {
+      document.body.innerHTML = '<main id="m"></main><div id="host"></div>';
+      const host = document.getElementById('host')!;
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = '<section id="s"></section>';
+      start(OPTS, { checkoutEveryNth: 1, sliceSnapshot: { budgetMs: 0 } });
+      await drain();
+      const metas = () =>
+        events.filter((e) => e.type === EventType.Meta).length;
+      const before = metas();
+      // a change the shadow observer has not delivered: resetting it emits it, which reaches the checkout count
+      shadow.getElementById('s')!.insertAdjacentHTML('beforeend', rows(5));
+      record.takeFullSnapshot(true);
+      await drain();
+      expect(metas() - before, 'one checkout, none nested in it').toBe(1);
+      const kinds = events
+        .map((e) => e.type)
+        .filter((t) => t === EventType.Meta || t === EventType.FullSnapshot);
+      for (let k = 0; k < kinds.length; k += 2) {
+        expect(kinds[k]).toBe(EventType.Meta);
+        expect(kinds[k + 1]).toBe(EventType.FullSnapshot);
+      }
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    });
+
     it('emits nothing from a shadow buffer during a synchronous checkout', async () => {
       document.body.innerHTML = '<main id="m"></main><div id="host"></div>';
       const host = document.getElementById('host')!;
