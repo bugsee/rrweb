@@ -148,10 +148,11 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
   }
 }
 
-const untaintedAccessorCache: Record<
+// Maps, not plain objects: no key can reach Object.prototype
+const untaintedAccessorCache = new Map<
   string,
-  Record<string, (this: PrototypeOwner, ...args: unknown[]) => unknown>
-> = {};
+  Map<string, (this: PrototypeOwner, ...args: unknown[]) => unknown>
+>();
 
 export function getUntaintedAccessor<
   K extends keyof BasePrototypeCache,
@@ -161,7 +162,7 @@ export function getUntaintedAccessor<
   instance: BasePrototypeCache[K],
   accessor: T,
 ): BasePrototypeCache[K][T] {
-  const cached = untaintedAccessorCache[key]?.[accessor as string];
+  const cached = untaintedAccessorCache.get(key)?.get(accessor as string);
   if (cached) return cached.call(instance) as BasePrototypeCache[K][T];
 
   const untaintedPrototype = getUntaintedPrototype(key);
@@ -173,7 +174,12 @@ export function getUntaintedAccessor<
 
   if (!untaintedAccessor) return instance[accessor];
 
-  (untaintedAccessorCache[key] ||= {})[accessor as string] = untaintedAccessor;
+  let accessors = untaintedAccessorCache.get(key);
+  if (!accessors) {
+    accessors = new Map();
+    untaintedAccessorCache.set(key, accessors);
+  }
+  accessors.set(accessor as string, untaintedAccessor);
 
   return untaintedAccessor.call(instance) as BasePrototypeCache[K][T];
 }
@@ -184,7 +190,7 @@ type BaseMethod<K extends keyof BasePrototypeCache> = (
 ) => unknown;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const untaintedMethodCache: Record<string, BaseMethod<any>> = {};
+const untaintedMethodCache = new Map<string, BaseMethod<any>>();
 export function getUntaintedMethod<
   K extends keyof BasePrototypeCache,
   T extends keyof BasePrototypeCache[K],
@@ -194,17 +200,15 @@ export function getUntaintedMethod<
   method: T,
 ): BasePrototypeCache[K][T] {
   const cacheKey = `${key}.${String(method)}`;
-  if (untaintedMethodCache[cacheKey])
-    return untaintedMethodCache[cacheKey].bind(
-      instance,
-    ) as BasePrototypeCache[K][T];
+  const cached = untaintedMethodCache.get(cacheKey);
+  if (cached) return cached.bind(instance) as BasePrototypeCache[K][T];
 
   const untaintedPrototype = getUntaintedPrototype(key);
   const untaintedMethod = untaintedPrototype[method];
 
   if (typeof untaintedMethod !== 'function') return instance[method];
 
-  untaintedMethodCache[cacheKey] = untaintedMethod as BaseMethod<K>;
+  untaintedMethodCache.set(cacheKey, untaintedMethod as BaseMethod<K>);
 
   return untaintedMethod.bind(instance) as BasePrototypeCache[K][T];
 }
