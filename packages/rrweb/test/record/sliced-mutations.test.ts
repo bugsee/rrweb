@@ -613,4 +613,51 @@ describe('sliced mutation emit', () => {
       }
     }, 120_000);
   });
+
+  describe('review round 4', () => {
+    it('masks a held value once with a mask function that is not idempotent', async () => {
+      document.body.innerHTML =
+        '<main id="m"></main><section class="mk"><p id="t">public</p></section><input id="in" value="a">';
+      events = [];
+      stop = record({
+        emit: (e) => events.push(e),
+        ...OPTS,
+        maskTextFn: (t: string) => `[${t}]`,
+        maskInputOptions: { text: true },
+        maskInputFn: (v: string) => `<${v}>`,
+        sliceMutations: { budgetMs: 0 },
+      });
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      // captured while the batch is pending, masked at capture, emitted by a later part
+      (document.getElementById('t')!.firstChild as Text).data = 'secret';
+      document.getElementById('in')!.setAttribute('value', 'typed');
+      await flushObserver();
+      await drain();
+      const text = JSON.stringify(events);
+      expect(text).toContain('"[secret]"');
+      expect(text).not.toContain('[[secret]]');
+      expect(text).toContain('"<typed>"');
+      expect(text).not.toContain('<<typed>>');
+    });
+
+    it('records a change made in the same task as the stop', async () => {
+      for (const sliced of [true, false]) {
+        document.body.innerHTML = '<main id="m"></main>';
+        events = [];
+        stop = record({
+          emit: (e) => events.push(e),
+          ...OPTS,
+          ...(sliced ? { sliceMutations: { budgetMs: 0 } } : {}),
+        });
+        await flushObserver();
+        document.getElementById('m')!.append('last words');
+        const live = expectedFor(OPTS);
+        stop();
+        stop = undefined;
+        expect(replay(events)).toBe(live);
+      }
+    });
+  });
 });

@@ -51,6 +51,15 @@ export default class MutationBuffer {
   private locked = false;
 
   private texts: textCursor[] = [];
+  /**
+   * The raw values of the texts and attributes captured while they may be held (locked: P11; sliced: P12), so that
+   * `remaskHeld` masks the raw value, never a masked one again (a custom mask function need not be idempotent).
+   */
+  private rawTexts = new WeakMap<textCursor, string | null>();
+  private rawAttributes = new WeakMap<
+    attributeCursor,
+    Record<string, string | null>
+  >();
   private attributes: attributeCursor[] = [];
   private attributeMap = new WeakMap<Node, attributeCursor>();
   private removes: removedNodeMutation[] = [];
@@ -231,7 +240,8 @@ export default class MutationBuffer {
   public processMutations = (mutations: mutationRecord[]) => {
     this.callbackAdds = 0;
     const budgetMs = this.mutationStormManager.emitBudgetMs;
-    if (budgetMs !== null) this.callbackDeadline = clock() + budgetMs;
+    if (budgetMs !== null && !this.unbudgeted)
+      this.callbackDeadline = clock() + budgetMs;
     try {
       this.processMutationsWithin(mutations);
     } finally {
@@ -268,17 +278,21 @@ export default class MutationBuffer {
   }
 
   /**
-   * The observer stops: whatever is pending (a batch held back by coalescing, the rest of a sliced emit) is emitted now,
-   * in full, and nothing after.
+   * The observer stops: whatever is pending (records not delivered yet, a batch held back by coalescing, the rest of a
+   * sliced emit) is emitted now, in full, and nothing after.
    */
   public flushAll() {
     if (this.coalesceTimer !== null) {
       clearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
     }
+    this.unbudgeted = true;
     try {
-      this.emitUnbudgeted();
+      // records the observer has not delivered yet (a change in the same task as the stop) first
+      this.drainRecords();
+      this.emit();
     } finally {
+      this.unbudgeted = false;
       this.detached = true;
     }
   }
@@ -433,10 +447,14 @@ export default class MutationBuffer {
           this.unmaskTextSelector,
           this.maskAllText,
         )
-      )
-        t.value = this.maskTextFn
-          ? this.maskTextFn(t.value, closestElementOfNode(t.node))
-          : t.value.replace(/[\S]/g, '*');
+      ) {
+        // the raw value, so a value masked at capture is not masked twice
+        const raw = this.rawTexts.has(t) ? this.rawTexts.get(t) : t.value;
+        if (raw)
+          t.value = this.maskTextFn
+            ? this.maskTextFn(raw, closestElementOfNode(t.node))
+            : raw.replace(/[\S]/g, '*');
+      }
       return true;
     });
     this.attributes = this.attributes.filter((a) => !blocked(a.node));
@@ -445,8 +463,14 @@ export default class MutationBuffer {
     for (const a of this.attributes) {
       const el = a.node as HTMLElement;
       const tagName = toLowerCase(el.tagName);
-      for (const [name, value] of Object.entries(a.attributes)) {
-        if (typeof value !== 'string' || !value || name === 'style') continue;
+      const rawOf = this.rawAttributes.get(a);
+      for (const [name, captured] of Object.entries(a.attributes)) {
+        if (typeof captured !== 'string' || !captured || name === 'style')
+          continue;
+        // the rules apply to the raw value, so a value masked at capture is not masked twice; it is replaced only
+        // when a rule redacts it now (from the raw value), so a redaction made at capture is kept
+        const value = rawOf && name in rawOf ? rawOf[name] : captured;
+        if (value === null) continue;
         if (
           name === 'value' &&
           ['input', 'textarea', 'select'].includes(tagName)
@@ -1013,7 +1037,23 @@ export default class MutationBuffer {
       maskInputFn: this.maskInputFn,
       unmaskInputSelector: this.unmaskInputSelector,
     });
+    if (this.mayHold()) this.setRawAttribute(item, 'value', value);
   };
+
+  /** Whether what is captured now may be emitted in a later task (and re-masked then: `remaskHeld`). */
+  private mayHold(): boolean {
+    return this.locked || this.mutationStormManager.emitBudgetMs !== null;
+  }
+
+  private setRawAttribute(
+    item: attributeCursor,
+    name: string,
+    value: string | null,
+  ) {
+    let raw = this.rawAttributes.get(item);
+    if (!raw) this.rawAttributes.set(item, (raw = {}));
+    raw[name] = value;
+  }
 
   private processMutation = (m: mutationRecord) => {
     if (this.locked) this.lockedChanged = true;
@@ -1035,7 +1075,7 @@ export default class MutationBuffer {
           ) &&
           value !== m.oldValue
         ) {
-          this.texts.push({
+          const item: textCursor = {
             value:
               needMaskingText(
                 m.target,
@@ -1050,7 +1090,9 @@ export default class MutationBuffer {
                   : value.replace(/[\S]/g, '*')
                 : value,
             node: m.target,
-          });
+          };
+          this.texts.push(item);
+          if (this.mayHold()) this.rawTexts.set(item, value);
         }
         break;
       }
@@ -1060,6 +1102,7 @@ export default class MutationBuffer {
         const tagNameLower = toLowerCase(target.tagName);
         let attributeName = m.attributeName as string;
         let value = (m.target as HTMLElement).getAttribute(attributeName);
+        const rawValue = value;
 
         if (attributeName === 'value') {
           const type = getInputType(target);
@@ -1134,6 +1177,8 @@ export default class MutationBuffer {
             target,
             this.maskAttributeFn,
           );
+          if (this.mayHold())
+            this.setRawAttribute(item, attributeName, rawValue);
           if (attributeName === 'style') {
             const old = this.doc.createElement('span');
             if (m.oldValue) {
