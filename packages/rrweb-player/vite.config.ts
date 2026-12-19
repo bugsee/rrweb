@@ -16,6 +16,11 @@ import { copyFileSync } from 'node:fs';
 const declarationDir = path.resolve('./types');
 const require = createRequire(import.meta.url);
 const svelteShimsPath = require.resolve('svelte2tsx/svelte-shims-v4.d.ts');
+// Svelte's DOM set-up module, which its package exports do not expose (see src/svelte-init-operations.js)
+const svelteDomOperations = path.join(
+  path.dirname(require.resolve('svelte/package.json')),
+  'src/internal/client/dom/operations.js',
+);
 
 // Helper function to emit TypeScript definitions
 async function generateDts(inputPath: string) {
@@ -68,6 +73,9 @@ function viteSvelteDts(): Plugin {
 
 const sveltePlugins = svelte({
   preprocess: [sveltePreprocess({ typescript: true })],
+  // Svelte 5 keeps the class component API (`new Player({ target, props })`, `$set`, `$on`, `$destroy`) that the
+  // player exposes to its users only in this mode
+  compilerOptions: { compatibility: { componentApi: 4 } },
 }) as Plugin[];
 const baseConfig = config(
   path.resolve(__dirname, 'src/main.ts'),
@@ -82,6 +90,13 @@ export default defineConfig((env) =>
   mergeConfig(typeof baseConfig === 'function' ? baseConfig(env) : baseConfig, {
     resolve: {
       conditions: [...defaultClientConditions],
+      alias: {
+        'svelte/internal/init-operations': path.resolve(
+          __dirname,
+          'src/svelte-init-operations.js',
+        ),
+        'svelte-dom-operations': svelteDomOperations,
+      },
     },
     test: {
       environmentOptions: {

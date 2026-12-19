@@ -402,15 +402,32 @@ describe('player annotations', () => {
       const player = await mount({ showCaptions });
       player.goto(2100, false);
       await tick();
-      const updates = vi.spyOn(player.$$, 'update');
+      // What Player itself renders (not the Controller, not the replay frame): its root and viewport styles and the
+      // caption region. Svelte 5 has no component-wide update to spy on, so an unchanged tick must leave these alone.
+      const root = document.querySelector('.rr-player')!;
+      const viewport = root.querySelector('.rr-player__viewport')!;
+      const captionRegion = viewport.querySelector('[role="status"]')!;
+      const writes: MutationRecord[] = [];
+      const observer = new MutationObserver((records) =>
+        writes.push(...records),
+      );
+      observer.observe(root, { attributes: true });
+      observer.observe(viewport, { attributes: true });
+      observer.observe(captionRegion, {
+        attributes: true,
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
       const lookups = vi.spyOn(annotations, 'getActiveCaption');
       player.play();
       lookups.mockClear();
       await vi.advanceTimersByTimeAsync(1000);
       await tick();
-      expect(updates).not.toHaveBeenCalled();
+      writes.push(...observer.takeRecords());
+      observer.disconnect();
+      expect(writes).toEqual([]);
       expect(lookups).not.toHaveBeenCalled();
-      updates.mockRestore();
       lookups.mockRestore();
     },
   );
