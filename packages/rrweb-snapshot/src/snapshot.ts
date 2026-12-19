@@ -1720,7 +1720,8 @@ export function serializeNodeWithId(
     slimDOMExcluded(_serializedNode, slimDOMOptions) ||
     (!preserveWhiteSpace &&
       _serializedNode.type === NodeType.Text &&
-      !_serializedNode.textContent.replace(/^\s+|\s+$/gm, '').length)
+      // whitespace only (was `.replace(/^\s+|\s+$/gm, '')` then empty: quadratic on long whitespace runs)
+      !/\S/.test(_serializedNode.textContent))
   ) {
     id = IGNORED_NODE;
   } else {
