@@ -337,4 +337,183 @@ describe('sliced mutation emit', () => {
     expect(fulls()).toBe(2); // replaced by a checkout, as unsliced
     expect(replay(events)).toBe(expectedFor(OPTS));
   });
+
+  describe('review round 1', () => {
+    // the ids the last FullSnapshot holds
+    const snapshotIds = () => {
+      const full = events.filter((e) => e.type === EventType.FullSnapshot);
+      const ids = new Set<number>();
+      const walk = (n: { id: number; childNodes?: unknown[] }) => {
+        ids.add(n.id);
+        for (const c of n.childNodes ?? [])
+          walk(c as { id: number; childNodes?: unknown[] });
+      };
+      walk((full[full.length - 1].data as { node: { id: number } }).node);
+      return { ids, at: events.lastIndexOf(full[full.length - 1]) };
+    };
+    const addsAfter = (at: number) =>
+      events
+        .slice(at + 1)
+        .filter(
+          (e) =>
+            e.type === EventType.IncrementalSnapshot &&
+            e.data.source === IncrementalSource.Mutation,
+        )
+        .flatMap((e) =>
+          (e.data as { adds: Array<{ node: { id: number } }> }).adds.map(
+            (a) => a.node.id,
+          ),
+        );
+
+    it('re-masks a text change held across tasks with the batch', async () => {
+      document.body.innerHTML =
+        '<main id="m"></main><section id="sec"><p id="t">public</p></section>';
+      start();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      (document.getElementById('t')!.firstChild as Text).data = 'secret-now';
+      await flushObserver();
+      expect(pending()).toBe(true);
+      document.getElementById('sec')!.classList.add('mk');
+      await drain();
+      expect(JSON.stringify(events)).not.toContain('secret-now');
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    });
+
+    it('emits a batch at stop that a storm check would replace', async () => {
+      document.body.innerHTML = `<main id="m"></main><div id="old">${rows(
+        400,
+      )}</div>`;
+      start(OPTS, {
+        mutationStorm: {
+          snapshot: { minNodes: 500, ratio: 0.5, minIntervalMs: 0 },
+        },
+      });
+      await drain();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      document.getElementById('old')!.remove();
+      await flushObserver();
+      expect(pending()).toBe(true);
+      const live = expectedFor(OPTS);
+      stop!();
+      stop = undefined;
+      expect(replay(events)).toBe(live);
+    });
+
+    it('still tears down when the final emit fails', async () => {
+      document.body.innerHTML = '<main id="m"></main>';
+      let fail = false;
+      events = [];
+      stop = record({
+        emit: (e) => {
+          if (fail) throw new Error('sink failed');
+          events.push(e);
+        },
+        ...OPTS,
+        sliceMutations: { budgetMs: 0 },
+      });
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      fail = true;
+      const warn = console.warn;
+      console.warn = () => undefined;
+      try {
+        expect(() => stop!()).not.toThrow();
+      } finally {
+        console.warn = warn;
+      }
+      stop = undefined;
+      fail = false;
+      const count = events.length;
+      document.getElementById('m')!.append('after stop');
+      await drain();
+      expect(events.length).toBe(count); // the observer is disconnected
+    });
+
+    it('does not add again what a synchronous checkout took', async () => {
+      document.body.innerHTML = '<main id="m"></main>';
+      start();
+      await drain();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      await tick(); // a part is out, the rest is pending
+      expect(pending()).toBe(true);
+      record.takeFullSnapshot(true);
+      await drain();
+      const { ids, at } = snapshotIds();
+      expect(addsAfter(at).filter((id) => ids.has(id))).toEqual([]);
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    });
+
+    it('does not add again what a sliced checkout took, with the walk pending', async () => {
+      document.body.innerHTML = '<main id="m"></main>';
+      start(OPTS, { sliceSnapshot: { budgetMs: 0 } });
+      await drain();
+      document
+        .getElementById('m')!
+        .insertAdjacentHTML('beforeend', `<section>${rows(300)}</section>`);
+      await flushObserver();
+      expect(pending()).toBe(true);
+      record.takeFullSnapshot(true);
+      await drain();
+      const { ids, at } = snapshotIds();
+      expect(addsAfter(at).filter((id) => ids.has(id))).toEqual([]);
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    });
+
+    it('keeps a node moved by an earlier part in a sliced checkout', async () => {
+      document.body.innerHTML = '<main id="m"></main><p id="mv">moved</p>';
+      start(OPTS, { sliceSnapshot: { budgetMs: 0 } });
+      await drain();
+      const m = document.getElementById('m')!;
+      m.insertAdjacentHTML('beforeend', rows(300));
+      m.append(document.getElementById('mv')!); // walked last, so sent in the first part
+      await flushObserver();
+      for (let i = 0; i < 1000 && pending(); i++) {
+        const sent = mutations().some((e) =>
+          (e.data as { adds: Array<{ node: { id: number } }> }).adds.some(
+            (a) =>
+              a.node.id === record.mirror.getId(document.getElementById('mv')),
+          ),
+        );
+        if (sent) break;
+        await tick();
+      }
+      expect(pending()).toBe(true);
+      record.takeFullSnapshot(true);
+      await drain();
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    });
+
+    it('emits at stop an insertion alone big enough for a storm', async () => {
+      document.body.innerHTML = '<main id="m"></main>';
+      start(OPTS, {
+        mutationStorm: {
+          snapshot: { minNodes: 500, ratio: 0.5, minIntervalMs: 0 },
+        },
+      });
+      await drain();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      const live = expectedFor(OPTS);
+      stop!();
+      stop = undefined;
+      expect(replay(events)).toBe(live);
+    });
+
+    it('emits a batch in progress when the page freezes', async () => {
+      document.body.innerHTML = '<main id="m"></main>';
+      start();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      const live = expectedFor(OPTS);
+      record.freezePage();
+      expect(replay(events)).toBe(live);
+      document.getElementById('m')!.append('while frozen');
+      await drain();
+      expect(replay(events)).toBe(live); // nothing collected while frozen goes out
+    });
+  });
 });

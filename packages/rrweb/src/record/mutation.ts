@@ -125,6 +125,8 @@ export default class MutationBuffer {
   // Bugsee P12 (sliced emit, see `emit`)
   /** A later task continues this batch's emit. */
   private continuationScheduled = false;
+  /** Texts and attributes captured in an earlier task wait in the buffer: re-masked before they are emitted. */
+  private heldAcrossTasks = false;
   /** The emit runs to completion whatever its budget (recording stops). */
   private unbudgeted = false;
   /** The observer is disconnected: nothing more is emitted. */
@@ -182,6 +184,8 @@ export default class MutationBuffer {
   }
 
   public freeze() {
+    // P12: work accepted before the freeze (a sliced batch in progress) is emitted now, not held with what follows
+    if (this.hasSlicedWork()) this.emitUnbudgeted();
     this.frozen = true;
   }
 
@@ -267,12 +271,35 @@ export default class MutationBuffer {
       clearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
     }
+    try {
+      this.emitUnbudgeted();
+    } finally {
+      this.detached = true;
+    }
+  }
+
+  /** P12: a sliced batch is in progress (its walk or its emit continues in a later task). */
+  public hasSlicedWork(): boolean {
+    return this.walkStack.length > 0 || this.continuationScheduled;
+  }
+
+  /**
+   * P12, at a synchronous checkout: it serializes the live DOM, so the rest of a sliced batch is covered by it and
+   * dropped (sent after it, its adds would repeat nodes the snapshot has). A sliced checkout (P11) needs nothing: it
+   * leaves to the mutation every node a buffer holds as added or moved (`holdsAdded`) with its subtree, and a node
+   * still to be walked is always in the subtree of one.
+   */
+  public discardSlicedWork() {
+    if (this.hasSlicedWork()) this.discardPending();
+  }
+
+  /** P12: emit whatever is pending in full, whatever the budget; no storm is declared (no checkout may follow). */
+  private emitUnbudgeted() {
     this.unbudgeted = true;
     try {
       this.emit();
     } finally {
       this.unbudgeted = false;
-      this.detached = true;
     }
   }
 
@@ -291,8 +318,9 @@ export default class MutationBuffer {
    */
   private checkStorm() {
     // P11: not while a sliced snapshot holds this buffer: the pass in progress reads the live DOM, and its own
-    // checkout could not be replaced by another one (the batch is emitted after it instead)
-    if (this.locked) return;
+    // checkout could not be replaced by another one (the batch is emitted after it instead). P12: nor in a final
+    // emit (stop, freeze), where no checkout could replace the batch.
+    if (this.locked || this.unbudgeted) return;
     const added = this.addedSet.size + this.movedSet.size;
     if (added < this.mutationStormManager.snapshotMinNodes) return;
     const pageAfter = Math.max(
@@ -323,7 +351,11 @@ export default class MutationBuffer {
 
   /** P11: whether this buffer holds `n` as added or moved (a sliced snapshot leaves it to the mutation). */
   public holdsAdded(n: Node): boolean {
-    return this.addedSet.has(n) || this.movedSet.has(n);
+    // P12: not a move an earlier part of a sliced batch sent: the mutation will not send it again
+    return (
+      this.addedSet.has(n) ||
+      (this.movedSet.has(n) && !this.movedEmitted.has(n))
+    );
   }
 
   /**
@@ -490,6 +522,7 @@ export default class MutationBuffer {
     this.movedSet = new Set<Node>();
     this.movedEmitted = new Set<Node>();
     this.walkStack = [];
+    this.heldAcrossTasks = false;
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
@@ -765,6 +798,11 @@ export default class MutationBuffer {
       }
     }
 
+    // P12: values captured in an earlier task, under the rules as the page is now (only tightens)
+    if (this.heldAcrossTasks) {
+      this.heldAcrossTasks = false;
+      this.remaskHeld();
+    }
     const payload = {
       texts: this.texts
         .map((text) => {
@@ -852,6 +890,11 @@ export default class MutationBuffer {
   private walkPending(deadline: number): boolean {
     let walked = 0;
     while (this.walkStack.length) {
+      // a checkout replaces this batch: it is handled in the emit that follows, in this task
+      if (this.stormed) {
+        this.walkStack = [];
+        return true;
+      }
       if (deadline !== Infinity && (++walked & 63) === 0 && clock() >= deadline)
         return false;
       const [n, target] = this.walkStack.pop()!;
@@ -862,6 +905,7 @@ export default class MutationBuffer {
 
   /** P12: continue a sliced emit in a later task, once the page had its turn. */
   private scheduleContinuation() {
+    this.heldAcrossTasks = true;
     if (this.continuationScheduled) return;
     this.continuationScheduled = true;
     yieldToPage(
@@ -1181,7 +1225,7 @@ export default class MutationBuffer {
     }
     this.callbackAdds++;
     const added = this.addedSet.size + this.movedSet.size;
-    if (!this.locked && added >= this.nextStormCheck) {
+    if (!this.locked && !this.unbudgeted && added >= this.nextStormCheck) {
       // Early storm check, before the removals of this callback are known: the page estimate ignores them, so it is
       // larger than the final one and this never fires where `checkStorm` would not. Re-checked every 1000 nodes.
       this.nextStormCheck = added + 1000;

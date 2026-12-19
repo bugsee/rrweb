@@ -494,6 +494,9 @@ function record<T = eventWithTime>(
     mutationBuffers.forEach((buf) => buf.lock()); // don't allow any mirror modifications during snapshotting
     // a batch dropped for a storm (P9) is superseded by this snapshot of the live DOM, whichever checkout it is
     mutationBuffers.forEach((buf) => buf.dropStorm());
+    // and so is the rest of a sliced mutation batch (P12), unless the pass leaves it to the mutation (P11)
+    if (!sliceSnapshot)
+      mutationBuffers.forEach((buf) => buf.discardSlicedWork());
 
     const snapshotOptions = (
       slice?: SerializeSlice,
