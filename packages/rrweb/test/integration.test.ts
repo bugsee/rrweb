@@ -757,13 +757,13 @@ describe('record integration tests', function (this: ISuite) {
     await page.goto('about: blank');
     await page.setContent(getHtml.call(this, 'blocked-unblocked.html'));
 
-    const elements1 = (await page.$x(
-      '/html/body/div[1]/button',
+    const elements1 = (await page.$$(
+      '::-p-xpath(/html/body/div[1]/button)',
     )) as puppeteer.ElementHandle<HTMLButtonElement>[];
     await elements1[0].click();
 
-    const elements2 = (await page.$x(
-      '/html/body/div[2]/button',
+    const elements2 = (await page.$$(
+      '::-p-xpath(/html/body/div[2]/button)',
     )) as puppeteer.ElementHandle<HTMLButtonElement>[];
     await elements2[0].click();
 
@@ -913,7 +913,7 @@ describe('record integration tests', function (this: ISuite) {
         recordCanvas: true,
       }),
     );
-    await page.waitForTimeout(50);
+    await new Promise((r) => setTimeout(r, 50));
     const snapshots = (await page.evaluate(
       'window.snapshots',
     )) as eventWithTime[];
@@ -1018,7 +1018,7 @@ describe('record integration tests', function (this: ISuite) {
       getHtml.call(this, 'frame-image-blob-url.html', { inlineImages: true }),
     );
     await page.waitForResponse(`${serverURL}/html/assets/robot.png`);
-    await page.waitForTimeout(50); // wait for image to get added
+    await new Promise((r) => setTimeout(r, 50)); // wait for image to get added
     await waitForRAF(page); // wait for image to be captured
 
     const snapshots = (await page.evaluate(
@@ -1041,7 +1041,7 @@ describe('record integration tests', function (this: ISuite) {
       iframe.setAttribute('src', '/html/image-blob-url.html');
     });
     await page.waitForResponse(`${serverURL}/html/assets/robot.png`); // wait for image to get loaded
-    await page.waitForTimeout(50); // wait for image to get added
+    await new Promise((r) => setTimeout(r, 50)); // wait for image to get added
     await waitForRAF(page); // wait for image to be captured
 
     const snapshots = (await page.evaluate(
@@ -1092,7 +1092,7 @@ describe('record integration tests', function (this: ISuite) {
             'nested shadow dom';
         });
     });
-    await page.waitForTimeout(50);
+    await new Promise((r) => setTimeout(r, 50));
 
     const snapshots = (await page.evaluate(
       'window.snapshots',

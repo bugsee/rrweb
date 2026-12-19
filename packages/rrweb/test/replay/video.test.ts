@@ -119,7 +119,7 @@ describe('video', () => {
     await waitForVideoTo('canplaythrough', page);
 
     // loading indicator lingers quite often
-    await page.waitForTimeout(1000);
+    await new Promise((r) => setTimeout(r, 1000));
 
     const frameImage = await page!.screenshot();
 
