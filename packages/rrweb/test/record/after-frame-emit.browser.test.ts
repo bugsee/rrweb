@@ -128,7 +128,15 @@ describe('after-frame mutation emit (real browser)', function () {
         await yieldTask();
         if (!framed && w.__ev.length > before) emittedBeforeFrame = true;
       }
-      for (let k = 0; k < 200 && w.__ev.length === before; k++)
+      // budget 0: the batch is emitted in parts, all after the frame
+      const addsSoFar = () =>
+        w.__ev
+          .slice(before)
+          .reduce(
+            (k, e) => k + ((e.data as { adds?: unknown[] }).adds?.length ?? 0),
+            0,
+          );
+      for (let k = 0; k < 400 && addsSoFar() < 400; k++)
         await new Promise((res) => setTimeout(res, 5));
       clearInterval(watch);
       return { emittedBeforeFrame, after: w.__ev.slice(before) };
