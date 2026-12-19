@@ -21,7 +21,10 @@ function errorsFor(
       {} as never,
     );
   }
-  return error.mock.calls.length;
+  const count = error.mock.calls.length;
+  // since vitest 4 a second spyOn returns the same spy: restore so each call counts from 0
+  error.mockRestore();
+  return count;
 }
 
 describe('sequential id replay plugin', () => {

@@ -21,7 +21,14 @@ export async function launchPuppeteer(
 
 export function assertSnapshot(snapshots: eventWithTime[]) {
   expect(snapshots).toBeDefined();
-  expect(stringifySnapshots(snapshots)).toMatchSnapshot();
+  // the line:column of a frame in the evaluated test function depends on how the test file was transpiled, not on the
+  // plugin: keep the frame, drop its position
+  expect(
+    stringifySnapshots(snapshots).replace(
+      /(__puppeteer_evaluation_script__):\d+:\d+/g,
+      '$1:<line>:<column>',
+    ),
+  ).toMatchSnapshot();
 }
 
 describe('rrweb-plugin-console-record', () => {
