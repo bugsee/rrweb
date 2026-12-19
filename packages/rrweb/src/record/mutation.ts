@@ -943,11 +943,13 @@ export default class MutationBuffer {
       return;
     }
 
+    // the batch is complete: its state goes, even when nothing in it is emitted (a move left in `movedSet` would hide a
+    // later move of the same node from `genAdds`)
+    this.resetBuffer();
+
     if (empty) {
       return;
     }
-
-    this.resetBuffer();
 
     this.mutationCb(payload);
   };

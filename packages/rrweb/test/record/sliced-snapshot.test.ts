@@ -1060,6 +1060,28 @@ describe('sliced full snapshot: third review round (PR #11)', () => {
     expect(JSON.stringify(full())).not.toContain('early-secret');
   });
 
+  it('keeps a redaction made at serialization when an element-aware rule allows more now', async () => {
+    // the rule reads the live attribute, not its argument: asked about the redacted value, it answers with the raw one
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'title'
+          ? el.classList.contains('private')
+            ? '***'
+            : el.getAttribute('title') ?? value
+          : value,
+    };
+    page(4, 50);
+    const el = document.getElementById('p0-0')!;
+    el.setAttribute('title', 'raw-secret');
+    el.classList.add('private');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    el.classList.remove('private'); // allows more now: the redaction made when it was serialized stays
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('raw-secret');
+  });
+
   it('keeps a sink-caused event behind the FullSnapshot: a custom event added while the sink takes the Meta', async () => {
     page(4, 50);
     events = [];

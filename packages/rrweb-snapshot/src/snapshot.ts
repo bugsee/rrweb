@@ -1271,6 +1271,11 @@ export type SerializeSlice = {
   blocked: Set<Node>;
   /** Text nodes serialized masked in this pass: a re-check keeps their redaction (it only tightens). */
   maskedText: Set<Node>;
+  /**
+   * With a `maskAttributeFn`: per element, the attributes serialized with a value other than the raw one (redacted, or
+   * rewritten by the serializer). A re-check never replaces those with what the rule says now (it only tightens).
+   */
+  maskedAttributes: Map<Node, Set<string>>;
   /** Shadow roots whose content this pass serialized: a rule is queried in each (see {@link currentRuleRoots}). */
   shadowRoots: Set<ShadowRoot>;
   pending: SliceContinuation[];
@@ -1297,6 +1302,7 @@ export function createSerializeSlice(
     seen: new Map(),
     blocked: new Set(),
     maskedText: new Set(),
+    maskedAttributes: new Map(),
     shadowRoots: new Set(),
     pending: [],
   };
@@ -1505,6 +1511,7 @@ export type RevalidateScope = {
   };
   blocked: Set<Node>;
   maskedText?: Set<Node>;
+  maskedAttributes?: Map<Node, Set<string>>;
 };
 
 /**
@@ -1661,8 +1668,13 @@ export function revalidateSerialized(
         // serialized one (an emptied attribute masks to itself). The rule of now is applied to what will be emitted, fail
         // closed: a value already redacted when serialized may be redacted again (only tightens; a mask function that
         // is not idempotent then changes a redaction, never reveals).
+        // Only for a value serialized in the clear: one redacted (or rewritten) then keeps its redaction, whatever an
+        // element-aware rule (which may read the live attribute, not its argument) says now.
         const stored = meta.attributes[attr.name] as string;
-        if (stored !== plain) {
+        if (
+          stored !== plain &&
+          !slice.maskedAttributes?.get(el)?.has(attr.name)
+        ) {
           const restricted = transformAttribute(
             doc,
             tagName,
@@ -1926,6 +1938,18 @@ export function serializeNodeWithId(
       !serializedNode.isStyle
     )
       slice.maskedText.add(n); // masked (style text is rewritten, not masked)
+    else if (serializedNode.type === NodeType.Element && maskAttributeFn) {
+      let changed: Set<string> | undefined;
+      for (const name of Object.keys(serializedNode.attributes)) {
+        const value = serializedNode.attributes[name];
+        if (
+          typeof value === 'string' &&
+          (n as Element).getAttribute(name) !== value
+        )
+          (changed ??= new Set()).add(name);
+      }
+      if (changed) slice.maskedAttributes.set(n, changed);
+    }
   }
 
   if (onSerialize) {
