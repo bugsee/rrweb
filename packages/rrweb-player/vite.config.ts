@@ -83,5 +83,11 @@ export default defineConfig((env) =>
     resolve: {
       conditions: [...defaultClientConditions],
     },
+    test: {
+      environmentOptions: {
+        // the player renders into an about:blank iframe, which happy-dom 20+ only loads when asked to
+        happyDOM: { settings: { enableIframePageLoading: true } },
+      },
+    },
   }),
 );
