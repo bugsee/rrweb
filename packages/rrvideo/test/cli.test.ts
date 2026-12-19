@@ -24,7 +24,7 @@ describe('should be able to run cli', () => {
   it('should throw error without input path', () => {
     expect(() => {
       execSync('node ./build/cli.js', { ...execOptions, stdio: 'pipe' });
-    }).toThrowError(/.*please pass --input to your rrweb events file.*/);
+    }).toThrow(/.*please pass --input to your rrweb events file.*/);
   });
 
   it('should generate a video without output path', () => {
