@@ -5,6 +5,7 @@ import type {
   MaskInputFn,
   MaskTextFn,
   MaskAttributeFn,
+  ScrollTracker,
 } from 'rrweb-snapshot';
 import type { IframeManager } from './record/iframe-manager';
 import type { ShadowDomManager } from './record/shadow-dom-manager';
@@ -183,6 +184,8 @@ export type observerParam = {
   canvasManager: CanvasManager;
   processedNodeManager: ProcessedNodeManager;
   mutationStormManager: MutationStormManager;
+  /** Scroll targets of this recording, so snapshots read offsets only where they can be non-zero (see ScrollTracker). */
+  scrollTracker?: ScrollTracker;
   ignoreCSSAttributes: Set<string>;
   plugins: Array<{
     observer: (
@@ -225,6 +228,7 @@ export type MutationBufferParam = Pick<
   | 'canvasManager'
   | 'processedNodeManager'
   | 'mutationStormManager'
+  | 'scrollTracker'
 >;
 
 export type ReplayPlugin = {

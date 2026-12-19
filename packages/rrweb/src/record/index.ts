@@ -14,6 +14,7 @@ import {
   getInputType,
   toLowerCase,
   type SerializeSlice,
+  ScrollTracker,
 } from 'rrweb-snapshot';
 import {
   initObservers,
@@ -396,6 +397,7 @@ function record<T = eventWithTime>(
   }
 
   const processedNodeManager = new ProcessedNodeManager();
+  const scrollTracker = new ScrollTracker();
   const mutationStormManager = new MutationStormManager(
     mutationStorm,
     sliceMutations ? sliceMutations.budgetMs ?? 30 : null,
@@ -443,6 +445,7 @@ function record<T = eventWithTime>(
       keepIframeSrcFn,
       processedNodeManager,
       mutationStormManager,
+      scrollTracker,
     },
     mirror,
   });
@@ -556,6 +559,8 @@ function record<T = eventWithTime>(
       },
       keepIframeSrcFn,
       slice,
+      // one per pass: a pass that began after a document's scroll events were watched reads only what scrolled
+      scrollPass: scrollTracker.pass(),
     });
 
     if (!sliceSnapshot) {
@@ -1139,6 +1144,7 @@ function record<T = eventWithTime>(
           shadowDomManager,
           processedNodeManager,
           mutationStormManager,
+          scrollTracker,
           canvasManager,
           ignoreCSSAttributes,
           plugins:

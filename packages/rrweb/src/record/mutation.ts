@@ -10,6 +10,7 @@ import {
   getInputType,
   toLowerCase,
   createMaskCache,
+  type ScrollPass,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
 import type {
@@ -139,6 +140,12 @@ export default class MutationBuffer {
   private shadowDomManager: observerParam['shadowDomManager'];
   private processedNodeManager: observerParam['processedNodeManager'];
   private mutationStormManager: observerParam['mutationStormManager'];
+  private scrollTracker: observerParam['scrollTracker'];
+  /**
+   * Every add is a newly added element, read only if it scrolled, whatever the pass: one pass serves them all. An
+   * element that scrolled before a sliced emit reached it has no id for its scroll event, so the add carries it.
+   */
+  private scrollPass: ScrollPass | undefined;
 
   // Bugsee P9 (mutation storms, see mutation-storm.ts)
   /** This batch is replaced by a checkout: nothing more is collected and `emit` serializes nothing. */
@@ -213,12 +220,14 @@ export default class MutationBuffer {
         'shadowDomManager',
         'processedNodeManager',
         'mutationStormManager',
+        'scrollTracker',
       ] as const
     ).forEach((key) => {
       // just a type trick, the runtime result is correct
       this[key] = options[key] as never;
     });
     this.mutationStormManager ??= NO_STORM;
+    this.scrollPass = this.scrollTracker?.pass();
     this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
   }
 
@@ -813,6 +822,7 @@ export default class MutationBuffer {
         unmaskInputSelector: this.unmaskInputSelector,
         skipChild: true,
         newlyAddedElement: true,
+        scrollPass: this.scrollPass,
         inlineStylesheet: this.inlineStylesheet,
         maskInputOptions: this.maskInputOptions,
         maskTextFn: this.maskTextFn,

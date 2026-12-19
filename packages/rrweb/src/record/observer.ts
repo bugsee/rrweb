@@ -357,6 +357,7 @@ export function initScrollObserver({
   blockSelector,
   unblockSelector,
   sampling,
+  scrollTracker,
 }: Pick<
   observerParam,
   | 'scrollCb'
@@ -366,6 +367,7 @@ export function initScrollObserver({
   | 'blockSelector'
   | 'unblockSelector'
   | 'sampling'
+  | 'scrollTracker'
 >): listenerHandler {
   const updatePosition = callbackWrapper(
     throttle<UIEvent>(
@@ -384,6 +386,9 @@ export function initScrollObserver({
           return;
         }
         const id = mirror.getId(target as Node);
+        // Not serialized yet (a sliced or held emit): its add reads the offset (the tracker remembers it scrolled).
+        // Without a tracker the add does not, and the event goes out as before.
+        if (id === -1 && scrollTracker) return;
         if (target === doc && doc.defaultView) {
           const scrollLeftTop = getWindowScroll(doc.defaultView);
           scrollCb({
@@ -402,7 +407,21 @@ export function initScrollObserver({
       sampling.scroll || 100,
     ),
   );
-  return on('scroll', updatePosition, doc);
+  if (!scrollTracker) return on('scroll', updatePosition, doc);
+  // every scroll is remembered (not throttled: the throttle drops the targets of all but the last event)
+  const off = on(
+    'scroll',
+    (evt) => {
+      scrollTracker.saw(getEventTarget(evt));
+      updatePosition(evt as UIEvent);
+    },
+    doc,
+  );
+  const unwatch = scrollTracker.watch(doc);
+  return () => {
+    off();
+    unwatch();
+  };
 }
 
 function initViewportResizeObserver(
@@ -533,8 +552,11 @@ function initInputObserver({
       lastInputValue.text !== v.text ||
       lastInputValue.isChecked !== v.isChecked
     ) {
-      lastInputValueMap.set(target, v);
       const id = mirror.getId(target as Node);
+      // Not serialized yet (a sliced or held emit): its add reads the value as it is then, so this event has nothing
+      // to say, and an event without an id applies to nothing in replay.
+      if (id === -1) return;
+      lastInputValueMap.set(target, v);
       callbackWrapper(inputCb)({
         ...v,
         id,
@@ -1105,11 +1127,14 @@ function initMediaInteractionObserver({
         ) {
           return;
         }
+        const id = mirror.getId(target as Node);
+        // Not serialized yet: its add reads the media state as it is then (see the input observer).
+        if (id === -1) return;
         const { currentTime, volume, muted, playbackRate, loop } =
           target as HTMLMediaElement;
         mediaInteractionCb({
           type,
-          id: mirror.getId(target as Node),
+          id,
           currentTime,
           volume,
           muted,
