@@ -1,0 +1,340 @@
+/**
+ * @vitest-environment jsdom
+ */
+// Bugsee P12 (bugsee-javascript#484): a mutation batch whose serialization runs past its budget is emitted in parts,
+// across tasks. Every part must apply on its own (a node's parent and next sibling come in the same or an earlier
+// part), changes made between parts must join the pending part, and the result must replay exactly (recorded events
+// rebuilt == an independent snapshot of the live page).
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { EventType, IncrementalSource, type eventWithTime } from '@rrweb/types';
+import { record } from '../../src';
+import { expected as expectedFor, replay } from './replay-oracle';
+
+const OPTS = {
+  maskTextClass: 'mk',
+  blockSelector: '.blk',
+};
+type Opts = typeof OPTS & Record<string, unknown>;
+
+// A controllable scheduler: the buffer continues with `scheduler.yield()`, and each `tick()` lets exactly one part run.
+const g = globalThis as unknown as { scheduler?: unknown };
+let resolvers: Array<() => void> = [];
+beforeEach(() => {
+  resolvers = [];
+  g.scheduler = {
+    yield: () => new Promise<void>((resolve) => resolvers.push(resolve)),
+  };
+});
+afterEach(() => {
+  delete g.scheduler;
+});
+// one part, then the observer callbacks of what the test changed
+const tick = async () => {
+  resolvers.shift()?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+};
+const flushObserver = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+let events: eventWithTime[] = [];
+let stop: (() => void) | undefined;
+afterEach(() => {
+  stop?.();
+  stop = undefined;
+  document.body.innerHTML = '';
+});
+
+function start(opts: Opts = OPTS, extra: Record<string, unknown> = {}) {
+  events = [];
+  stop = record({
+    emit: (e) => events.push(e),
+    ...opts,
+    sliceMutations: { budgetMs: 0 }, // one part per 64 nodes walked
+    ...extra,
+  });
+}
+
+const mutations = () =>
+  events.filter(
+    (e) =>
+      e.type === EventType.IncrementalSnapshot &&
+      e.data.source === IncrementalSource.Mutation,
+  );
+const pending = () => resolvers.length > 0;
+// Nothing is sent twice: a node is added again only after it was removed (a move is a remove and an add), and no text
+// change is repeated in a later part.
+function expectNoRepeats() {
+  const added = new Set<number>();
+  const texts = new Set<string>();
+  for (const e of mutations()) {
+    const d = e.data as {
+      adds: Array<{ node: { id: number } }>;
+      removes: Array<{ id: number }>;
+      texts: Array<{ id: number; value: string | null }>;
+    };
+    for (const r of d.removes) added.delete(r.id);
+    for (const a of d.adds) {
+      expect(added.has(a.node.id), `node ${a.node.id} added twice`).toBe(false);
+      added.add(a.node.id);
+    }
+    for (const t of d.texts) {
+      const key = `${t.id}:${t.value}`;
+      expect(texts.has(key), `text ${key} sent twice`).toBe(false);
+      texts.add(key);
+    }
+  }
+}
+async function drain() {
+  for (let i = 0; i < 5000 && pending(); i++) await tick();
+  await flushObserver();
+  for (let i = 0; i < 5000 && pending(); i++) await tick();
+}
+
+let token = 0;
+const tok = () => `w${token++}x`;
+const rows = (n: number, cls = '') =>
+  Array.from(
+    { length: n },
+    (_, i) => `<p id="r${token}-${i}"${cls}><span>${tok()}</span> ${tok()}</p>`,
+  ).join('');
+
+describe('sliced mutation emit', () => {
+  it('is off by default: a batch is one event', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    events = [];
+    stop = record({ emit: (e) => events.push(e), ...OPTS });
+    document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver();
+    expect(mutations()).toHaveLength(1);
+    expect(pending()).toBe(false);
+  });
+
+  it('emits a large batch in parts across tasks, each applying on its own', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver();
+    // the observer's task walks and emits only what its budget allows
+    expect(mutations().length).toBeLessThanOrEqual(1);
+    expect(pending()).toBe(true);
+    await drain();
+    expect(mutations().length).toBeGreaterThan(3);
+    // every part on its own: replaying the events up to it works (parents and next siblings exist)
+    const first = events.findIndex((e) => e.type === EventType.FullSnapshot);
+    for (let k = first + 1; k <= events.length; k++) replay(events.slice(0, k));
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('takes in changes made between parts: removals, moves, edits, more adds', async () => {
+    document.body.innerHTML =
+      '<main id="m"></main><aside id="a"><p id="old">old</p></aside>';
+    start();
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver();
+    await tick();
+    const ps = m.querySelectorAll('p');
+    // a part emitted already and a part still pending, in both directions
+    ps[0].remove();
+    ps[ps.length - 1].remove();
+    document.getElementById('a')!.appendChild(ps[150]);
+    m.insertBefore(document.getElementById('old')!, ps[200]);
+    ps[250].querySelector('span')!.textContent = 'edited';
+    ps[1].setAttribute('title', 'attr');
+    ps[280].setAttribute('title', 'pending-attr');
+    m.insertAdjacentHTML('afterbegin', rows(100));
+    await drain();
+    expectNoRepeats();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('sends nothing twice when emitted nodes change between parts', async () => {
+    document.body.innerHTML = '<main id="m"></main><p id="old">old</p>';
+    start();
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver();
+    // A row is walked from its end, so the last rows went out in the first part. One of them moves to where the
+    // next part starts (the end of the row), and a text emitted before changes in place.
+    const ps = m.querySelectorAll('p');
+    for (let i = 0; i < 1000 && !record.mirror.hasNode(ps[290]); i++)
+      await tick();
+    expect(record.mirror.hasNode(ps[290])).toBe(true);
+    expect(pending()).toBe(true);
+    m.appendChild(ps[290]);
+    (document.getElementById('old')!.firstChild as Text).data = 'old-edited';
+    await tick();
+    expect(pending()).toBe(true);
+    // moved again once its first move went out, while the batch still has parts to go
+    m.prepend(ps[290]);
+    await tick();
+    expect(pending()).toBe(true);
+    await drain();
+    expectNoRepeats();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('masks and blocks each part as of its own emission', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML(
+      'beforeend',
+      `<section id="s1">${rows(200)}</section>`,
+    );
+    m.insertAdjacentHTML(
+      'beforeend',
+      `<section id="s2">${rows(200)}</section>`,
+    );
+    await flushObserver();
+    expect(pending()).toBe(true);
+    // the second section is still pending: marked now, its text is emitted masked or not at all
+    const s2 = document.getElementById('s2')!;
+    const maskedTok = s2.querySelector('span')!.textContent!;
+    s2.classList.add('mk');
+    await drain();
+    const text = JSON.stringify(events);
+    expect(text).not.toContain(maskedTok);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+    // and a pending region blocked before it is reached is never emitted
+    stop?.();
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    document
+      .getElementById('m')!
+      .insertAdjacentHTML(
+        'beforeend',
+        `<section id="b">${rows(300)}</section>`,
+      );
+    await flushObserver();
+    const b = document.getElementById('b')!;
+    const blockedTok = b.lastElementChild!.querySelector('span')!.textContent!;
+    b.classList.add('blk');
+    await drain();
+    // (no replay comparison here: an element that blocks itself records no attribute change, sliced or not)
+    expect(JSON.stringify(events)).not.toContain(blockedTok);
+  });
+
+  it('emits the rest at once when recording stops, and nothing after', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver();
+    expect(pending()).toBe(true);
+    const live = expectedFor(OPTS);
+    stop!();
+    stop = undefined;
+    expect(replay(events)).toBe(live);
+    const count = events.length;
+    await drain();
+    expect(events.length).toBe(count);
+  });
+
+  it('stays exact across a checkout taken while a batch is pending (sync and sliced snapshot)', async () => {
+    for (const sliceSnapshot of [undefined, { budgetMs: 0 }]) {
+      stop?.();
+      document.body.innerHTML = '<main id="m"></main>';
+      start(OPTS, { sliceSnapshot });
+      await drain(); // the first snapshot
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+      await flushObserver();
+      expect(pending()).toBe(true);
+      record.takeFullSnapshot(true);
+      await drain();
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    }
+  });
+
+  it('replays exactly under seeded random churn between parts', async () => {
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    for (let run = 0; run < 8; run++) {
+      stop?.();
+      document.body.innerHTML = '<main id="m"></main><aside id="a"></aside>';
+      start();
+      const m = document.getElementById('m')!;
+      const a = document.getElementById('a')!;
+      m.insertAdjacentHTML('beforeend', rows(400));
+      await flushObserver();
+      for (let step = 0; step < 40 && pending(); step++) {
+        const all = Array.from(document.querySelectorAll('main p, aside p'));
+        for (let k = 0; k < 3 && all.length; k++) {
+          const p = all[rand(all.length)];
+          if (!p.isConnected) continue; // detached by an earlier change of this step
+          switch (rand(6)) {
+            case 0:
+              p.remove();
+              break;
+            case 1:
+              (rand(2) ? a : m).appendChild(p);
+              break;
+            case 2:
+              p.insertAdjacentHTML('afterend', rows(1 + rand(40)));
+              break;
+            case 3:
+              p.querySelector('span')?.replaceChildren(tok());
+              break;
+            case 4:
+              p.setAttribute('data-x', tok());
+              break;
+            default: {
+              const at = all[rand(all.length)];
+              if (at.isConnected && !p.contains(at)) at.before(p);
+            }
+          }
+        }
+        await tick();
+      }
+      await drain();
+      // (a re-add without a remove is how rrweb records some moves, sliced or not: only the replay is compared)
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    }
+  });
+
+  it('walks a large insertion across tasks too, against the DOM as it is then', async () => {
+    document.body.innerHTML = '<main id="m"></main><aside id="a"></aside>';
+    start();
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML('beforeend', `<section id="w">${rows(400)}</section>`);
+    await flushObserver();
+    expect(pending()).toBe(true);
+    // most of the section is not walked yet: nothing of it is emitted
+    const w = document.getElementById('w')!;
+    const ps = w.querySelectorAll('p');
+    expect(record.mirror.hasNode(ps[10])).toBe(false);
+    // a not-walked node is removed, one moved out, one edited, and a part of it blocked
+    ps[10].remove();
+    document.getElementById('a')!.appendChild(ps[20]);
+    ps[30].querySelector('span')!.textContent = 'late-edit';
+    const blockedTok = ps[40].querySelector('span')!.textContent!;
+    ps[40].classList.add('blk');
+    await drain();
+    expect(JSON.stringify(events)).not.toContain(blockedTok);
+    expectNoRepeats();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('checks for a storm once a late walk knows the batch', async () => {
+    // the page is replaced: only the removals make it a storm, which the early check (made while adding) cannot know
+    document.body.innerHTML = `<main id="m"></main><div id="old">${rows(
+      400,
+    )}</div>`;
+    start(OPTS, {
+      mutationStorm: {
+        snapshot: { minNodes: 500, ratio: 0.5, minIntervalMs: 0 },
+      },
+    });
+    await drain();
+    const fulls = () =>
+      events.filter((e) => e.type === EventType.FullSnapshot).length;
+    expect(fulls()).toBe(1);
+    document.getElementById('m')!.insertAdjacentHTML('beforeend', rows(300));
+    document.getElementById('old')!.remove();
+    await flushObserver();
+    await drain();
+    expect(fulls()).toBe(2); // replaced by a checkout, as unsliced
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+});

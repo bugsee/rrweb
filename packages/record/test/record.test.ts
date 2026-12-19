@@ -8,7 +8,7 @@ const recordJsPath = path.join(distDir, 'record.js');
 
 // Measured before the tree-shaking fix: 397373 bytes.
 // Measured after the tree-shaking fix: 161287 bytes.
-// Bugsee fork: the recorder's own features (P8-P11) have grown the bundle (198420 bytes at P11), so the fork keeps the
+// Bugsee fork: the recorder's own features (P8-P12) have grown the bundle (198420 bytes at P11, 202854 at P12), so the fork keeps the
 // bundle at least 180 KiB (upstream: 200 KiB) smaller. That still catches what this guards against: replay-only code
 // pulled back into the recorder (the tree-shaking regression was +236 KB).
 const BASELINE_RECORD_JS_BYTES = 397373;

@@ -24,8 +24,14 @@ export class MutationStormManager {
   private lastStormSnapshotAt = -Infinity;
   private takeFullSnapshot: ((isCheckout?: boolean) => void) | null = null;
   private isDocBlocked: (doc: Document) => boolean = () => false;
+  /** P12: the main-thread time one mutation emit may take before it emits what it has and yields (null: no limit). */
+  public readonly emitBudgetMs: number | null;
 
-  constructor(options: MutationStormOptions | undefined) {
+  constructor(
+    options: MutationStormOptions | undefined,
+    emitBudgetMs: number | null = null,
+  ) {
+    this.emitBudgetMs = emitBudgetMs;
     const snapshot = options ? options.snapshot ?? {} : false;
     const coalesce = options ? options.coalesce ?? {} : false;
     this.snapshotEnabled = snapshot !== false;

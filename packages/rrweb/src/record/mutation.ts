@@ -33,9 +33,13 @@ import {
 } from '../utils';
 import dom from '@rrweb/utils';
 import { AddRate, MutationStormManager } from './mutation-storm';
+import { callbackWrapper } from './error-handler';
+import { yieldToPage } from './yield';
 
 // a buffer built without one (direct construction, as in tests) has the storm handling off
 const NO_STORM = new MutationStormManager(undefined);
+const clock = () =>
+  typeof performance !== 'undefined' ? performance.now() : Date.now();
 
 const moveKey = (id: number, parentId: number) => `${id}@${parentId}`;
 
@@ -118,6 +122,26 @@ export default class MutationBuffer {
   private addRate = new AddRate();
   private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Bugsee P12 (sliced emit, see `emit`)
+  /** A later task continues this batch's emit. */
+  private continuationScheduled = false;
+  /** The emit runs to completion whatever its budget (recording stops). */
+  private unbudgeted = false;
+  /** The observer is disconnected: nothing more is emitted. */
+  private detached = false;
+  /**
+   * Moved nodes of this batch that an earlier part serialized already: not added again. They stay in `movedSet`, which
+   * also says that what is below them is moved, not removed (their pending descendants are under a removed subtree).
+   */
+  private movedEmitted = new Set<Node>();
+  /**
+   * Subtrees of added or moved nodes not walked yet (`genAdds`, sliced): [node, target]. They are walked against the live
+   * DOM, under the same budget, before anything is serialized, so `addedSet` is complete whenever `emit` serializes.
+   */
+  private walkStack: Array<[Node, Node | undefined]> = [];
+  /** The deadline of the observer callback in progress, which its `emit` shares (it walked first). */
+  private callbackDeadline: number | null = null;
+
   public init(options: MutationBufferParam) {
     (
       [
@@ -197,7 +221,23 @@ export default class MutationBuffer {
 
   public processMutations = (mutations: mutationRecord[]) => {
     this.callbackAdds = 0;
+    const budgetMs = this.mutationStormManager.emitBudgetMs;
+    if (budgetMs !== null) this.callbackDeadline = clock() + budgetMs;
+    try {
+      this.processMutationsWithin(mutations);
+    } finally {
+      this.callbackDeadline = null;
+    }
+  };
+
+  private processMutationsWithin(mutations: mutationRecord[]) {
     mutations.forEach(this.processMutation); // adds mutations to the buffer
+    // P12: the subtrees of what was added, as far as the budget goes (the rest is walked before anything is emitted)
+    if (
+      this.callbackDeadline !== null &&
+      !this.walkPending(this.callbackDeadline)
+    )
+      return this.scheduleContinuation();
     if (!this.stormed) this.checkStorm();
     const storm = this.mutationStormManager;
     if (storm.coalesces && !this.stormed) {
@@ -216,7 +256,25 @@ export default class MutationBuffer {
       }
     }
     this.emit(); // clears buffer if not locked/frozen
-  };
+  }
+
+  /**
+   * The observer stops: whatever is pending (a batch held back by coalescing, the rest of a sliced emit) is emitted now,
+   * in full, and nothing after.
+   */
+  public flushAll() {
+    if (this.coalesceTimer !== null) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+    this.unbudgeted = true;
+    try {
+      this.emit();
+    } finally {
+      this.unbudgeted = false;
+      this.detached = true;
+    }
+  }
 
   /** Emit a batch held back by coalescing now (its window ended, or recording stops). */
   public flushDeferred = () => {
@@ -430,19 +488,34 @@ export default class MutationBuffer {
     this.removes = [];
     this.addedSet = new Set<Node>();
     this.movedSet = new Set<Node>();
+    this.movedEmitted = new Set<Node>();
+    this.walkStack = [];
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
   }
 
   public emit = () => {
-    if (this.frozen || this.locked) {
+    if (this.frozen || this.locked || this.detached) {
       return;
     }
     if (this.coalesceTimer !== null) {
       clearTimeout(this.coalesceTimer); // emitted now: nothing is left for the window
       this.coalesceTimer = null;
     }
+    // P12: the budget of this emit (shared with the observer callback that calls it, which walked first)
+    const budgetMs = this.unbudgeted
+      ? null
+      : this.mutationStormManager.emitBudgetMs;
+    const deadline =
+      budgetMs === null
+        ? Infinity
+        : this.callbackDeadline ?? clock() + budgetMs;
+    // subtrees not walked yet first: nothing is serialized until `addedSet` is complete
+    const walkedLate = this.walkStack.length > 0;
+    if (!this.walkPending(deadline)) return this.scheduleContinuation();
+    // the callback that left them skipped its storm check: the batch is known only now
+    if (walkedLate && !this.stormed) this.checkStorm();
     this.stormRecorded = -1;
     this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
     if (this.stormed) {
@@ -465,6 +538,7 @@ export default class MutationBuffer {
     }
 
     for (const n of this.movedSet) {
+      if (this.movedEmitted.has(n)) continue; // P12: serialized by an earlier part of this batch
       const parentNode = dom.parentNode(n);
       if (
         this.removesSubTreeCache.has(parentNode as Node) &&
@@ -475,6 +549,13 @@ export default class MutationBuffer {
       this.addedSet.add(n);
     }
 
+    // P12: a budget for this emit. When it runs out, what was serialized so far is emitted and the rest of `addedSet`
+    // stays in the buffer for a later task. That rest is a valid batch of its own: the walk below serializes a node
+    // only after its parent and its next sibling (`parentId`, `nextId`), so whatever is left depends only on nodes
+    // emitted already or still left; and changes made meanwhile simply join it, as in any batch.
+    let walked = 0;
+    let partial = false;
+
     let n: Node | null = null;
     let parentNode: Node | null = null;
     let parentId = -1;
@@ -484,6 +565,14 @@ export default class MutationBuffer {
     const iter = this.addedSet.values();
     let curr = iter.next();
     while (this.addedSet.size) {
+      if (
+        deadline !== Infinity &&
+        (++walked & 63) === 0 &&
+        clock() >= deadline
+      ) {
+        partial = true;
+        break;
+      }
       if (n !== null && this.addedSet.has(dom.previousSibling(n) as Node)) {
         // reuse parentNode, parentId, ancestorBad
         nextSibling = n; // n is a good next sibling
@@ -726,12 +815,28 @@ export default class MutationBuffer {
       adds,
     };
     // payload may be empty if the mutations happened in some blocked elements
-    if (
+    const empty =
       !payload.texts.length &&
       !payload.attributes.length &&
       !payload.removes.length &&
-      !payload.adds.length
-    ) {
+      !payload.adds.length;
+
+    if (partial) {
+      // P12: what is emitted now leaves the buffer; the nodes not serialized yet stay, with what decides about them
+      // (`droppedSet`, `removesSubTreeCache`, moves not done yet). A text or attribute change of a node not serialized
+      // yet is not needed: the node is serialized as it is then.
+      this.texts = [];
+      this.attributes = [];
+      this.attributeMap = new WeakMap<Node, attributeCursor>();
+      this.removes = [];
+      for (const m of this.movedSet)
+        if (!this.addedSet.has(m)) this.movedEmitted.add(m);
+      this.scheduleContinuation();
+      if (!empty) this.mutationCb(payload);
+      return;
+    }
+
+    if (empty) {
       return;
     }
 
@@ -739,6 +844,33 @@ export default class MutationBuffer {
 
     this.mutationCb(payload);
   };
+
+  /**
+   * P12: walk the subtrees `genAdds` left, until `deadline`. Returns whether none is left. A node that left its subtree
+   * meanwhile is walked where it is now: the walk reads the live DOM, as `emit` does.
+   */
+  private walkPending(deadline: number): boolean {
+    let walked = 0;
+    while (this.walkStack.length) {
+      if (deadline !== Infinity && (++walked & 63) === 0 && clock() >= deadline)
+        return false;
+      const [n, target] = this.walkStack.pop()!;
+      this.genAdds(n, target);
+    }
+    return true;
+  }
+
+  /** P12: continue a sliced emit in a later task, once the page had its turn. */
+  private scheduleContinuation() {
+    if (this.continuationScheduled) return;
+    this.continuationScheduled = true;
+    yieldToPage(
+      callbackWrapper(() => {
+        this.continuationScheduled = false;
+        this.emit(); // nothing if a change in between already emitted the rest, or the buffer is locked or frozen
+      }),
+    );
+  }
 
   private genTextAreaValueMutation = (textarea: HTMLTextAreaElement) => {
     let item = this.attributeMap.get(textarea);
@@ -992,7 +1124,9 @@ export default class MutationBuffer {
              */
           } else if (
             this.movedSet.has(n) &&
-            this.movedMap[moveKey(nodeId, parentId)]
+            this.movedMap[moveKey(nodeId, parentId)] &&
+            // P12: not when an earlier part emitted that move: the replay has it there, so it must be removed
+            !this.movedEmitted.has(n)
           ) {
             deepDelete(this.movedSet, n);
           } else {
@@ -1024,6 +1158,8 @@ export default class MutationBuffer {
     // this node was already recorded in other buffer, ignore it
     if (this.processedNodeManager.inOtherBuffer(n, this)) return;
 
+    // P12: moved again after an earlier part emitted its move: a new move, added again in its new place
+    if (this.movedEmitted.delete(n)) this.movedSet.delete(n);
     // if n is added to set, there is no need to travel it and its' children again
     if (this.addedSet.has(n) || this.movedSet.has(n)) return;
 
@@ -1071,6 +1207,21 @@ export default class MutationBuffer {
         false,
       )
     ) {
+      if (this.mutationStormManager.emitBudgetMs !== null) {
+        // P12: walked later, under the budget (`walkPending`); pushed so they come off in document order
+        if (hasShadowRoot(n)) {
+          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+          const shadow = Array.from(dom.childNodes(dom.shadowRoot(n)!));
+          for (let i = shadow.length - 1; i >= 0; i--) {
+            this.processedNodeManager.add(shadow[i], this);
+            this.walkStack.push([shadow[i], n]);
+          }
+        }
+        const children = dom.childNodes(n);
+        for (let i = children.length - 1; i >= 0; i--)
+          this.walkStack.push([children[i], undefined]);
+        return;
+      }
       dom.childNodes(n).forEach((childN) => this.genAdds(childN));
       if (hasShadowRoot(n)) {
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion

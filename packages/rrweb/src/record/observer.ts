@@ -111,7 +111,7 @@ export function initMutationObserver(
   });
   mutationBuffer.takeRecords = () => observer.takeRecords() as mutationRecord[];
   const stop = () => {
-    mutationBuffer.flushDeferred(); // a batch held back by coalescing is emitted, not lost
+    mutationBuffer.flushAll(); // a batch held back (coalescing, a sliced emit) is emitted, not lost
     observer.disconnect();
     mutationBuffers.delete(mutationBuffer);
     releaseObserverConstructor();
