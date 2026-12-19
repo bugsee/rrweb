@@ -99,6 +99,110 @@ describe('after-frame mutation emit (real browser)', function () {
     await page.close();
   });
 
+  it('waits for the frame with a batch whose walk is over the budget too', async () => {
+    const page = await open({
+      sliceMutations: { budgetMs: 0, afterFrameMinNodes: 20 },
+    });
+    const r = await page.evaluate(async (html) => {
+      const w = window as unknown as IWindow;
+      const before = w.__ev.length;
+      let framed = false;
+      requestAnimationFrame(() => (framed = true));
+      let emittedBeforeFrame = false;
+      const watch = setInterval(() => {
+        if (!framed && w.__ev.length > before) emittedBeforeFrame = true;
+      }, 0);
+      document.getElementById('list')!.insertAdjacentHTML('beforeend', html);
+      await Promise.resolve();
+      const yieldTask = () =>
+        new Promise<void>((res) => {
+          const c = new MessageChannel();
+          c.port1.onmessage = () => {
+            c.port1.close();
+            res();
+          };
+          c.port2.postMessage(0);
+        });
+      // tasks before the frame: an ordinary sliced continuation would emit in one of them
+      for (let k = 0; k < 5 && !framed; k++) {
+        await yieldTask();
+        if (!framed && w.__ev.length > before) emittedBeforeFrame = true;
+      }
+      for (let k = 0; k < 200 && w.__ev.length === before; k++)
+        await new Promise((res) => setTimeout(res, 5));
+      clearInterval(watch);
+      return { emittedBeforeFrame, after: w.__ev.slice(before) };
+    }, rows(200));
+    expect(r.emittedBeforeFrame).toBe(false);
+    expect(added(r.after)).toHaveLength(400);
+    await page.close();
+  });
+
+  it('does not hold a small batch after the large one it waited with was dropped for a checkout', async () => {
+    const page = await open();
+    const inTask = await page.evaluate(async (html) => {
+      const w = window as unknown as IWindow;
+      const list = document.getElementById('list')!;
+      list.insertAdjacentHTML('beforeend', html);
+      await Promise.resolve(); // deferred to the frame
+      w.rrweb.record.takeFullSnapshot(true); // a synchronous checkout drops it
+      const before = w.__ev.length;
+      list.insertAdjacentHTML('beforeend', '<p>small</p>');
+      await Promise.resolve();
+      return w.__ev.length - before;
+    }, rows(30));
+    expect(inTask).toBe(1);
+    await page.close();
+  });
+
+  it('keeps a child added to the shadow root of a host the deferred batch holds', async () => {
+    const page = await open();
+    const r = await page.evaluate(async (html) => {
+      const w = window as unknown as IWindow;
+      const list = document.getElementById('list')!;
+      const host = document.createElement('div');
+      host.id = 'host';
+      list.appendChild(host);
+      list.insertAdjacentHTML('beforeend', html);
+      const root = host.attachShadow({ mode: 'open' }); // connected: observed at once
+      await Promise.resolve(); // the document's batch is deferred to the frame
+      const child = document.createElement('span');
+      child.textContent = 'in shadow';
+      root.appendChild(child);
+      await Promise.resolve(); // the shadow root's batch is emitted (small)
+      await new Promise((res) =>
+        requestAnimationFrame(() => setTimeout(res, 0)),
+      );
+      await new Promise((res) => setTimeout(res, 0));
+      return w.__ev;
+    }, rows(30));
+    const adds = mutations(r).flatMap(
+      (e) =>
+        (
+          e.data as {
+            adds: Array<{
+              parentId: number;
+              node: {
+                id: number;
+                tagName?: string;
+                textContent?: string;
+                attributes?: Record<string, string>;
+              };
+            }>;
+          }
+        ).adds,
+    );
+    const host = adds.find((a) => a.node.attributes?.id === 'host');
+    expect(host).toBeDefined();
+    const span = adds.find((a) => a.node.tagName === 'span');
+    expect(span).toBeDefined();
+    expect(span!.parentId).toBe(host!.node.id);
+    expect(
+      adds.find((a) => a.parentId === span!.node.id)?.node.textContent,
+    ).toBe('in shadow');
+    await page.close();
+  });
+
   it('emits a small batch in its own task, as before', async () => {
     const page = await open();
     const inTask = await page.evaluate(async (html) => {

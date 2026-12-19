@@ -1002,8 +1002,12 @@ function record<T = eventWithTime>(
       wrappedEmit(r, isCheckout);
     }
   };
-  mutationStormManager.bind(takeFullSnapshot, (doc) =>
-    iframeManager.isDocBlocked(doc),
+  mutationStormManager.bind(
+    takeFullSnapshot,
+    (doc) => iframeManager.isDocBlocked(doc),
+    (n) => {
+      for (const buf of mutationBuffers) if (buf.holdsAdded(n)) return buf;
+    },
   );
 
   try {

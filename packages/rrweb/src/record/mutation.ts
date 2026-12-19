@@ -307,7 +307,8 @@ export default class MutationBuffer {
       // what this callback walked counts toward the coalescing rate (P9) now; the rest as it is walked (`walkPending`)
       if (this.mutationStormManager.coalesces)
         this.addRate.add(Date.now(), this.callbackAdds);
-      return this.scheduleContinuation();
+      // P15: a batch already large enough waits for the next frame before the rest of its walk and its serialization
+      return this.scheduleContinuation(this.defersToFrame());
     }
     if (!this.stormed) this.checkStorm();
     const storm = this.mutationStormManager;
@@ -328,20 +329,13 @@ export default class MutationBuffer {
         return;
       }
     }
-    // P15: a large batch waits for the next frame (see `sliceMutations.afterFrameMinNodes`), and what later callbacks
-    // add before then joins it. Not a storm (its checkout is taken now, as before), nor while a snapshot pass holds
-    // the buffer or the page is frozen (nothing is emitted then anyway).
-    if (!this.stormed && !this.locked && !this.frozen) {
-      if (this.frameDeferred) return;
-      if (
-        this.callbackDeadline !== null &&
-        this.addedSet.size + this.movedSet.size >=
-          this.mutationStormManager.afterFrameMinNodes
-      ) {
-        this.frameDeferred = true;
-        return this.scheduleContinuation(true);
-      }
+    // P15: a large batch waits for the next frame (`defersToFrame`), and what later callbacks add before then joins it
+    if (this.frameDeferred && !this.stormed && !this.locked && !this.frozen) {
+      // emitted after the frame: what was captured is re-masked under the rules of then (`remaskHeld`)
+      this.heldAcrossTasks = true;
+      return;
     }
+    if (this.defersToFrame()) return this.scheduleContinuation(true);
     this.emit(); // clears buffer if not locked/frozen
   }
 
@@ -434,6 +428,23 @@ export default class MutationBuffer {
     for (const n of this.mapRemoves) this.mirror.removeNodeFromMap(n);
     this.mapRemoves = [];
     this.resetBuffer();
+  }
+
+  /**
+   * A node added to a shadow root whose host another buffer holds and has not sent yet: that buffer's batch waits (P9
+   * coalescing, P12 slicing, P15 the next frame) while this one's is emitted. Dropped here it would be lost, as the
+   * host's add does not carry its children: it is handed to that buffer, which adds it after the host.
+   */
+  private handOver(n: Node, root: ShadowRoot) {
+    const host = dom.host(root);
+    if (!host) return;
+    const holder = this.mutationStormManager.holderOf(host);
+    if (holder && holder !== this) holder.adoptAdded(n, host);
+  }
+
+  /** See `handOver`: `n`, under the shadow root of `host`, is added by this buffer with its subtree. */
+  public adoptAdded(n: Node, host: Node) {
+    this.genAdds(n, host);
   }
 
   /** P11: whether this buffer holds `n` as added or moved (a sliced snapshot leaves it to the mutation). */
@@ -599,6 +610,25 @@ export default class MutationBuffer {
   }
   private lockedChanged = false;
 
+  /**
+   * P15: whether this callback's batch waits for the next frame (see `sliceMutations.afterFrameMinNodes`); marks it.
+   * Not a storm (its checkout is taken now, as before), nor while a snapshot pass holds the buffer or the page is
+   * frozen (nothing is emitted then anyway).
+   */
+  private defersToFrame(): boolean {
+    if (
+      this.stormed ||
+      this.locked ||
+      this.frozen ||
+      this.callbackDeadline === null ||
+      this.addedSet.size + this.movedSet.size <
+        this.mutationStormManager.afterFrameMinNodes
+    )
+      return false;
+    this.frameDeferred = true;
+    return true;
+  }
+
   private resetBuffer() {
     this.texts = [];
     this.attributes = [];
@@ -612,6 +642,8 @@ export default class MutationBuffer {
     this.walkStack = [];
     this.pendingTakenByRemoval = false;
     this.heldAcrossTasks = false;
+    // P15: the batch it was set for is gone (emitted, or dropped for a checkout): a later small one is not held
+    this.frameDeferred = false;
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
@@ -797,6 +829,8 @@ export default class MutationBuffer {
       if (this.movesPending.has(n)) movesTaken.push(n);
 
       if (!parentNode || parentId === -1) {
+        if (parentNode && isShadowRoot(parentNode))
+          this.handOver(n, parentNode);
         missingParents.add(n); // ensure any added child nodes can also early-out
         continue;
       } else if (ancestorBad) {
