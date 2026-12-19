@@ -140,7 +140,12 @@ export default class MutationBuffer {
    * Subtrees of added or moved nodes not walked yet (`genAdds`, sliced): [node, target]. They are walked against the live
    * DOM, under the same budget, before anything is serialized, so `addedSet` is complete whenever `emit` serializes.
    */
-  private walkStack: Array<[Node, Node | undefined]> = [];
+  private walkStack: Array<[Node, Node | undefined, boolean?]> = [];
+  /**
+   * A removal took pending nodes out of `addedSet` below a node sent already (only after a partial emit): a sent node
+   * moved again then has its unserialized descendants added again (`readdUnserialized`).
+   */
+  private pendingTakenByRemoval = false;
   /** The deadline of the observer callback in progress, which its `emit` shares (it walked first). */
   private callbackDeadline: number | null = null;
 
@@ -522,6 +527,7 @@ export default class MutationBuffer {
     this.movedSet = new Set<Node>();
     this.movedEmitted = new Set<Node>();
     this.walkStack = [];
+    this.pendingTakenByRemoval = false;
     this.heldAcrossTasks = false;
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
@@ -884,33 +890,29 @@ export default class MutationBuffer {
   };
 
   /**
-   * P12: below a node sent already (in the mirror), every node not serialized yet is added again (`genAdds`, which
-   * also walks its subtree); nodes in the mirror are passed through, not added (the replay has them). Not below a
-   * blocked element.
+   * P12, one step of the walk (`walkPending`, budgeted): below a node sent already (in the mirror), each node not
+   * serialized yet is added again (`genAdds`, which walks its subtree); nodes in the mirror are passed through, not
+   * added (the replay has them). Not below a blocked element.
    */
-  private readdUnserialized(root: Node) {
-    const stack: Node[] = [root];
-    while (stack.length) {
-      const n = stack.pop()!;
-      if (
-        isBlockedForRecord(
-          n,
-          this.blockClass,
-          this.blockSelector,
-          this.unblockSelector,
-          false,
-        )
+  private readdUnserialized(n: Node) {
+    if (
+      isBlockedForRecord(
+        n,
+        this.blockClass,
+        this.blockSelector,
+        this.unblockSelector,
+        false,
       )
-        continue;
-      const visit = (c: Node, target?: Node) => {
-        if (this.mirror.hasNode(c)) stack.push(c);
-        else this.genAdds(c, target);
-      };
-      dom.childNodes(n).forEach((c) => visit(c));
-      if (hasShadowRoot(n))
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        dom.childNodes(dom.shadowRoot(n)!).forEach((c) => visit(c, n));
-    }
+    )
+      return;
+    const visit = (c: Node, target?: Node) => {
+      if (this.mirror.hasNode(c)) this.walkStack.push([c, undefined, true]);
+      else this.genAdds(c, target);
+    };
+    dom.childNodes(n).forEach((c) => visit(c));
+    if (hasShadowRoot(n))
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      dom.childNodes(dom.shadowRoot(n)!).forEach((c) => visit(c, n));
   }
 
   /** The children (and shadow children) of a node `genAdds` took, unless it is blocked. */
@@ -966,8 +968,9 @@ export default class MutationBuffer {
       }
       if (deadline !== Infinity && (++walked & 63) === 0 && clock() >= deadline)
         return false;
-      const [n, target] = this.walkStack.pop()!;
-      this.genAdds(n, target);
+      const [n, target, readd] = this.walkStack.pop()!;
+      if (readd) this.readdUnserialized(n);
+      else this.genAdds(n, target);
     }
     return true;
   }
@@ -1218,6 +1221,9 @@ export default class MutationBuffer {
           }
           // removed node has not been serialized yet, just remove it from the Set
           if (this.addedSet.has(n)) {
+            // P12: serialized and pending (a move left by a partial emit): its pending descendants go with it
+            if (this.mutationStormManager.emitBudgetMs !== null)
+              this.pendingTakenByRemoval = true;
             deepDelete(this.addedSet, n);
             this.droppedSet.add(n);
           } else if (this.addedSet.has(m.target) && nodeId === -1) {
@@ -1287,8 +1293,7 @@ export default class MutationBuffer {
     if (this.movedSet.has(n)) {
       // P12: a node sent by an earlier part can have descendants not serialized yet, which a removal meanwhile took
       // out of `addedSet` (moved under a pending node that was then removed): walked again, they are added again
-      if (this.mutationStormManager.emitBudgetMs !== null)
-        this.readdUnserialized(n);
+      if (this.pendingTakenByRemoval) this.walkStack.push([n, undefined, true]);
       return;
     }
 
