@@ -197,6 +197,31 @@ describe('coalescing', () => {
     expectMaskedOnly(current.events);
   });
 
+  it('re-masks a held batch as the page is when the window ends: a mask added meanwhile applies', async () => {
+    page(5);
+    current = start({
+      snapshot: false,
+      coalesce: { nodesPerSecond: 1, windowMs: 40 },
+    });
+    app.appendChild(rows(100, 1)); // the first callback of the burst: emitted at once
+    await wait();
+    const target = app.querySelector('.row:not(.mk) b') as HTMLElement;
+    const held = current.events.length;
+    target.firstChild!.textContent = SECRET; // captured in the clear: the row is not masked yet
+    await wait();
+    expect(current.events.length).toBe(held); // held back by coalescing
+    target.parentElement!.classList.add('mk'); // masked before the window ends
+    await wait(80);
+    expect(current.events.length).toBe(held + 1);
+    expect(JSON.stringify(current.events)).not.toContain(SECRET);
+    // the held text change went out masked (text recorded in the clear before the mark stays so, as unsliced: rrweb
+    // does not re-send unchanged text when a mask is added, so no replay comparison here)
+    const texts = mutations(current.events)
+      .slice(-1)
+      .flatMap((e) => (e.data as { texts: Array<{ value: string }> }).texts);
+    expect(texts.map((t) => t.value)).toEqual([MASKED]);
+  });
+
   it('flushes a held batch on stop, and emits nothing after', async () => {
     page(5);
     current = start({

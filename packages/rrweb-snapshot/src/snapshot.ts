@@ -1647,11 +1647,37 @@ export function revalidateSerialized(
         el,
         maskAttributeFn,
       );
-      if (
-        masked !==
-        transformAttribute(doc, tagName, name, attr.value, el, undefined)
-      )
-        meta.attributes[attr.name] = masked;
+      const plain = transformAttribute(
+        doc,
+        tagName,
+        name,
+        attr.value,
+        el,
+        undefined,
+      );
+      if (masked !== plain) meta.attributes[attr.name] = masked;
+      else {
+        // The value changed since it was serialized: that the live value needs no redaction says nothing about the
+        // serialized one (an emptied attribute masks to itself). The rule of now is applied to what will be emitted, fail
+        // closed: a value already redacted when serialized may be redacted again (only tightens; a mask function that
+        // is not idempotent then changes a redaction, never reveals).
+        const stored = meta.attributes[attr.name] as string;
+        if (stored !== plain) {
+          const restricted = transformAttribute(
+            doc,
+            tagName,
+            name,
+            stored,
+            el,
+            maskAttributeFn,
+          );
+          if (
+            restricted !==
+            transformAttribute(doc, tagName, name, stored, el, undefined)
+          )
+            meta.attributes[attr.name] = restricted;
+        }
+      }
     }
     if (isField && typeof meta.attributes.value === 'string') {
       // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
