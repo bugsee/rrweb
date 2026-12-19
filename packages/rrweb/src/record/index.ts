@@ -6,6 +6,8 @@ import {
   createSerializeSlice,
   resumeSerializeSlice,
   revalidateSerialized,
+  currentRuleRoots,
+  isShadowRoot,
   hasNonLocalSelectors,
   hasStateSelectors,
   resolveInputValue,
@@ -40,6 +42,7 @@ import {
   IncrementalSource,
   type listenerHandler,
   type mutationCallbackParam,
+  type mutationData,
   type scrollCallback,
   type canvasMutationParam,
   type adoptedStyleSheetParam,
@@ -267,8 +270,6 @@ function record<T = eventWithTime>(
   let pass: SlicedPass | null = null;
   let stopping = false;
   let stopped = false;
-  // a checkout is starting: its Meta is being emitted and its pass does not exist yet (refuses a nested one)
-  let startingCheckout = false;
   // A pass failed before its FullSnapshot was emitted: the mirror holds ids the replay never got, so incrementals are
   // dropped until a FullSnapshot is emitted again. One checkout is retried at once; after that, the next one asked for.
   let awaitingBaseline = false;
@@ -492,10 +493,8 @@ function record<T = eventWithTime>(
       return;
     }
     // one at a time: the snapshot in progress is at least as recent as what asked for another; none while stopping
-    if (pass || stopping || startingCheckout) return;
-    // P11: the checkout is reserved before its Meta is emitted, so a sink that asks for one there is refused
-    startingCheckout = !!sliceSnapshot;
-    try {
+    if (pass || stopping) return;
+    const emitMeta = () =>
       wrappedEmit(
         {
           type: EventType.Meta,
@@ -507,10 +506,9 @@ function record<T = eventWithTime>(
         },
         isCheckout,
       );
-    } catch (e) {
-      startingCheckout = false;
-      throw e;
-    }
+    // P11: a sliced pass emits its Meta when it ends, right before its FullSnapshot, so the two are never apart: a
+    // consumer that starts a segment on a checkout's Meta never holds a Meta without its FullSnapshot
+    if (!sliceSnapshot) emitMeta();
 
     // When we take a full snapshot, old tracked StyleSheets need to be removed.
     stylesheetManager.reset();
@@ -651,32 +649,52 @@ function record<T = eventWithTime>(
         }
       };
       attempt(() => canvasManager.unlock());
-      mutationBuffers.forEach((buf) => attempt(() => buf.unlock()));
+      // a storm (P9) in what the pass held is not emitted: a checkout replaces it once the pass has settled
+      mutationBuffers.forEach((buf) => attempt(() => buf.unlock(true)));
     };
     const settle = () => {
       cleanup();
       if (pass === state) pass = null;
+      // the first stormed buffer takes the checkout (P9), which drops every stormed batch
+      if (!stopping)
+        for (const buf of mutationBuffers)
+          if (buf.isStormed()) {
+            buf.emit();
+            break;
+          }
     };
     // A failure before the FullSnapshot is emitted leaves no baseline: whatever is held names nodes the replay never
     // got, so it goes. The next checkout makes a baseline again.
-    const run = (fn: () => void) => {
+    // Returns whether a retry was scheduled.
+    const run = (fn: () => void): boolean => {
       try {
         fn();
+        return false;
       } catch (e) {
+        let retrying = false;
         if (!published) {
           state.held = [];
           mutationBuffers.forEach((buf) => buf.discardPending());
           awaitingBaseline = true;
-          if (++failedPasses === 1 && !stopping)
+          if (++failedPasses === 1 && !stopping) {
+            retrying = true;
             setTimeout(
               callbackWrapper(() => takeFullSnapshot(true)),
               0,
             );
+          }
         }
         settle();
+        // In the first slice, synchronous with whoever asked: when a retry is scheduled, the failure is reported
+        // without being thrown, so recording starts (observers, stop handler) and the retry makes its baseline
+        if (retrying && firstSlice) {
+          console.warn(e);
+          return true;
+        }
         throw e;
       }
     };
+    let firstSlice = true;
 
     const finish = () => {
       finishing = true;
@@ -685,16 +703,44 @@ function record<T = eventWithTime>(
       if (node) {
         // Option (b) of #484: mask and block, as of emission, whatever may have changed while the pass ran
         const targets = new Set<Node>();
+        const parents = new Set<Node>();
         let changed = false;
         for (const buf of mutationBuffers) {
           for (const t of buf.changedTargets()) targets.add(t);
+          for (const t of buf.changedParents()) parents.add(t);
           changed = changed || buf.changedWhileLocked();
         }
-        const roots: Iterable<Node> =
-          stateSelectors || (nonLocalSelectors && changed)
-            ? [document]
-            : targets;
-        revalidateSerialized(roots, slice, revalidateOptions(document));
+        const roots: Node[] = Array.from(targets);
+        // A rule that follows browser state, or DOM elsewhere than the changed nodes, is applied where it matches now
+        // (not the whole page: see `currentRuleRoots`)
+        if (stateSelectors || (nonLocalSelectors && changed))
+          roots.push(
+            ...currentRuleRoots(document, slice.shadowRoots, {
+              blockClass,
+              blockSelector,
+              maskTextClass,
+              maskTextSelector,
+              maskAllText,
+              unmaskInputSelector,
+            }),
+          );
+        // A `maskAttributeFn` may read below its element (its children, its text): the ancestors of each change have
+        // their attributes re-checked
+        const attributeRoots = new Set<Node>();
+        if (maskAttributeFn)
+          for (const t of [...targets, ...parents])
+            for (
+              let a: Node | null = t;
+              a && !attributeRoots.has(a);
+              a = dom.parentNode(a) ?? (isShadowRoot(a) ? dom.host(a) : null)
+            )
+              attributeRoots.add(a);
+        revalidateSerialized(
+          roots,
+          slice,
+          revalidateOptions(document),
+          attributeRoots,
+        );
         mutationBuffers.forEach((buf) => buf.remaskHeld());
       }
       state.holding = false;
@@ -707,6 +753,7 @@ function record<T = eventWithTime>(
         settle();
         return console.warn('Failed to snapshot the document');
       }
+      emitMeta(); // as of now, as the snapshot is
       wrappedEmit(
         {
           type: EventType.FullSnapshot,
@@ -735,13 +782,13 @@ function record<T = eventWithTime>(
     };
 
     pass = state;
-    startingCheckout = false;
     setNewBuffersLocked(true);
     const started = clock();
     run(() => {
       node = snapshot(document, snapshotOptions(slice));
       if (!node || slice.pending.length === 0) finish();
     });
+    firstSlice = false;
     if (pass !== state) return;
 
     const step = callbackWrapper(() => {
@@ -801,7 +848,8 @@ function record<T = eventWithTime>(
 
   const capturedBySnapshot = (owner: Node | null, slice: SerializeSlice) => {
     if (!owner || !slice.seen.has(owner)) return false;
-    const meta = mirror.getMeta(owner) as {
+    // the object in the snapshot (a stylesheet load replaces the mirror's entry, not what was emitted)
+    const meta = slice.seen.get(owner) as {
       attributes?: Record<string, unknown>;
     } | null;
     return typeof meta?.attributes?._cssText === 'string';
@@ -854,8 +902,13 @@ function record<T = eventWithTime>(
         r.type === EventType.IncrementalSnapshot
           ? (r.data as Record<string, unknown> & { source: IncrementalSource })
           : null;
+      // An attach of a local iframe goes before the changes its buffer held. A cross-origin iframe's events (`frame`)
+      // all go in arrival order: its attach is its FullSnapshot, and an event held before it belongs to the one before.
       const attach =
-        !!d && d.source === IncrementalSource.Mutation && !!d.isAttachIframe;
+        !!d &&
+        d.source === IncrementalSource.Mutation &&
+        !!d.isAttachIframe &&
+        !frame;
       if (attach !== attaches) continue;
       if (doc && iframeManager.isDocBlocked(doc)) continue;
       if (capturedBySnapshot(owner, slice)) continue;
@@ -870,29 +923,46 @@ function record<T = eventWithTime>(
         const iframeEl = mirror.getNode(
           adds[0]?.parentId ?? -1,
         ) as HTMLIFrameElement | null;
+        if (!iframeEl) continue;
+        // The iframe navigated since: the attach serialized a document that is gone. It is dropped, and nothing is
+        // detached: the iframe's new document attaches (and is observed) on its own load.
+        if (!attachDoc || iframeEl.contentDocument !== attachDoc) continue;
         if (
-          !iframeEl ||
           !iframeEl.isConnected ||
-          // the iframe navigated since: the attach serialized a document that is gone (its own load attaches the
-          // new one), and the document re-checked below would not be the one in this attach
-          !attachDoc ||
-          iframeEl.contentDocument !== attachDoc ||
           iframeManager.isBlocked(iframeEl) ||
           blockedNow(adds[0].parentId)
         ) {
-          if (iframeEl) iframeManager.detachIframe(iframeEl);
+          iframeManager.detachIframe(iframeEl);
           continue;
         }
         // its document was serialized at attach, before what changed in it since: re-check all of it as it is now
         revalidateSerialized(
           [attachDoc],
           {
-            seen: { has: (n: Node) => mirror.hasNode(n) },
+            seen: {
+              has: (n: Node) => mirror.hasNode(n),
+              get: (n: Node) => mirror.getMeta(n),
+            },
             blocked: new Set(),
           },
           revalidateOptions(attachDoc),
         );
       } else if (d) {
+        if (d.source === IncrementalSource.Mutation) {
+          // made by a manager while the pass held events (e.g. a stylesheet load: its link's attributes): each part
+          // is about its own node, re-checked as for any other event
+          const m = d as unknown as mutationData;
+          m.attributes = m.attributes.filter((a) => !blockedNow(a.id));
+          m.texts = m.texts.filter((t) => !blockedNow(t.id));
+          m.adds = m.adds.filter((a) => !blockedNow(a.parentId));
+          if (
+            !m.attributes.length &&
+            !m.texts.length &&
+            !m.adds.length &&
+            !m.removes.length
+          )
+            continue;
+        }
         if (blockedNow(d.id as number | undefined)) continue;
         if (Array.isArray(d.positions)) {
           d.positions = (d.positions as Array<{ id: number }>).filter(

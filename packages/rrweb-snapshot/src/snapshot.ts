@@ -1262,10 +1262,17 @@ function slimDOMExcluded(
 export type SerializeSlice = {
   expired: () => boolean;
   skip: (n: Node) => boolean;
-  /** Nodes serialized in this pass. */
-  seen: Set<Node>;
+  /**
+   * Nodes serialized in this pass, each with the object the snapshot holds for it: the mirror's entry can be replaced
+   * later (a stylesheet load serializes its link again), and a re-check must rewrite what is in the snapshot.
+   */
+  seen: Map<Node, serializedNodeWithId>;
   /** Elements serialized as blocked placeholders in this pass. */
   blocked: Set<Node>;
+  /** Text nodes serialized masked in this pass: a re-check keeps their redaction (it only tightens). */
+  maskedText: Set<Node>;
+  /** Shadow roots whose content this pass serialized: a rule is queried in each (see {@link currentRuleRoots}). */
+  shadowRoots: Set<ShadowRoot>;
   pending: SliceContinuation[];
 };
 
@@ -1284,7 +1291,15 @@ export function createSerializeSlice(
   expired: () => boolean,
   skip: (n: Node) => boolean,
 ): SerializeSlice {
-  return { expired, skip, seen: new Set(), blocked: new Set(), pending: [] };
+  return {
+    expired,
+    skip,
+    seen: new Map(),
+    blocked: new Set(),
+    maskedText: new Set(),
+    shadowRoots: new Set(),
+    pending: [],
+  };
 }
 
 function serializeChildList(
@@ -1303,12 +1318,25 @@ function serializeChildList(
   // this parent that is not left to a mutation: everything before it was processed, or arrived since and is left to a
   // mutation (`skip`). Otherwise from the first child: the `seen` check makes that cheap, and it comes before the
   // budget check, so every walk progresses. Nothing copies or searches the child list.
+  if (!slice) {
+    // Not sliced: the child list as it is now, as before slicing existed (a callback that removes a sibling while
+    // the walk runs must not end it early)
+    for (const childN of Array.from(dom.childNodes(parent))) {
+      const serializedChildNode = serializeNodeWithId(childN, options);
+      if (serializedChildNode) {
+        if (shadow && isNativeShadowDom(parent as ShadowRoot))
+          serializedChildNode.isShadow = true;
+        out.push(serializedChildNode);
+      }
+    }
+    return;
+  }
   let childN: Node | null =
-    from && slice && dom.parentNode(from) === parent && !slice.skip(from)
+    from && dom.parentNode(from) === parent && !slice.skip(from)
       ? from
       : dom.firstChild(parent);
   for (; childN; childN = dom.nextSibling(childN)) {
-    if (slice) {
+    {
       if (slice.seen.has(childN) || slice.skip(childN)) continue;
       if (slice.expired()) {
         slice.pending.push({
@@ -1345,11 +1373,38 @@ export function resumeSerializeSlice(slice: SerializeSlice): boolean {
   return true;
 }
 
-// Selectors whose match for one element can change with a change elsewhere than on it or its ancestors.
-// Pseudo-classes whose match follows the DOM alone (attributes, text, tree). Any other one (`:hover`, `:focus-within`,
-// `:checked`, `:target`, ...) follows browser state, which changes without a mutation record.
+// Pseudo-classes whose match follows the DOM alone (attributes, tree), each change of which is a mutation record on the
+// element or an ancestor. Any other one (`:hover`, `:focus-within`, `:checked`, `:target`, ...) follows browser state,
+// which changes without one; so does `:dir()`, which `dir="auto"` decides from text that may be anywhere below.
 const DOM_PSEUDO =
-  /^:(?:not|is|where|has|nth-child|nth-last-child|nth-of-type|nth-last-of-type|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty|root|scope|lang|dir)\b/i;
+  /^:(?:not|is|where|has|nth-child|nth-last-child|nth-of-type|nth-last-of-type|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty|root|scope|lang)\b/i;
+
+/**
+ * A selector without the contents of its quoted strings and attribute selectors, which are not pseudo-classes
+ * (`[data-k="a:b"]`). One pass: a string or `[...]` left open runs to the end.
+ */
+function selectorSyntax(s: string): string {
+  let out = '';
+  let quote = '';
+  let bracket = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") quote = c;
+    else if (bracket) {
+      if (c === ']') {
+        bracket = false;
+        out += ']';
+      }
+    } else if (c === '[') {
+      bracket = true;
+      out += '[';
+    } else out += c;
+  }
+  return out;
+}
 
 /**
  * Whether a selector may start or stop matching without any DOM mutation, so that what a sliced pass serialized can
@@ -1363,7 +1418,7 @@ export function hasStateSelectors(
       !!s &&
       // a CSS escape can spell any pseudo-class (`:\68 over` is `:hover`): fail closed
       (s.includes('\\') ||
-        (s.match(/::?[a-z-]+/gi) ?? []).some(
+        (selectorSyntax(s).match(/::?[a-z-]+/gi) ?? []).some(
           (p) => !p.startsWith('::') && !DOM_PSEUDO.test(p),
         )),
   );
@@ -1376,34 +1431,101 @@ const NON_LOCAL_SELECTOR =
 export function hasNonLocalSelectors(
   selectors: Array<string | null | undefined>,
 ): boolean {
-  return selectors.some((s) => !!s && NON_LOCAL_SELECTOR.test(s));
+  return selectors.some(
+    (s) => !!s && NON_LOCAL_SELECTOR.test(selectorSyntax(s)),
+  );
 }
 
 /**
+ * What a re-check may rewrite: the nodes serialized by the pass in question, with the object the snapshot holds for
+ * each (`seen`); the elements already serialized as blocked placeholders (added to as it goes); and, if known, the
+ * text nodes serialized masked (their redaction is kept; without it, a text whose serialized form differs from the
+ * live text is taken as masked).
+ */
+/**
+ * Bugsee (P11): the elements a block or mask rule matches now, in `doc` and in `scopes` (shadow roots): re-checking
+ * their subtrees applies every rule as of now, whatever changed it (a selector following browser state, or one that
+ * depends on DOM elsewhere), without walking the rest of the page. The native queries are cheap; the walk is
+ * proportional to what the rules cover. The document itself when a rule cannot be queried (a RegExp class, an
+ * invalid selector, `maskAllText`).
+ */
+export function currentRuleRoots(
+  doc: Document,
+  scopes: Iterable<ParentNode>,
+  rules: {
+    blockClass: string | RegExp;
+    blockSelector: string | null;
+    maskTextClass: string | RegExp;
+    maskTextSelector: string | null;
+    maskAllText?: boolean;
+    unmaskInputSelector?: string | null;
+  },
+): Node[] {
+  const {
+    blockClass,
+    blockSelector,
+    maskTextClass,
+    maskTextSelector,
+    maskAllText,
+    unmaskInputSelector,
+  } = rules;
+  if (
+    maskAllText ||
+    typeof blockClass !== 'string' ||
+    typeof maskTextClass !== 'string'
+  )
+    return [doc];
+  const selectors = [blockSelector, maskTextSelector];
+  // an opt-out that stops matching masks an input value again: any field may be affected
+  if (unmaskInputSelector) selectors.push('input, textarea, select');
+  const classes = [blockClass, maskTextClass].filter((c) => c);
+  const out: Node[] = [];
+  try {
+    for (const scope of [doc, ...scopes]) {
+      for (const sel of selectors)
+        if (sel) out.push(...Array.from(scope.querySelectorAll(sel)));
+      for (const c of classes)
+        out.push(
+          // `[class~=...]` is `.class` without needing `CSS.escape`
+          ...Array.from(
+            scope.querySelectorAll(`[class~="${c.replace(/["\\]/g, '\\$&')}"]`),
+          ),
+        );
+    }
+  } catch {
+    return [doc]; // a rule that cannot be queried: all of it
+  }
+  return out;
+}
+
+export type RevalidateScope = {
+  seen: {
+    has(n: Node): boolean;
+    get(n: Node): serializedNodeWithId | null | undefined;
+  };
+  blocked: Set<Node>;
+  maskedText?: Set<Node>;
+};
+
+/**
  * Bugsee (P11): re-apply masking and blocking, as the live DOM says now, to what a sliced pass serialized under each of
- * `roots` (the elements whose attributes changed and the nodes inserted during the pass; the document when a change may
- * matter anywhere, or when a selector follows browser state). Only tightens what decides privacy:
+ * `roots` (what changed during the pass, and the elements a block or mask rule matches now: see
+ * {@link currentRuleRoots}), and to the attributes alone of each of `attributeRoots` (the ancestors of what changed,
+ * for a `maskAttributeFn` that reads below its element). Only tightens what decides privacy:
  * - an element blocked now becomes the serializer's placeholder; one hidden now by a blocked ancestor (serialized or
  *   not, e.g. inserted during the pass) keeps no attributes; either way its serialized descendants leave the tree and
  *   the mirror;
- * - text that needs masking now (or is under a blocked element) is masked;
+ * - text that needs masking now (or is under a blocked element) is masked, unless it was serialized masked;
  * - an attribute or input value is replaced only when its masking rule redacts it now; a value redacted earlier stays
- *   redacted if a rule now allows more.
+ *   redacted if a rule now allows more. With a `maskAttributeFn`, an attribute removed since it was serialized is
+ *   dropped (its value was never checked as of now; the removal is replayed after the snapshot anyway).
  * Nothing is unmasked or unblocked.
  */
-/**
- * What a re-check may rewrite: the nodes serialized by the pass in question (`seen`), and the elements already
- * serialized as blocked placeholders (added to as it goes).
- */
-export type RevalidateScope = {
-  seen: { has(n: Node): boolean };
-  blocked: Set<Node>;
-};
-
 export function revalidateSerialized(
   roots: Iterable<Node>,
   slice: RevalidateScope,
   options: Omit<SerializeOptions, 'slice' | 'maskCache' | 'skipChild'>,
+  attributeRoots: Iterable<Node> = [],
 ) {
   const {
     doc,
@@ -1488,6 +1610,76 @@ export function revalidateSerialized(
       blockSelector,
       unblockSelector,
     );
+  const recheckAttributes = (
+    el: HTMLElement,
+    meta: serializedElementNodeWithId,
+  ) => {
+    const tagName = getValidTagName(el);
+    const isField = ['input', 'textarea', 'select'].includes(tagName);
+    if (maskAttributeFn) {
+      for (const key of Object.keys(meta.attributes)) {
+        // DOM-backed attributes only: not the serializer's own (`_cssText`, `rr_*`) nor those read from properties
+        if (
+          key[0] === '_' ||
+          key.startsWith('rr_') ||
+          key === 'value' ||
+          key === 'checked' ||
+          key === 'selected' ||
+          typeof meta.attributes[key] !== 'string'
+        )
+          continue;
+        if (!el.hasAttribute(key)) delete meta.attributes[key];
+      }
+    }
+    for (let i = 0; i < el.attributes.length; i++) {
+      const attr = el.attributes[i];
+      const name = toLowerCase(attr.name);
+      if (typeof meta.attributes[attr.name] !== 'string') continue;
+      if (name === 'value' && isField) continue; // the live value, below
+      // Only tightens: the live value replaces the serialized one only when redaction is required now (the
+      // masking function changes it). Otherwise the serialized value stays, even if a policy now allows more.
+      if (!maskAttributeFn) continue;
+      const masked = transformAttribute(
+        doc,
+        tagName,
+        name,
+        attr.value,
+        el,
+        maskAttributeFn,
+      );
+      if (
+        masked !==
+        transformAttribute(doc, tagName, name, attr.value, el, undefined)
+      )
+        meta.attributes[attr.name] = masked;
+    }
+    if (isField && typeof meta.attributes.value === 'string') {
+      // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
+      const live = (el as HTMLInputElement).value;
+      const masked = resolveInputValue({
+        element: el,
+        type: getInputType(el),
+        tagName,
+        value: live,
+        maskInputOptions,
+        maskInputFn,
+        unmaskInputSelector,
+      });
+      // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
+      if (!live) delete meta.attributes.value;
+      else if (masked !== live) meta.attributes.value = masked;
+    }
+  };
+  const serializedOf = (n: Node) =>
+    slice.seen.has(n) ? slice.seen.get(n) ?? null : null;
+  // the attributes of these elements alone (their subtrees are not walked for them)
+  for (const n of attributeRoots) {
+    if (!n.isConnected || n.nodeType !== n.ELEMENT_NODE) continue;
+    const meta = serializedOf(n) as serializedElementNodeWithId | null;
+    if (!meta || slice.blocked.has(n)) continue;
+    if (isBlockedEl(n) || underBlockedAncestor(n)) continue; // the walk below makes it a placeholder if it is a root
+    recheckAttributes(n as HTMLElement, meta);
+  }
   const done = new Set<Node>();
   // [node, whether it is inside a blocked element]. Under one, whatever was serialized is stripped (elements) or masked
   // (text), whether or not the blocked element was serialized itself: it may have been inserted, or a serialized node
@@ -1500,10 +1692,15 @@ export function revalidateSerialized(
     const [n, underBlock] = item;
     if (done.has(n)) continue;
     done.add(n);
-    const serialized = slice.seen.has(n) ? mirror.getMeta(n) : null;
+    const serialized = serializedOf(n);
     let blocksBelow = underBlock;
     if (serialized && n.nodeType === n.TEXT_NODE) {
       const parentTag = (dom.parentNode(n) as Element | null)?.tagName;
+      const maskedBefore = slice.maskedText
+        ? slice.maskedText.has(n)
+        : (serialized as { textContent: string }).textContent !==
+          (dom.textContent(n) || '');
+      if (maskedBefore) continue; // its redaction stays: a mask function asked again could reveal more
       if (
         underBlock ||
         (parentTag !== 'STYLE' &&
@@ -1532,52 +1729,7 @@ export function revalidateSerialized(
         if (!slice.blocked.has(el)) toPlaceholder(el, meta);
         blocksBelow = true;
       } else {
-        const tagName = getValidTagName(el);
-        for (let i = 0; i < el.attributes.length; i++) {
-          const attr = el.attributes[i];
-          const name = toLowerCase(attr.name);
-          if (typeof meta.attributes[attr.name] !== 'string') continue;
-          if (
-            name === 'value' &&
-            ['input', 'textarea', 'select'].includes(tagName)
-          )
-            continue; // the live value, below
-          // Only tightens: the live value replaces the serialized one only when redaction is required now (the
-          // masking function changes it). Otherwise the serialized value stays, even if a policy now allows more.
-          if (!maskAttributeFn) continue;
-          const masked = transformAttribute(
-            doc,
-            tagName,
-            name,
-            attr.value,
-            el,
-            maskAttributeFn,
-          );
-          if (
-            masked !==
-            transformAttribute(doc, tagName, name, attr.value, el, undefined)
-          )
-            meta.attributes[attr.name] = masked;
-        }
-        if (
-          ['input', 'textarea', 'select'].includes(tagName) &&
-          typeof meta.attributes.value === 'string'
-        ) {
-          // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
-          const live = (el as HTMLInputElement).value;
-          const masked = resolveInputValue({
-            element: el,
-            type: getInputType(el),
-            tagName,
-            value: live,
-            maskInputOptions,
-            maskInputFn,
-            unmaskInputSelector,
-          });
-          // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
-          if (!live) delete meta.attributes.value;
-          else if (masked !== live) meta.attributes.value = masked;
-        }
+        recheckAttributes(el, meta);
       }
     } else if (!serialized && isBlockedEl(n)) {
       blocksBelow = true;
@@ -1735,7 +1887,15 @@ export function serializeNodeWithId(
   if (id === IGNORED_NODE) {
     return null; // slimDOM
   }
-  if (slice) slice.seen.add(n);
+  if (slice) {
+    slice.seen.set(n, serializedNode);
+    if (
+      serializedNode.type === NodeType.Text &&
+      serializedNode.textContent !== (dom.textContent(n) || '') &&
+      !serializedNode.isStyle
+    )
+      slice.maskedText.add(n); // masked (style text is rewritten, not masked)
+  }
 
   if (onSerialize) {
     onSerialize(n);
@@ -1821,6 +1981,7 @@ export function serializeNodeWithId(
     }
 
     if (isElement(n) && dom.shadowRoot(n)) {
+      if (slice) slice.shadowRoots.add(dom.shadowRoot(n) as ShadowRoot);
       serializeChildList(n, serializedNode, true, bypassOptions);
     }
   }

@@ -243,9 +243,100 @@ describe('sliced full snapshot (real browser)', function () {
     await page.close();
   });
 
-  it('drops a held iframe attach whose iframe navigated before release', async () => {
+  it('drops a held iframe attach whose iframe navigated before release, and keeps recording the new document', async () => {
     const { page, events } = await withIframe(false, true, true);
     expect(JSON.stringify(events)).not.toContain('IFRAME-SECRET');
+    expect(JSON.stringify(events)).toContain('NAVIGATED');
+    // the stale attach is dropped without detaching the iframe: its new document is still observed
+    await page.evaluate(() => {
+      const fr = document.getElementById('fr') as HTMLIFrameElement;
+      fr.contentDocument!.body.insertAdjacentHTML(
+        'beforeend',
+        '<p>AFTER-NAVIGATION</p>',
+      );
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(JSON.stringify(events)).toContain('AFTER-NAVIGATION');
     await page.close();
+  });
+
+  // A stylesheet that loads while the pass runs: its link's attributes (`_cssText`) come in a mutation the pass holds.
+  async function withSlowStylesheet(blockLink: boolean) {
+    const page = await browser.newPage();
+    let respond: (() => Promise<void>) | undefined;
+    await page.setRequestInterception(true);
+    page.on('request', (req) => {
+      const url = req.url();
+      if (url === 'http://css.test/')
+        void req.respond({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!DOCTYPE html><html><head><link id="l" rel="stylesheet" href="http://css.test/a.css"></head><body>${rows(
+            400,
+          )}</body></html>`,
+        });
+      else if (url === 'http://css.test/a.css')
+        respond = () =>
+          req.respond({
+            status: 200,
+            contentType: 'text/css',
+            body: '.loaded-rule { color: red; }',
+          });
+      else void req.continue();
+    });
+    await page.goto('http://css.test/', { waitUntil: 'domcontentloaded' });
+    await page.evaluate(code);
+    const events: eventWithTime[] = [];
+    await page.exposeFunction('emit', (e: eventWithTime) => {
+      events.push(e);
+    });
+    await page.evaluate(() => {
+      const w = window as unknown as IWindow;
+      w.__slices = [];
+      Object.defineProperty(window, 'scheduler', {
+        configurable: true,
+        value: {
+          yield: () => new Promise<void>((resolve) => w.__slices.push(resolve)),
+        },
+      });
+      w.__stop = w.rrweb.record({
+        emit: (e) => w.emit(e),
+        sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 },
+        blockSelector: '.blk',
+      });
+    });
+    const slice = () =>
+      page.evaluate(async () => {
+        (window as unknown as IWindow).__slices.shift()?.();
+        await new Promise((r) => setTimeout(r, 0));
+        return (window as unknown as IWindow).__slices.length;
+      });
+    await slice(); // the link is serialized (not loaded yet)
+    for (let i = 0; i < 50 && !respond; i++)
+      await new Promise((r) => setTimeout(r, 20));
+    await respond!();
+    await page.waitForFunction(
+      () => !!(document.getElementById('l') as HTMLLinkElement).sheet,
+    );
+    await new Promise((r) => setTimeout(r, 100)); // its load mutation is held
+    expect(
+      events.filter((e) => e.type === EventType.FullSnapshot),
+    ).toHaveLength(0);
+    if (blockLink)
+      await page.evaluate(() =>
+        document.getElementById('l')!.classList.add('blk'),
+      );
+    for (let i = 0; i < 5000 && (await slice()) > 0; i++);
+    await new Promise((r) => setTimeout(r, 200));
+    return { page, events };
+  }
+
+  it('re-checks the target of a held stylesheet-load mutation', async () => {
+    const kept = await withSlowStylesheet(false);
+    expect(JSON.stringify(kept.events)).toContain('loaded-rule'); // still allowed: delivered
+    await kept.page.close();
+    const blocked = await withSlowStylesheet(true);
+    expect(JSON.stringify(blocked.events)).not.toContain('loaded-rule');
+    await blocked.page.close();
   });
 });

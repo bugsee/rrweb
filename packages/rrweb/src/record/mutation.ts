@@ -174,11 +174,25 @@ export default class MutationBuffer {
     this.locked = true;
   }
 
-  public unlock() {
+  /**
+   * `stormCheck` (P11, the end of a sliced pass): the batch held while locked is checked for a storm (P9) first, as it
+   * would have been as it came in, and a stormed one is left for the checkout that replaces it (`isStormed`).
+   */
+  public unlock(stormCheck = false) {
     this.locked = false;
     this.lockedTargets.clear();
+    this.lockedParents.clear();
     this.lockedChanged = false;
+    if (stormCheck) {
+      if (!this.stormed) this.checkStorm();
+      if (this.stormed) return;
+    }
     this.emit();
+  }
+
+  /** P11: a stormed batch waits for its checkout (see `unlock`). */
+  public isStormed(): boolean {
+    return this.stormed;
   }
 
   public processMutations = (mutations: mutationRecord[]) => {
@@ -263,6 +277,12 @@ export default class MutationBuffer {
     return Array.from(this.lockedTargets);
   }
   private lockedTargets = new Set<Node>();
+
+  /** P11: the nodes whose child list changed while this buffer was locked (for a re-check of their attributes alone). */
+  public changedParents(): Node[] {
+    return Array.from(this.lockedParents);
+  }
+  private lockedParents = new Set<Node>();
 
   /** P11: the records its observer has not delivered yet (set by `initMutationObserver`). */
   public takeRecords: () => mutationRecord[] = () => [];
@@ -754,6 +774,7 @@ export default class MutationBuffer {
     }
     switch (m.type) {
       case 'characterData': {
+        if (this.locked) this.lockedTargets.add(m.target);
         const value = dom.textContent(m.target);
 
         if (
@@ -904,7 +925,10 @@ export default class MutationBuffer {
         break;
       }
       case 'childList': {
-        if (this.locked) m.addedNodes.forEach((n) => this.lockedTargets.add(n));
+        if (this.locked) {
+          m.addedNodes.forEach((n) => this.lockedTargets.add(n));
+          this.lockedParents.add(m.target);
+        }
         /**
          * Parent is blocked, ignore all child mutations
          */

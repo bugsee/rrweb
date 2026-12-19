@@ -15,8 +15,12 @@ import {
 } from '@rrweb/types';
 import {
   _isBlockedElement,
+  createMirror,
+  currentRuleRoots,
+  hasNonLocalSelectors,
   hasStateSelectors,
   needMaskingText,
+  snapshot,
 } from 'rrweb-snapshot';
 import { record } from '../../src';
 import { expected as expectedFor, replay } from './replay-oracle';
@@ -685,7 +689,7 @@ describe('sliced full snapshot: review findings (PR #11)', () => {
     expect(replay(events)).toBe(expected());
   });
 
-  it('records a storm-sized batch made during a pass (emitted after it, not dropped)', async () => {
+  it('replaces a storm-sized batch made during a pass with a checkout (P9 at unlock)', async () => {
     const opts = {
       ...OPTS,
       mutationStorm: { snapshot: { minNodes: 50, ratio: 0.1 } },
@@ -699,6 +703,17 @@ describe('sliced full snapshot: review findings (PR #11)', () => {
       .getElementById('s0')!
       .insertAdjacentHTML('beforeend', extra.join(''));
     await untilSnapshot();
+    // the batch the pass held is a storm: not emitted, a checkout (a second sliced pass) takes its place
+    for (let i = 0; i < 2000 && full().length < 2; i++) await tick();
+    await tick();
+    expect(full()).toHaveLength(2);
+    const adds = events.map((e) =>
+      e.type === EventType.IncrementalSnapshot &&
+      e.data.source === IncrementalSource.Mutation
+        ? e.data.adds.length
+        : 0,
+    );
+    expect(Math.max(0, ...adds)).toBeLessThan(100);
     expect(replay(events)).toBe(expected(opts));
   });
 });
@@ -833,8 +848,9 @@ describe('sliced full snapshot: second review round (PR #11)', () => {
     await untilSnapshot();
     armed = true;
     record.takeFullSnapshot(true);
-    expect(armed).toBe(false);
+    // the Meta of a sliced pass comes at its end, right before its FullSnapshot
     for (let i = 0; i < 2000 && full().length < 2; i++) await tick();
+    expect(armed).toBe(false);
     for (let i = 0; i < 20; i++) await tick();
     expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(2);
     expect(full()).toHaveLength(2);
@@ -940,5 +956,270 @@ describe('sliced full snapshot: second review round (PR #11)', () => {
       stop?.();
       stop = undefined;
     }
+  });
+});
+
+describe('sliced full snapshot: third review round (PR #11)', () => {
+  const isMutation = (e: eventWithTime) =>
+    e.type === EventType.IncrementalSnapshot &&
+    e.data.source === IncrementalSource.Mutation;
+
+  it('emits its Meta at the end of the pass, right before its FullSnapshot', async () => {
+    page(4, 50);
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(0);
+    await untilSnapshot();
+    const types = events.map((e) => e.type);
+    expect(types.filter((t) => t === EventType.Meta)).toHaveLength(1);
+    expect(types.indexOf(EventType.FullSnapshot)).toBe(
+      types.indexOf(EventType.Meta) + 1,
+    );
+  });
+
+  it('starts no pass after the sink stops the recording at a checkout Meta', async () => {
+    page(4, 50);
+    events = [];
+    let stopAtMeta = false;
+    let stopNow: (() => void) | undefined;
+    stopNow = record({
+      emit: (e) => {
+        events.push(e);
+        if (e.type === EventType.Meta && stopAtMeta) stopNow?.();
+      },
+      ...OPTS,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSnapshot();
+    stopAtMeta = true;
+    record.takeFullSnapshot(true);
+    for (let i = 0; i < 2000 && full().length < 2; i++) await tick();
+    // a Meta is always followed by its FullSnapshot, and nothing comes after the stop
+    expect(events.filter((e) => e.type === EventType.Meta)).toHaveLength(2);
+    expect(full()).toHaveLength(2);
+    const count = events.length;
+    document.body.insertAdjacentHTML('beforeend', '<p>after stop</p>');
+    for (let i = 0; i < 20; i++) await tick();
+    expect(events.length).toBe(count);
+    expect(resolvers).toHaveLength(0);
+  });
+
+  it('keeps a text redaction made at capture when the mask function would reveal more later', async () => {
+    const opts = {
+      ...OPTS,
+      maskTextSelector: '.m',
+      // context-sensitive: under `.partial`, the last four characters are shown
+      maskTextFn: (text: string, el: HTMLElement | null) =>
+        el?.closest('.partial')
+          ? text.replace(/\S(?=\S{4})/g, '*')
+          : text.replace(/\S/g, '*'),
+    };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML('beforeend', '<em class="m">card4821</em>');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    document.getElementById('s0')!.classList.add('partial');
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('4821');
+  });
+
+  it('re-checks the object the snapshot holds, not a newer mirror entry for its node', async () => {
+    page(4, 50);
+    const el = document.getElementById('p0-0')!;
+    el.setAttribute('title', 'held-title');
+    start({ budgetMs: 0 });
+    await untilSerialized();
+    // what a stylesheet load does to its link: the mirror gets a new object for the node
+    const id = record.mirror.getId(el);
+    const meta = record.mirror.getMeta(el)!;
+    record.mirror.add(el, { ...JSON.parse(JSON.stringify(meta)), id });
+    el.classList.add('blk');
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('held-title');
+  });
+
+  it('drops a captured attribute removed since, when maskAttributeFn would redact it now', async () => {
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'title' && el.classList.contains('private') ? '***' : value,
+    };
+    page(4, 50);
+    const el = document.getElementById('p0-0')!;
+    el.setAttribute('title', 'gone-title');
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    el.removeAttribute('title');
+    el.classList.add('private');
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('gone-title');
+  });
+
+  it('re-checks the attributes of an ancestor of a change for a maskAttributeFn that reads below it', async () => {
+    const opts = {
+      ...OPTS,
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'title' &&
+        (el.querySelector('.private') || el.textContent?.includes('private'))
+          ? '***'
+          : value,
+    };
+    for (const change of ['child', 'text'] as const) {
+      stop?.();
+      page(4, 50);
+      const el = document.getElementById('p0-0')!;
+      el.setAttribute('title', `ctx-title-${change}`);
+      start({ budgetMs: 0 }, opts);
+      await untilSerialized();
+      if (change === 'child')
+        el.insertAdjacentHTML('beforeend', '<i class="private"></i>');
+      else el.querySelector('span')!.firstChild!.textContent = 'private';
+      await untilSnapshot();
+      expect(JSON.stringify(full())).not.toContain(`ctx-title-${change}`);
+    }
+  });
+
+  it('starts recording when the first slice fails once, and the retry makes its baseline', async () => {
+    page(4, 50);
+    let failures = 1;
+    events = [];
+    stop = record({
+      emit: (e) => events.push(e),
+      ...OPTS,
+      maskTextSelector: 'span',
+      maskTextFn: (t: string) => {
+        if (failures-- > 0) throw new Error('capture hook failed');
+        return t.replace(/\S/g, '*');
+      },
+      sliceSnapshot: { budgetMs: 1000 },
+    });
+    expect(typeof stop).toBe('function');
+    for (let i = 0; i < 200 && full().length === 0; i++) await tick();
+    expect(full()).toHaveLength(1);
+    document.body.insertAdjacentHTML('beforeend', '<p id="later">observed</p>');
+    for (let i = 0; i < 5; i++) await tick();
+    expect(JSON.stringify(events.filter(isMutation))).toContain('observed');
+  });
+
+  it('delivers the events of a cross-origin iframe in arrival order, its new baseline after its older events', async () => {
+    page(4, 50);
+    const frame = document.createElement('iframe');
+    document.getElementById('p0-0')!.appendChild(frame);
+    events = [];
+    stop = record({
+      emit: (e) => events.push(e),
+      ...OPTS,
+      recordCrossOriginIframes: true,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSerialized();
+    const origin = 'https://other.example';
+    const post = (event: object) =>
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin,
+          source: frame.contentWindow,
+          data: { type: 'rrweb', origin, isCheckout: false, event },
+        }),
+      );
+    post({
+      type: EventType.IncrementalSnapshot,
+      timestamp: Date.now(),
+      data: {
+        source: IncrementalSource.Input,
+        text: 'older',
+        isChecked: false,
+        id: 5,
+      },
+    });
+    post({
+      type: EventType.FullSnapshot,
+      timestamp: Date.now(),
+      data: {
+        node: {
+          type: 0,
+          childNodes: [
+            { type: 2, tagName: 'html', attributes: {}, childNodes: [], id: 2 },
+          ],
+          id: 1,
+        },
+        initialOffset: { top: 0, left: 0 },
+      },
+    });
+    await untilSnapshot();
+    const older = events.findIndex((e) =>
+      JSON.stringify(e).includes('"older"'),
+    );
+    // the remote attach (its FullSnapshot) is the last one: the iframe's local document is attached first
+    const attach = events
+      .map(
+        (e) =>
+          isMutation(e) &&
+          (e.data as { isAttachIframe?: boolean }).isAttachIframe === true,
+      )
+      .lastIndexOf(true);
+    expect(older).toBeGreaterThan(-1);
+    expect(attach).toBeGreaterThan(older);
+  });
+
+  it('serializes every sibling synchronously when a callback removes one during the walk', () => {
+    document.body.innerHTML = '<p id="a">first</p><p id="b">second</p>';
+    const a = document.getElementById('a')!;
+    const node = snapshot(document, {
+      mirror: createMirror(),
+      onSerialize: (n) => {
+        if (n === a) a.remove();
+      },
+    });
+    expect(JSON.stringify(node)).toContain('second');
+  });
+
+  it('classifies selectors: :dir() is state, attribute strings are not syntax', () => {
+    expect(hasStateSelectors([':dir(rtl)'])).toBe(true);
+    expect(
+      hasStateSelectors(['[data-k="a:hover"]', "[title='x:checked']"]),
+    ).toBe(false);
+    expect(hasStateSelectors(['[data-k="a"]:checked'])).toBe(true);
+    expect(hasNonLocalSelectors(['[class~=x]', '[data-k="a+b"]'])).toBe(false);
+    expect(hasNonLocalSelectors(['.a + .b'])).toBe(true);
+  });
+
+  it('applies browser-state rules where they match now, not across the whole page', () => {
+    page(2, 20);
+    document.getElementById('p0-3')!.classList.add('blk');
+    const roots = currentRuleRoots(document, [], {
+      blockClass: 'rr-block',
+      blockSelector: '.blk',
+      maskTextClass: 'mk',
+      maskTextSelector: null,
+    });
+    expect(roots).toHaveLength(1);
+    expect(roots[0]).toBe(document.getElementById('p0-3'));
+    const whole = currentRuleRoots(document, [], {
+      blockClass: /^x$/,
+      blockSelector: null,
+      maskTextClass: 'mk',
+      maskTextSelector: null,
+    });
+    expect(whole).toHaveLength(1);
+    expect(whole[0]).toBe(document);
+  });
+  it('blocks by a browser-state rule as of emission (where it matches now)', async () => {
+    // jsdom has no `:focus-within`; `:checked` is browser state as well
+    const opts = { ...OPTS, blockSelector: '.blk, input:checked' };
+    page(4, 50);
+    document
+      .getElementById('p0-0')!
+      .insertAdjacentHTML(
+        'beforeend',
+        '<input type="checkbox" id="f" title="state-secret">',
+      );
+    start({ budgetMs: 0 }, opts);
+    await untilSerialized();
+    (document.getElementById('f') as HTMLInputElement).checked = true;
+    await untilSnapshot();
+    expect(JSON.stringify(full())).not.toContain('state-secret');
   });
 });
