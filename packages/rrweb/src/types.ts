@@ -82,6 +82,15 @@ export type recordOptions<T> = {
    * that cannot be queried, it covers the whole page (one long task again on a large page). Off when absent.
    */
   sliceSnapshot?: { budgetMs?: number; maxDurationMs?: number };
+  /**
+   * Bugsee (P12): process large mutation batches in slices of about `budgetMs` (default 30) of main-thread time,
+   * yielding to the page in between. Walking the subtrees of added nodes is sliced first; a batch whose serialization
+   * then runs past the budget is emitted as the nodes serialized so far, and the rest follows in later tasks as further
+   * mutation events, each complete (a node's parent and next sibling always come in the same or an earlier event) and
+   * masked and blocked as the page is at its own emission. Changes made in between join the pending part. When
+   * recording stops, what is pending is emitted at once. `budgetMs: 0` yields every 64 nodes. Off when absent.
+   */
+  sliceMutations?: { budgetMs?: number };
   blockClass?: blockClass;
   blockSelector?: string;
   unblockSelector?: string | null;

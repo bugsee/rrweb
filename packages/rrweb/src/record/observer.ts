@@ -111,7 +111,16 @@ export function initMutationObserver(
   });
   mutationBuffer.takeRecords = () => observer.takeRecords() as mutationRecord[];
   const stop = () => {
-    mutationBuffer.flushDeferred(); // a batch held back by coalescing is emitted, not lost
+    try {
+      // a batch held back (coalescing, a sliced emit) is emitted, not lost
+      callbackWrapper(() => mutationBuffer.flushAll())();
+    } catch (error) {
+      // the teardown below and the other observers' must still run
+      console.warn(
+        'rrweb: pending mutations could not be emitted on stop',
+        error,
+      );
+    }
     observer.disconnect();
     mutationBuffers.delete(mutationBuffer);
     releaseObserverConstructor();

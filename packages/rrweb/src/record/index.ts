@@ -49,6 +49,7 @@ import {
 } from '@rrweb/types';
 import type { CrossOriginIframeMessageEventContent } from '../types';
 import { IframeManager } from './iframe-manager';
+import { yieldToPage } from './yield';
 import { ShadowDomManager } from './shadow-dom-manager';
 import { CanvasManager } from './observers/canvas/canvas-manager';
 import { StylesheetManager } from './stylesheet-manager';
@@ -88,36 +89,6 @@ type SlicedPass = {
 // P11: completes a time-sliced snapshot in progress at once (recording stops)
 let completeSlicedSnapshot: () => void = () => undefined;
 
-/**
- * P11: run `fn` in a new task, after the page had its turn: `scheduler.yield()` where available (it lets input in
- * first), else a MessageChannel message (not `setTimeout(0)`, which is clamped, nor `requestIdleCallback`, which may not
- * run for long on a busy page).
- */
-function yieldToPage(fn: () => void) {
-  const scheduler = (
-    globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } }
-  ).scheduler;
-  if (scheduler && typeof scheduler.yield === 'function') {
-    // `scheduler.yield()` inherits the abort signal of a `postTask` callback the pass started in: if it rejects,
-    // continue by the next means (a failure of `fn` itself is not a rejection of the yield, and is not retried)
-    scheduler.yield().then(fn, () => yieldByMessage(fn));
-    return;
-  }
-  yieldByMessage(fn);
-}
-
-function yieldByMessage(fn: () => void) {
-  if (typeof MessageChannel !== 'undefined') {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      channel.port1.close();
-      fn();
-    };
-    channel.port2.postMessage(null);
-    return;
-  }
-  setTimeout(fn, 0);
-}
 let canvasManager!: CanvasManager;
 let recording = false;
 
@@ -181,6 +152,7 @@ function record<T = eventWithTime>(
     errorHandler,
     mutationStorm,
     sliceSnapshot,
+    sliceMutations,
   } = options;
 
   registerErrorHandler(errorHandler);
@@ -421,7 +393,10 @@ function record<T = eventWithTime>(
   }
 
   const processedNodeManager = new ProcessedNodeManager();
-  const mutationStormManager = new MutationStormManager(mutationStorm);
+  const mutationStormManager = new MutationStormManager(
+    mutationStorm,
+    sliceMutations ? sliceMutations.budgetMs ?? 30 : null,
+  );
 
   canvasManager = new CanvasManager({
     recordCanvas,
@@ -509,6 +484,15 @@ function record<T = eventWithTime>(
     // P11: a sliced pass emits its Meta when it ends, right before its FullSnapshot, so the two are never apart: a
     // consumer that starts a segment on a checkout's Meta never holds a Meta without its FullSnapshot
     if (!sliceSnapshot) emitMeta();
+
+    // P12: a synchronous checkout covers everything pending, so the buffers are locked and their sliced work dropped
+    // before the shadow observers are reset: stopping one flushes its buffer, which must not emit (an emit could
+    // even start a nested checkout, with `checkoutEveryNth`).
+    if (!sliceSnapshot)
+      mutationBuffers.forEach((buf) => {
+        buf.lock();
+        buf.discardSlicedWork();
+      });
 
     // When we take a full snapshot, old tracked StyleSheets need to be removed.
     stylesheetManager.reset();
@@ -1167,6 +1151,8 @@ function record<T = eventWithTime>(
     // Observers of same-origin iframe documents, stopped when the document unloads.
     const iframeObservers = new Map<Document, listenerHandler>();
     iframeManager.addLoadListener((iframeEl) => {
+      // an iframe serialized by the last emit at stop can load after it: nothing would stop that observer
+      if (stopping) return;
       try {
         const doc = iframeEl.contentDocument!;
         // Iframes are attached again on every full snapshot, but each document needs to be observed only once.
@@ -1280,7 +1266,16 @@ record.addAnnotation = (annotation: annotationData) => {
 
 record.freezePage = () => {
   canvasManager.freeze();
-  mutationBuffers.forEach((buf) => buf.freeze());
+  // every buffer is frozen even if one fails (P12: a buffer emits a batch in progress first); the first error after
+  const failures: unknown[] = [];
+  mutationBuffers.forEach((buf) => {
+    try {
+      buf.freeze();
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+  });
+  if (failures.length) throw failures[0];
 };
 
 record.takeFullSnapshot = (isCheckout?: boolean) => {
