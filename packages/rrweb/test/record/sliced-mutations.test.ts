@@ -97,6 +97,16 @@ const rows = (n: number, cls = '') =>
     (_, i) => `<p id="r${token}-${i}"${cls}><span>${tok()}</span> ${tok()}</p>`,
   ).join('');
 
+const nested = (n: number) =>
+  Array.from(
+    { length: n },
+    () =>
+      `<div class="g"><h4>${tok()}</h4><ul>${Array.from(
+        { length: 3 },
+        () => `<li>${tok()}<i>${tok()}</i></li>`,
+      ).join('')}</ul></div>`,
+  ).join('');
+
 describe('sliced mutation emit', () => {
   it('is off by default: a batch is one event', async () => {
     document.body.innerHTML = '<main id="m"></main>';
@@ -515,5 +525,92 @@ describe('sliced mutation emit', () => {
       await drain();
       expect(replay(events)).toBe(live); // nothing collected while frozen goes out
     });
+  });
+
+  describe('review round 2: containers sent before their content', () => {
+    const has = (n: Node | null) => !!n && record.mirror.hasNode(n);
+    // tick until a group is sent while its list is not, and return it
+    async function sentWithPendingList(): Promise<Element> {
+      for (let i = 0; i < 2000 && pending(); i++) {
+        const g = Array.from(document.querySelectorAll('main .g')).find(
+          (d) => has(d) && !has(d.querySelector('ul')),
+        );
+        if (g) return g;
+        await tick();
+      }
+      throw new Error('no group sent before its list');
+    }
+
+    it('keeps the content of a pending node moved out of a sent container that moved', async () => {
+      document.body.innerHTML =
+        '<main id="m"></main><aside id="a"></aside><nav id="n"></nav>';
+      start();
+      document.getElementById('m')!.insertAdjacentHTML('beforeend', nested(80));
+      await flushObserver();
+      const g = await sentWithPendingList();
+      document.getElementById('a')!.appendChild(g); // its removal caches its pending subtree
+      await flushObserver(); // (in one task, the removal would see the li gone already)
+      document.getElementById('n')!.appendChild(g.querySelector('li')!);
+      await drain();
+      expect(replay(events)).toBe(expectedFor(OPTS));
+    });
+
+    // A sent container whose pending content a removal took out of `addedSet` (the container was moved under a pending
+    // node, an ancestor still to be re-added was removed), then moved out again, needs its content added again: the
+    // fuzz below finds that sequence (seeds 1065-1066, 1109 failed without it); a hand-made one needs exact part timing.
+    it('replays exactly under seeded random churn of nested content', async () => {
+      for (let run = 0; run < Number(process.env.NESTED_RUNS || 150); run++) {
+        let seed = 1000 + run;
+        const rand = (n: number) => {
+          seed = (seed * 1103515245 + 12345) % 2 ** 31;
+          return seed % n;
+        };
+        stop?.();
+        document.body.innerHTML =
+          '<main id="m"></main><aside id="a"></aside><nav id="n"></nav>';
+        start();
+        const m = document.getElementById('m')!;
+        m.insertAdjacentHTML('beforeend', nested(80));
+        await flushObserver();
+        for (let step = 0; step < 30; step++) {
+          const pool = Array.from(
+            document.querySelectorAll('main *, aside *, nav *'),
+          );
+          const parents = [
+            m,
+            document.getElementById('a')!,
+            document.getElementById('n')!,
+            ...Array.from(document.querySelectorAll('.g, ul')),
+          ];
+          for (let k = 0; k < 3 && pool.length; k++) {
+            const x = pool[rand(pool.length)];
+            if (!x.isConnected) continue;
+            const p = parents[rand(parents.length)];
+            switch (rand(5)) {
+              case 0:
+                x.remove();
+                break;
+              case 1:
+                if (!x.contains(p) && p.isConnected) p.appendChild(x);
+                break;
+              case 2: {
+                const y = pool[rand(pool.length)];
+                if (y.isConnected && !x.contains(y) && y !== x) y.before(x);
+                break;
+              }
+              case 3:
+                if (x.parentNode)
+                  x.insertAdjacentHTML('afterend', nested(1 + rand(4)));
+                break;
+              default:
+                x.setAttribute('data-x', tok());
+            }
+          }
+          await tick();
+        }
+        await drain();
+        expect(replay(events), `seed ${1000 + run}`).toBe(expectedFor(OPTS));
+      }
+    }, 120_000);
   });
 });

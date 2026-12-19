@@ -884,6 +884,75 @@ export default class MutationBuffer {
   };
 
   /**
+   * P12: below a node sent already (in the mirror), every node not serialized yet is added again (`genAdds`, which
+   * also walks its subtree); nodes in the mirror are passed through, not added (the replay has them). Not below a
+   * blocked element.
+   */
+  private readdUnserialized(root: Node) {
+    const stack: Node[] = [root];
+    while (stack.length) {
+      const n = stack.pop()!;
+      if (
+        isBlockedForRecord(
+          n,
+          this.blockClass,
+          this.blockSelector,
+          this.unblockSelector,
+          false,
+        )
+      )
+        continue;
+      const visit = (c: Node, target?: Node) => {
+        if (this.mirror.hasNode(c)) stack.push(c);
+        else this.genAdds(c, target);
+      };
+      dom.childNodes(n).forEach((c) => visit(c));
+      if (hasShadowRoot(n))
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        dom.childNodes(dom.shadowRoot(n)!).forEach((c) => visit(c, n));
+    }
+  }
+
+  /** The children (and shadow children) of a node `genAdds` took, unless it is blocked. */
+  private walkChildren(n: Node) {
+    // if this node is blocked `serializeNode` will turn it into a placeholder element
+    // but we have to remove it's children otherwise they will be added as placeholders too
+    if (
+      !isBlockedForRecord(
+        n,
+        this.blockClass,
+        this.blockSelector,
+        this.unblockSelector,
+        false,
+      )
+    ) {
+      if (this.mutationStormManager.emitBudgetMs !== null) {
+        // P12: walked later, under the budget (`walkPending`); pushed so they come off in document order
+        if (hasShadowRoot(n)) {
+          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+          const shadow = Array.from(dom.childNodes(dom.shadowRoot(n)!));
+          for (let i = shadow.length - 1; i >= 0; i--) {
+            this.processedNodeManager.add(shadow[i], this);
+            this.walkStack.push([shadow[i], n]);
+          }
+        }
+        const children = dom.childNodes(n);
+        for (let i = children.length - 1; i >= 0; i--)
+          this.walkStack.push([children[i], undefined]);
+        return;
+      }
+      dom.childNodes(n).forEach((childN) => this.genAdds(childN));
+      if (hasShadowRoot(n)) {
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        dom.childNodes(dom.shadowRoot(n)!).forEach((childN) => {
+          this.processedNodeManager.add(childN, this);
+          this.genAdds(childN, n);
+        });
+      }
+    }
+  }
+
+  /**
    * P12: walk the subtrees `genAdds` left, until `deadline`. Returns whether none is left. A node that left its subtree
    * meanwhile is walked where it is now: the walk reads the live DOM, as `emit` does.
    */
@@ -1204,8 +1273,24 @@ export default class MutationBuffer {
 
     // P12: moved again after an earlier part emitted its move: a new move, added again in its new place
     if (this.movedEmitted.delete(n)) this.movedSet.delete(n);
+    // P12: a pending node (not serialized yet) added again, live, out of a subtree whose removal cached it (an earlier
+    // part sent that subtree's root, then the page moved it): what is under it is not removed. Unsliced, a removed
+    // subtree is either all serialized or dropped whole, so this never happens.
+    if (
+      this.mutationStormManager.emitBudgetMs !== null &&
+      this.removesSubTreeCache.has(n) &&
+      !this.mirror.hasNode(n)
+    )
+      deepDelete(this.removesSubTreeCache, n);
     // if n is added to set, there is no need to travel it and its' children again
-    if (this.addedSet.has(n) || this.movedSet.has(n)) return;
+    if (this.addedSet.has(n)) return;
+    if (this.movedSet.has(n)) {
+      // P12: a node sent by an earlier part can have descendants not serialized yet, which a removal meanwhile took
+      // out of `addedSet` (moved under a pending node that was then removed): walked again, they are added again
+      if (this.mutationStormManager.emitBudgetMs !== null)
+        this.readdUnserialized(n);
+      return;
+    }
 
     if (this.mirror.hasNode(n)) {
       if (isIgnored(n, this.mirror, this.slimDOMOptions)) {
@@ -1240,41 +1325,7 @@ export default class MutationBuffer {
       }
     }
 
-    // if this node is blocked `serializeNode` will turn it into a placeholder element
-    // but we have to remove it's children otherwise they will be added as placeholders too
-    if (
-      !isBlockedForRecord(
-        n,
-        this.blockClass,
-        this.blockSelector,
-        this.unblockSelector,
-        false,
-      )
-    ) {
-      if (this.mutationStormManager.emitBudgetMs !== null) {
-        // P12: walked later, under the budget (`walkPending`); pushed so they come off in document order
-        if (hasShadowRoot(n)) {
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-          const shadow = Array.from(dom.childNodes(dom.shadowRoot(n)!));
-          for (let i = shadow.length - 1; i >= 0; i--) {
-            this.processedNodeManager.add(shadow[i], this);
-            this.walkStack.push([shadow[i], n]);
-          }
-        }
-        const children = dom.childNodes(n);
-        for (let i = children.length - 1; i >= 0; i--)
-          this.walkStack.push([children[i], undefined]);
-        return;
-      }
-      dom.childNodes(n).forEach((childN) => this.genAdds(childN));
-      if (hasShadowRoot(n)) {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        dom.childNodes(dom.shadowRoot(n)!).forEach((childN) => {
-          this.processedNodeManager.add(childN, this);
-          this.genAdds(childN, n);
-        });
-      }
-    }
+    this.walkChildren(n);
   };
 }
 
