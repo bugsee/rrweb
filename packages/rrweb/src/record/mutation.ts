@@ -11,6 +11,8 @@ import {
   toLowerCase,
   createMaskCache,
   type ScrollPass,
+  hasNonLocalSelectors,
+  isNodeMetaEqual,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
 import { NodeType } from '@rrweb/types';
@@ -20,6 +22,7 @@ import type {
   attributeCursor,
   removedNodeMutation,
   addedNodeMutation,
+  serializedNodeWithId,
 } from '@rrweb/types';
 import {
   isBlockedForRecord,
@@ -37,6 +40,14 @@ import dom from '@rrweb/utils';
 import { AddRate, MutationStormManager } from './mutation-storm';
 import { callbackWrapper } from './error-handler';
 import { yieldToPage, afterFrame } from './yield';
+
+/** P16: a removal that may be half of a move within the parent, and whether `removes` still holds its entry. */
+type InPlaceMove = {
+  parent: Node;
+  entry: removedNodeMutation;
+  /** its removal was taken out of `removes` (a part decided to keep it) */
+  dropped?: boolean;
+};
 
 // a buffer built without one (direct construction, as in tests) has the storm handling off
 const NO_STORM = new MutationStormManager(undefined);
@@ -200,6 +211,19 @@ export default class MutationBuffer {
   /** P15: this batch is emitted after the next frame; the batches of the callbacks before then join it. */
   private frameDeferred = false;
 
+  // Bugsee P16 (moves within one parent, `record({ moveInPlace })`)
+  /**
+   * Removals of this callback that may be half of a move within the parent: their subtrees join `removesSubTreeCache`
+   * at the end of the callback, unless they were added back under the same parent (then they are in `inPlaceMoves`).
+   */
+  private inPlaceRemoved = new Map<Node, InPlaceMove>();
+  /** Moved within their parent: one add for the node, its subtree kept (decided when the batch is emitted). */
+  private inPlaceMoves = new Map<Node, InPlaceMove>();
+  /** A part of this batch was emitted (P12): no new move in place is taken. */
+  private partEmitted = false;
+  /** The block and mask selectors depend on position or on other elements (null: not computed yet). */
+  private positionalSelectors: boolean | null = null;
+
   public init(options: MutationBufferParam) {
     (
       [
@@ -262,6 +286,8 @@ export default class MutationBuffer {
 
   public lock() {
     this.locked = true;
+    // P16: a snapshot pass (P11) leaves each held move with its subtree to this batch: it must carry the subtree
+    for (const n of Array.from(this.inPlaceMoves.keys())) this.demoteInPlace(n);
   }
 
   /**
@@ -299,6 +325,12 @@ export default class MutationBuffer {
 
   private processMutationsWithin(mutations: mutationRecord[]) {
     mutations.forEach(this.processMutation); // adds mutations to the buffer
+    // P16: removals not added back under their parent in this callback are removals after all
+    if (this.inPlaceRemoved.size) {
+      for (const n of this.inPlaceRemoved.keys())
+        processRemoves(n, this.removesSubTreeCache);
+      this.inPlaceRemoved.clear();
+    }
     // P12: the subtrees of what was added, as far as the budget goes (the rest is walked before anything is emitted)
     if (
       this.callbackDeadline !== null &&
@@ -657,6 +689,9 @@ export default class MutationBuffer {
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
     this.addedScrolled = [];
+    this.inPlaceRemoved = new Map();
+    this.inPlaceMoves = new Map();
+    this.partEmitted = false;
   }
 
   public emit = () => {
@@ -675,6 +710,8 @@ export default class MutationBuffer {
       budgetMs === null
         ? Infinity
         : this.callbackDeadline ?? clock() + budgetMs;
+    // P16: the moves in place, decided against the live DOM now (a demoted one is walked below, as any move)
+    const inPlace = this.inPlaceMoves.size ? this.decideInPlace() : null;
     // subtrees not walked yet first: nothing is serialized until `addedSet` is complete
     const walkedLate = this.walkStack.length > 0;
     if (!this.walkPending(deadline)) return this.scheduleContinuation();
@@ -877,61 +914,15 @@ export default class MutationBuffer {
         n = null; // don't iterate to previousSibling as we haven't successful serialized this node
         continue;
       }
-      const sn = serializeNodeWithId(n, {
-        doc: this.doc,
-        mirror: this.mirror,
-        blockClass: this.blockClass,
-        blockSelector: this.blockSelector,
-        unblockSelector: this.unblockSelector,
-        maskTextClass: this.maskTextClass,
-        maskTextSelector: this.maskTextSelector,
-        unmaskTextClass: this.unmaskTextClass,
-        unmaskTextSelector: this.unmaskTextSelector,
-        maskAllText: this.maskAllText,
-        unmaskInputSelector: this.unmaskInputSelector,
-        skipChild: true,
-        newlyAddedElement: true,
-        scrollPass: this.scrollPass,
-        inlineStylesheet: this.inlineStylesheet,
-        maskInputOptions: this.maskInputOptions,
-        maskTextFn: this.maskTextFn,
-        maskInputFn: this.maskInputFn,
-        maskAttributeFn: this.maskAttributeFn,
-        slimDOMOptions: this.slimDOMOptions,
-        dataURLOptions: this.dataURLOptions,
-        recordCanvas: this.recordCanvas,
-        inlineImages: this.inlineImages,
-        onSerialize: (currentN) => {
-          if (isSerializedIframe(currentN, this.mirror)) {
-            this.iframeManager.addIframe(currentN as HTMLIFrameElement);
-          }
-          if (isSerializedStylesheet(currentN, this.mirror)) {
-            this.stylesheetManager.trackLinkElement(
-              currentN as HTMLLinkElement,
-            );
-          }
-          if (hasShadowRoot(n as Node)) {
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            this.shadowDomManager.addShadowRoot(
-              dom.shadowRoot(n as Node)!,
-              this.doc,
-            );
-          }
-        },
-        onIframeLoad: (iframe, childSn) => {
-          // loaded after recording stopped (an iframe serialized by the last emit, at stop): nothing goes out
-          if (this.detached) return;
-          // a refused (blocked) iframe is not observed in any way
-          if (this.iframeManager.attachIframe(iframe, childSn))
-            this.shadowDomManager.observeAttachShadow(iframe);
-        },
-        onStylesheetLoad: (link, childSn) => {
-          if (this.detached) return;
-          this.stylesheetManager.attachLinkElement(link, childSn);
-        },
-        cssCaptured,
-        maskCache,
-      });
+      // P16: a move in place was serialized when it was decided (this emit): its subtree stays in the replay
+      const inPlaceSn = inPlace?.get(n);
+      if (inPlaceSn) {
+        this.inPlaceMoves.delete(n);
+        // not in `addedIds`: a text or attribute change of the node itself still applies
+        adds.push({ parentId, nextId, node: inPlaceSn });
+        continue;
+      }
+      const sn = this.serializeAdded(n, cssCaptured, maskCache);
       if (sn) {
         adds.push({
           parentId,
@@ -1009,6 +1000,7 @@ export default class MutationBuffer {
       !payload.adds.length;
 
     if (partial) {
+      this.partEmitted = true; // P16: no new move in place in this batch
       // P12: what is emitted now leaves the buffer; the nodes not serialized yet stay, with what decides about them
       // (`droppedSet`, `removesSubTreeCache`, moves not done yet). A text or attribute change of a node not serialized
       // yet is not needed: the node is serialized as it is then.
@@ -1163,6 +1155,172 @@ export default class MutationBuffer {
         this.emit(); // nothing if a change in between already emitted the rest, or the buffer is locked or frozen
       }),
     );
+  }
+
+  /** Serialize an added node (not its children: each is an add of its own). */
+  private serializeAdded(
+    n: Node,
+    cssCaptured: boolean,
+    maskCache: ReturnType<typeof createMaskCache>,
+  ) {
+    return serializeNodeWithId(n, {
+      doc: this.doc,
+      mirror: this.mirror,
+      blockClass: this.blockClass,
+      blockSelector: this.blockSelector,
+      unblockSelector: this.unblockSelector,
+      maskTextClass: this.maskTextClass,
+      maskTextSelector: this.maskTextSelector,
+      unmaskTextClass: this.unmaskTextClass,
+      unmaskTextSelector: this.unmaskTextSelector,
+      maskAllText: this.maskAllText,
+      unmaskInputSelector: this.unmaskInputSelector,
+      skipChild: true,
+      newlyAddedElement: true,
+      scrollPass: this.scrollPass,
+      inlineStylesheet: this.inlineStylesheet,
+      maskInputOptions: this.maskInputOptions,
+      maskTextFn: this.maskTextFn,
+      maskInputFn: this.maskInputFn,
+      maskAttributeFn: this.maskAttributeFn,
+      slimDOMOptions: this.slimDOMOptions,
+      dataURLOptions: this.dataURLOptions,
+      recordCanvas: this.recordCanvas,
+      inlineImages: this.inlineImages,
+      onSerialize: (currentN) => {
+        if (isSerializedIframe(currentN, this.mirror)) {
+          this.iframeManager.addIframe(currentN as HTMLIFrameElement);
+        }
+        if (isSerializedStylesheet(currentN, this.mirror)) {
+          this.stylesheetManager.trackLinkElement(currentN as HTMLLinkElement);
+        }
+        if (hasShadowRoot(n)) {
+          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+          this.shadowDomManager.addShadowRoot(dom.shadowRoot(n)!, this.doc);
+        }
+      },
+      onIframeLoad: (iframe, childSn) => {
+        // loaded after recording stopped (an iframe serialized by the last emit, at stop): nothing goes out
+        if (this.detached) return;
+        // a refused (blocked) iframe is not observed in any way
+        if (this.iframeManager.attachIframe(iframe, childSn))
+          this.shadowDomManager.observeAttachShadow(iframe);
+      },
+      onStylesheetLoad: (link, childSn) => {
+        if (this.detached) return;
+        this.stylesheetManager.attachLinkElement(link, childSn);
+      },
+      cssCaptured,
+      maskCache,
+    });
+  }
+
+  /**
+   * P16: whether the removal of `n` from `parent` may be half of a move within the parent (decided when the batch is
+   * emitted, `decideInPlace`). Not in a batch a snapshot pass holds or one emitted in parts, nor where the replay of a
+   * kept subtree could differ from a new one: shadow roots, `<style>` and `<link>` (the replay rewrites their
+   * serialized form), `<iframe>` (its document is attached separately), positional or relational selectors.
+   */
+  private inPlaceEligible(n: Node, parent: Node): boolean {
+    if (
+      !this.mutationStormManager.movesInPlace ||
+      this.locked ||
+      this.partEmitted ||
+      this.movedEmitted.size > 0 ||
+      n.nodeType !== Node.ELEMENT_NODE ||
+      isShadowRoot(parent) ||
+      hasShadowRoot(n)
+    )
+      return false;
+    const tag = (n as Element).tagName;
+    if (tag === 'STYLE' || tag === 'LINK' || tag === 'IFRAME') return false;
+    if (this.positionalSelectors === null)
+      this.positionalSelectors = hasNonLocalSelectors([
+        this.blockSelector,
+        this.unblockSelector,
+        this.maskTextSelector,
+        this.unmaskTextSelector,
+        this.unmaskInputSelector,
+      ]);
+    if (this.positionalSelectors) return false;
+    // in this document, not in a shadow tree or a detached one
+    return parent.getRootNode() === this.doc;
+  }
+
+  /**
+   * P16: decide the moves in place of this batch against the live DOM, before the mirror forgets the removed subtrees.
+   * A move stays one only if the node is still under the parent it left, that parent and its ancestors are neither
+   * added, moved nor removed in the batch (a move in place of an ancestor is fine: its subtree is kept as well) and
+   * the parent is not blocked, and the node serializes exactly as the replay has it (`isNodeMetaEqual`, the check the
+   * replayer makes before it reuses a node). The others are demoted to an ordinary move. Returns the serialized form of
+   * each move kept, for this emit only (a part emitted later decides again).
+   */
+  private decideInPlace(): Map<Node, serializedNodeWithId> {
+    const kept = new Map<Node, serializedNodeWithId>();
+    const maskCache = createMaskCache();
+    const dropped = new Set<removedNodeMutation>();
+    for (const [n, move] of Array.from(this.inPlaceMoves)) {
+      let ok =
+        this.movedSet.has(n) &&
+        dom.parentNode(n) === move.parent &&
+        inDom(move.parent) &&
+        this.mirror.hasNode(n) &&
+        this.mirror.hasNode(move.parent);
+      for (let a: Node | null = move.parent; ok && a; a = dom.parentNode(a))
+        if (
+          ((this.addedSet.has(a) || this.movedSet.has(a)) &&
+            !this.inPlaceMoves.has(a)) ||
+          this.droppedSet.has(a) ||
+          this.removesSubTreeCache.has(a)
+        )
+          ok = false;
+      if (
+        ok &&
+        isBlockedForRecord(
+          move.parent,
+          this.blockClass,
+          this.blockSelector,
+          this.unblockSelector,
+          true,
+        )
+      )
+        ok = false;
+      if (ok) {
+        const sent = this.mirror.getMeta(n);
+        const sn = this.serializeAdded(n, false, maskCache);
+        ok = !!sn && !!sent && isNodeMetaEqual(sent, sn);
+        if (ok && sn) kept.set(n, sn);
+      }
+      if (!ok) {
+        this.demoteInPlace(n);
+        continue;
+      }
+      if (!move.dropped) {
+        move.dropped = true;
+        dropped.add(move.entry);
+      }
+    }
+    if (dropped.size) {
+      // the replay keeps the node where it is until its add moves it
+      this.removes = this.removes.filter((r) => !dropped.has(r));
+      this.mapRemoves = this.mapRemoves.filter(
+        (m) => !this.inPlaceMoves.get(m)?.dropped,
+      );
+    }
+    return kept;
+  }
+
+  /** P16: make a move in place an ordinary move again: its removal, and its subtree added again with new ids. */
+  private demoteInPlace(n: Node) {
+    const move = this.inPlaceMoves.get(n);
+    if (!move) return;
+    this.inPlaceMoves.delete(n);
+    if (move.dropped) {
+      this.removes.push(move.entry);
+      this.mapRemoves.push(n);
+    }
+    processRemoves(n, this.removesSubTreeCache);
+    this.walkChildren(n);
   }
 
   private genTextAreaValueMutation = (textarea: HTMLTextAreaElement) => {
@@ -1452,16 +1610,28 @@ export default class MutationBuffer {
             deepDelete(this.movedSet, n);
             deepDelete(this.movesPending, n);
             deepDelete(this.movesUnseeded, n);
+            // P16: a move in place removed again: its first removal stands (it is still in `removes`)
+            const move = this.inPlaceMoves.get(n);
+            if (move) {
+              this.inPlaceMoves.delete(n);
+              if (move.dropped) this.removes.push(move.entry);
+              processRemoves(n, this.removesSubTreeCache);
+            }
           } else {
-            this.removes.push({
+            const entry: removedNodeMutation = {
               parentId,
               id: nodeId,
               isShadow:
                 isShadowRoot(m.target) && isNativeShadowDom(m.target)
                   ? true
                   : undefined,
-            });
-            processRemoves(n, this.removesSubTreeCache);
+            };
+            this.removes.push(entry);
+            // P16: maybe half of a move within the parent: its subtree is cached at the end of the callback, unless
+            // it is added back under the same parent before then
+            if (this.inPlaceEligible(n, m.target))
+              this.inPlaceRemoved.set(n, { parent: m.target, entry });
+            else processRemoves(n, this.removesSubTreeCache);
           }
           this.mapRemoves.push(n);
         });
@@ -1514,6 +1684,14 @@ export default class MutationBuffer {
       }
       if (targetId && targetId !== -1) {
         this.movedMap[moveKey(this.mirror.getId(n), targetId)] = true;
+      }
+      // P16: back under the parent it left in this callback: one add for it, its subtree is not walked
+      const removed = this.inPlaceRemoved.get(n);
+      if (removed && removed.parent === target) {
+        this.inPlaceRemoved.delete(n);
+        this.inPlaceMoves.set(n, removed);
+        this.callbackAdds++;
+        return;
       }
     } else {
       this.addedSet.add(n);

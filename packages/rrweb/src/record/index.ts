@@ -156,6 +156,7 @@ function record<T = eventWithTime>(
     mutationStorm,
     sliceSnapshot,
     sliceMutations,
+    moveInPlace = false,
   } = options;
 
   registerErrorHandler(errorHandler);
@@ -439,6 +440,7 @@ function record<T = eventWithTime>(
     mutationStorm,
     sliceMutations ? sliceMutations.budgetMs ?? 30 : null,
     sliceMutations ? sliceMutations.afterFrameMinNodes ?? null : null,
+    moveInPlace,
   );
 
   canvasManager = new CanvasManager({

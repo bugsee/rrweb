@@ -31,13 +31,17 @@ export class MutationStormManager {
   public readonly emitBudgetMs: number | null;
   /** P15: a sliced batch adding or moving at least this many nodes is serialized after the next frame (Infinity: off). */
   public readonly afterFrameMinNodes: number;
+  /** P16: moves within one parent are recorded as one add of the moved element (`record({ moveInPlace })`). */
+  public readonly movesInPlace: boolean;
 
   constructor(
     options: MutationStormOptions | undefined,
     emitBudgetMs: number | null = null,
     afterFrameMinNodes: number | null = null,
+    movesInPlace = false,
   ) {
     this.emitBudgetMs = emitBudgetMs;
+    this.movesInPlace = movesInPlace;
     this.afterFrameMinNodes =
       emitBudgetMs !== null && afterFrameMinNodes !== null
         ? Math.max(1, afterFrameMinNodes)

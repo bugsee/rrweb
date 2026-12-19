@@ -1,0 +1,350 @@
+/**
+ * @vitest-environment jsdom
+ */
+// Bugsee P16, `record({ moveInPlace })`: an element moved within its parent is one add of the element, its subtree
+// kept by the replay. Replayed by the oracle (its `buildNodeWithSN` reuses a known node whose serialized form is
+// unchanged, as the replayer does), and compared with the live page and with a recording without the option.
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  EventType,
+  IncrementalSource,
+  type eventWithTime,
+  type removedNodeMutation,
+} from '@rrweb/types';
+import { record } from '../../src';
+import { expected as expectedFor, replay } from './replay-oracle';
+
+const OPTS = { maskTextClass: 'mk', blockSelector: '.blk' };
+let events: eventWithTime[] = [];
+let stop: (() => void) | undefined;
+afterEach(() => {
+  stop?.();
+  stop = undefined;
+  document.body.innerHTML = '';
+});
+const flush = () => new Promise((r) => setTimeout(r, 0));
+const settle = async () => {
+  for (let i = 0; i < 30; i++) await flush();
+};
+type Mut = {
+  adds: Array<{ node: { id: number } }>;
+  removes: removedNodeMutation[];
+};
+const muts = () =>
+  events
+    .filter(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.Mutation,
+    )
+    .map((e) => e.data as unknown as Mut);
+function start(extra: Record<string, unknown> = {}) {
+  events = [];
+  stop = record({
+    emit: (e) => events.push(e),
+    ...OPTS,
+    moveInPlace: true,
+    ...extra,
+  });
+}
+const item = (i: number) =>
+  `<li id="i${i}" class="${
+    i % 5 === 0 ? 'mk' : ''
+  }"><span>item ${i}</span><b class="${
+    i % 7 === 0 ? 'blk' : ''
+  }">bold ${i}</b><input value="v${i}"><i>x<u>deep ${i}</u></i></li>`;
+function page(n: number) {
+  document.body.innerHTML = `<ul id="a">${Array.from({ length: n }, (_, i) =>
+    item(i),
+  ).join('')}</ul><ul id="b">${Array.from({ length: 5 }, (_, i) =>
+    item(1000 + i),
+  ).join('')}</ul><div id="box"><ul id="c">${Array.from({ length: 4 }, (_, i) =>
+    item(2000 + i),
+  ).join('')}</ul></div>`;
+}
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+}
+const $ = (id: string) => document.getElementById(id)!;
+
+describe('moves within one parent (P16)', () => {
+  it('records a reversed list as one add per item, no removes, and replays it exactly', async () => {
+    page(40);
+    start();
+    await settle();
+    const a = $('a');
+    for (const li of Array.from(a.children).reverse()) a.appendChild(li);
+    await settle();
+    const m = muts();
+    expect(m).toHaveLength(1);
+    expect(m[0].adds).toHaveLength(40);
+    expect(m[0].removes).toHaveLength(0);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('keeps the ids of the moved subtree: a later text change inside it applies', async () => {
+    page(10);
+    start();
+    await settle();
+    const a = $('a');
+    a.insertBefore($('i9'), a.firstChild);
+    await settle();
+    $('i9').querySelector('u')!.textContent = 'changed later';
+    await settle();
+    expect(muts()[0].adds).toHaveLength(1);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('is off without the option', async () => {
+    page(10);
+    start({ moveInPlace: false });
+    await settle();
+    const a = $('a');
+    a.insertBefore($('i9'), a.firstChild);
+    await settle();
+    expect(muts()[0].removes).toHaveLength(1);
+    expect(muts()[0].adds.length).toBeGreaterThan(1);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  const demoted = async (act: () => void, extra = {}) => {
+    page(10);
+    start(extra);
+    await settle();
+    act();
+    await settle();
+    expect(muts().some((m) => m.removes.length > 0)).toBe(true);
+    expect(replay(events)).toBe(expectedFor({ ...OPTS, ...extra }));
+  };
+
+  /** The same mutations (adds and removes per event) as without the option. */
+  const asWithout = async (act: () => void, extra = {}) => {
+    const shape = () => muts().map((m) => [m.adds.length, m.removes.length]);
+    page(10);
+    start(extra);
+    await settle();
+    act();
+    await settle();
+    const on = shape();
+    stop?.();
+    page(10);
+    start({ ...extra, moveInPlace: false });
+    await settle();
+    act();
+    await settle();
+    expect(on).toEqual(shape());
+  };
+
+  it('records an ordinary move when the moved element changed', () =>
+    demoted(() => {
+      const a = $('a');
+      $('i3').setAttribute('title', 'new');
+      a.insertBefore($('i3'), a.firstChild);
+    }));
+
+  it('records an ordinary move when the moved element became masked', () =>
+    demoted(() => {
+      const a = $('a');
+      $('i3').classList.add('mk');
+      a.appendChild($('i3'));
+    }));
+
+  it('records what it records without the option when the parent became blocked', () =>
+    asWithout(() => {
+      const a = $('a');
+      a.appendChild($('i3'));
+      a.classList.add('blk');
+    }));
+
+  it('records an ordinary move when the parent moved to another parent', () =>
+    demoted(() => {
+      const a = $('a');
+      a.appendChild($('i3'));
+      $('box').appendChild(a);
+    }));
+
+  it('records both moves in place when the parent moved within its own parent', async () => {
+    page(10);
+    start();
+    await settle();
+    const a = $('a');
+    a.appendChild($('i3'));
+    document.body.appendChild(a);
+    await settle();
+    expect(muts()[0].removes).toHaveLength(0);
+    expect(muts()[0].adds).toHaveLength(2);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  // (an independent snapshot under `li:first-child` does not replay the same in the oracle, with or without the option)
+  it('records what it records without the option under a positional selector', () =>
+    asWithout(
+      () => {
+        const a = $('a');
+        a.appendChild($('i0'));
+      },
+      { blockSelector: 'li:first-child' },
+    ));
+
+  it('records an ordinary move of an element moved to another parent', () =>
+    demoted(() => {
+      $('b').appendChild($('i3'));
+    }));
+
+  it('records the removal of an element moved in place and then removed in the same batch', async () => {
+    page(10);
+    start();
+    await settle();
+    const a = $('a');
+    a.appendChild($('i3'));
+    await Promise.resolve(); // a callback in between (the same batch with coalescing or deferral, not here)
+    $('i3').remove();
+    await settle();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('carries the subtree when a checkout starts while the move is pending (sliced snapshot)', async () => {
+    page(30);
+    start({
+      sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 },
+      sliceMutations: { budgetMs: 0 },
+    });
+    await settle();
+    const a = $('a');
+    for (const li of Array.from(a.children).reverse()) a.appendChild(li);
+    record.takeFullSnapshot(true);
+    await settle();
+    expect(replay(events)).toBe(
+      expectedFor({
+        ...OPTS,
+      }),
+    );
+  });
+
+  it('carries the subtree when a sliced checkout starts while a decided move waits (coalesced batch)', async () => {
+    page(30);
+    start({
+      sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 },
+      mutationStorm: { snapshot: false, coalesce: { nodesPerSecond: 0 } },
+    });
+    await settle();
+    $('b').appendChild(document.createElement('hr')); // the first callback of a burst is emitted at once
+    await flush();
+    const a = $('a');
+    for (const li of Array.from(a.children).reverse()) a.appendChild(li);
+    await Promise.resolve(); // decided in the observer callback, held by coalescing
+    record.takeFullSnapshot(true); // the pass leaves the held moves, with their subtrees, to the batch
+    $('i5').querySelector('u')!.textContent = 'during the pass';
+    await settle();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  async function scenario(
+    seed: number,
+    extra: Record<string, unknown>,
+    marks: boolean,
+    checkouts: boolean,
+  ) {
+    const r = rng(seed);
+    page(12);
+    start(extra);
+    await settle();
+    const pick = <T>(xs: T[]) => xs[Math.floor(r() * xs.length)];
+    let fresh = 3000;
+    for (let round = 0; round < 4; round++) {
+      const ops = 1 + Math.floor(r() * 8);
+      for (let k = 0; k < ops; k++) {
+        const a = $('a');
+        const b = $('b');
+        const c = $('c');
+        const lists = [a, a, a, b, c];
+        const from = pick(lists);
+        const kids = Array.from(from.children);
+        if (!kids.length) continue;
+        const li = pick(kids) as HTMLElement;
+        const x = r();
+        if (x < 0.4) {
+          // reorder within the parent
+          const ref = pick([...Array.from(from.children), null]);
+          if (ref !== li) from.insertBefore(li, ref);
+        } else if (x < 0.47) {
+          const to = from === a ? b : a;
+          to.insertBefore(li, pick([...Array.from(to.children), null]));
+        } else if (x < 0.52) li.remove();
+        else if (x < 0.6) {
+          const t = document.createElement('template');
+          t.innerHTML = item(fresh++);
+          from.insertBefore(t.content, pick([...kids, null]));
+        } else if (x < 0.67) li.querySelector('u')!.textContent = 'chg' + k;
+        else if (x < 0.73)
+          li.classList.toggle(pick(marks ? ['mk', 'blk', 'zz'] : ['zz', 'yy']));
+        else if (x < 0.78) li.querySelector('span')?.remove();
+        else if (x < 0.83) {
+          const s = document.createElement('em');
+          s.textContent = 'new' + k;
+          li.appendChild(s);
+        } else if (x < 0.87) {
+          // the container of a list moves: its items move with it
+          const box = $('box');
+          box.parentNode!.insertBefore(box, pick([a, b, null]));
+        } else if (x < 0.9 && marks) {
+          $('box').classList.toggle(pick(['mk', 'blk']));
+        } else if (x < 0.93 && checkouts) {
+          record.takeFullSnapshot(true);
+        } else {
+          // out and back in
+          const p = li.parentNode!;
+          const nx = li.nextSibling;
+          li.remove();
+          p.insertBefore(li, pick([nx, p.firstChild, null]));
+        }
+        if (r() < 0.15) await flush();
+      }
+      await settle();
+    }
+    await settle();
+  }
+
+  const variants: Array<[string, Record<string, unknown>]> = [
+    ['', {}],
+    [' sliced', { sliceMutations: { budgetMs: 0 } }],
+    [
+      ' sliced, sliced checkouts',
+      {
+        sliceMutations: { budgetMs: 0 },
+        sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 },
+      },
+    ],
+    [' coalesced', { mutationStorm: { snapshot: false } }],
+  ];
+  for (const [name, extra] of variants)
+    for (let seed = 1; seed <= 100; seed++)
+      it(`fuzz: replays the live page, seed ${seed}${name}`, async () => {
+        await scenario(seed, extra, false, true);
+        expect(replay(events)).toBe(expectedFor(OPTS));
+      });
+
+  // Under masks and blocks toggled on the moved elements and their ancestors, the replay can differ from the live page
+  // (upstream does not re-mask text already sent when an ancestor becomes masked) and from a recording without the
+  // option (an ordinary move re-serializes the subtree under the rules of then). Privacy: a move in place sends
+  // nothing about the subtree, so every string the recording sends is also sent without the option.
+  const strings = (evs: eventWithTime[]) => {
+    const out = new Set<string>();
+    for (const e of evs)
+      for (const m of JSON.stringify(e.data).matchAll(/"((?:[^"\\]|\\.)*)"/g))
+        out.add(m[1]);
+    return out;
+  };
+  for (const [name, extra] of variants.slice(0, 2))
+    for (let seed = 1; seed <= 60; seed++)
+      it(`fuzz with masks and blocks: sends nothing an ordinary move would not, seed ${seed}${name}`, async () => {
+        await scenario(seed, extra, true, false);
+        const fast = strings(events);
+        stop?.();
+        stop = undefined;
+        await scenario(seed, { ...extra, moveInPlace: false }, true, false);
+        const base = strings(events);
+        expect([...fast].filter((x) => !base.has(x))).toEqual([]);
+      });
+});
