@@ -20,6 +20,7 @@ import {
   hasNonLocalSelectors,
   hasStateSelectors,
   needMaskingText,
+  revalidateSerialized,
   snapshot,
 } from 'rrweb-snapshot';
 import { record } from '../../src';
@@ -1221,5 +1222,35 @@ describe('sliced full snapshot: third review round (PR #11)', () => {
     (document.getElementById('f') as HTMLInputElement).checked = true;
     await untilSnapshot();
     expect(JSON.stringify(full())).not.toContain('state-secret');
+  });
+
+  it('masks, with no masking history (an iframe attach), text changed since it was serialized', () => {
+    document.body.innerHTML = '<p id="t">John Doe</p><p id="c">kept clear</p>';
+    const mirror = createMirror();
+    snapshot(document, { mirror }); // nothing masked yet
+    const p = document.getElementById('t')!;
+    p.classList.add('m');
+    p.firstChild!.textContent = 'Jane';
+    revalidateSerialized(
+      [document],
+      {
+        seen: { has: (n) => mirror.hasNode(n), get: (n) => mirror.getMeta(n) },
+        blocked: new Set(),
+      },
+      {
+        doc: document,
+        mirror,
+        blockClass: 'rr-block',
+        blockSelector: null,
+        maskTextClass: 'm',
+        maskTextSelector: null,
+      },
+    );
+    const text = JSON.stringify(mirror.getMeta(p.firstChild!));
+    expect(text).not.toContain('John');
+    expect(text).toContain('**** ***'); // the serialized text, every character masked
+    expect(
+      JSON.stringify(mirror.getMeta(document.getElementById('c')!.firstChild!)),
+    ).toContain('kept clear');
   });
 });

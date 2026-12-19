@@ -1696,11 +1696,8 @@ export function revalidateSerialized(
     let blocksBelow = underBlock;
     if (serialized && n.nodeType === n.TEXT_NODE) {
       const parentTag = (dom.parentNode(n) as Element | null)?.tagName;
-      const maskedBefore = slice.maskedText
-        ? slice.maskedText.has(n)
-        : (serialized as { textContent: string }).textContent !==
-          (dom.textContent(n) || '');
-      if (maskedBefore) continue; // its redaction stays: a mask function asked again could reveal more
+      // its redaction stays: a mask function asked again could reveal more
+      if (slice.maskedText?.has(n)) continue;
       if (
         underBlock ||
         (parentTag !== 'STYLE' &&
@@ -1715,7 +1712,15 @@ export function revalidateSerialized(
             maskCache,
           ))
       ) {
-        maskText(n, serialized);
+        const text = (serialized as { textContent: string }).textContent;
+        if (!slice.maskedText && text !== (dom.textContent(n) || ''))
+          // Not known how it was serialized, and it is not the live text (masked then, or changed since): every
+          // character of it is masked, which reveals nothing whichever it was
+          (serialized as { textContent: string }).textContent = text.replace(
+            /[\S]/g,
+            '*',
+          );
+        else maskText(n, serialized);
       }
       continue;
     }
