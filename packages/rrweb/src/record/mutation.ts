@@ -293,6 +293,8 @@ export default class MutationBuffer {
 
   public lock() {
     this.locked = true;
+    // P16: a snapshot pass serializes everything under the rules of now (changes during it are recorded after this)
+    this.mutationStormManager.ruleTouched = new WeakSet();
     // P16: a snapshot pass (P11) leaves each held move with its subtree to this batch: it must carry the subtree
     for (const n of Array.from(this.inPlaceMoves.keys())) this.demoteInPlace(n);
   }
@@ -1169,6 +1171,7 @@ export default class MutationBuffer {
     n: Node,
     cssCaptured: boolean,
     maskCache: ReturnType<typeof createMaskCache>,
+    probe = false,
   ) {
     return serializeNodeWithId(n, {
       doc: this.doc,
@@ -1192,8 +1195,8 @@ export default class MutationBuffer {
       maskAttributeFn: this.maskAttributeFn,
       slimDOMOptions: this.slimDOMOptions,
       dataURLOptions: this.dataURLOptions,
-      recordCanvas: this.recordCanvas,
-      inlineImages: this.inlineImages,
+      recordCanvas: probe ? false : this.recordCanvas,
+      inlineImages: probe ? false : this.inlineImages,
       onSerialize: (currentN) => {
         if (isSerializedIframe(currentN, this.mirror)) {
           this.iframeManager.addIframe(currentN as HTMLIFrameElement);
@@ -1241,6 +1244,9 @@ export default class MutationBuffer {
       return false;
     const tag = (n as Element).tagName;
     if (tag === 'STYLE' || tag === 'LINK' || tag === 'IFRAME') return false;
+    // a rule whose match depends on state (`:focus-within`, `:hover`, ...) or cannot be read changes what is masked
+    // below an element without any attribute change
+    if (this.rules().all) return false;
     if (this.positionalSelectors === null)
       this.positionalSelectors = hasNonLocalSelectors([
         this.blockSelector,
@@ -1272,11 +1278,35 @@ export default class MutationBuffer {
   }
 
   /**
-   * P16: whether the replay can keep `n` as it has it: the same kind of node, blocked or not as it was, and every
-   * attribute that differs from what was sent (changes since, applied by their attribute mutations) one no block or
-   * mask rule reads, so that nothing under it would be serialized differently either.
+   * P16: the attributes of `n` whose serialized value now differs from what was sent (not the `rr_` ones, taken at
+   * serialization: scroll offsets, sizes, media state).
    */
-  private keepsAsSent(sent: serializedNodeWithId, now: serializedNodeWithId) {
+  private attributesChanged(
+    sent: serializedNodeWithId,
+    now: serializedNodeWithId,
+  ): string[] {
+    if (sent.type !== NodeType.Element || now.type !== NodeType.Element)
+      return [];
+    const a = sent.attributes;
+    const b = now.attributes;
+    const out: string[] = [];
+    for (const name of new Set(Object.keys(a).concat(Object.keys(b))))
+      if (!name.startsWith('rr_') && a[name] !== b[name]) out.push(name);
+    return out;
+  }
+
+  /**
+   * P16: whether the replay can keep `n` and its subtree as it has them: the same kind of node, blocked or not as it
+   * was, and no change since the last full snapshot to an attribute a block or mask rule reads, on `n` or on any
+   * element of its parent chains (`ruleTouched`, raw values: a masked value can hide a change). With a text or input
+   * masking function, which may read anything, `n` must serialize exactly as it was sent.
+   */
+  private keepsAsSent(
+    n: Node,
+    sent: serializedNodeWithId,
+    now: serializedNodeWithId,
+    chains: Node[],
+  ) {
     if (sent.type !== NodeType.Element || now.type !== NodeType.Element)
       return false;
     if (
@@ -1285,15 +1315,46 @@ export default class MutationBuffer {
       !!sent.needBlock !== !!now.needBlock
     )
       return false;
-    const refs = this.rules();
-    const a = sent.attributes;
-    const b = now.attributes;
-    for (const name of Object.keys(a).concat(Object.keys(b))) {
-      // rr_ values are taken at serialization (scroll offsets, sizes, media state): not rules, not kept in sync
-      if (name.startsWith('rr_')) continue;
-      if (ruleReadsChange(refs, name, a[name], b[name])) return false;
-    }
+    const touched = this.mutationStormManager.ruleTouched;
+    if (touched.has(n)) return false;
+    for (const start of chains)
+      for (let a: Node | null = start; a; a = dom.parentNode(a))
+        if (touched.has(a)) return false;
+    if (
+      (this.maskTextFn || this.maskInputFn) &&
+      this.attributesChanged(sent, now).length
+    )
+      return false;
     return true;
+  }
+
+  /**
+   * P16: a kept element's attributes as an ordinary move would send them: those whose serialized value differs from
+   * what was sent, set again (a masking function may redact a value now, or an attribute changed since).
+   */
+  private syncAttributes(
+    n: Node,
+    sent: serializedNodeWithId,
+    now: serializedNodeWithId,
+  ) {
+    if (now.type !== NodeType.Element) return;
+    const names = this.attributesChanged(sent, now);
+    if (!names.length) return;
+    let item = this.attributeMap.get(n);
+    if (!item) {
+      item = {
+        node: n,
+        attributes: {},
+        styleDiff: {},
+        _unchangedStyles: {},
+      };
+      this.attributes.push(item);
+      this.attributeMap.set(n, item);
+    }
+    for (const name of names) {
+      const v = now.attributes[name];
+      item.attributes[name] = v === undefined || v === null ? null : String(v);
+    }
   }
 
   /**
@@ -1348,6 +1409,7 @@ export default class MutationBuffer {
     const kept = new Map<Node, serializedNodeWithId>();
     const maskCache = createMaskCache();
     const dropped = new Set<removedNodeMutation>();
+    const syncs: Array<[Node, serializedNodeWithId, serializedNodeWithId]> = [];
     for (const [n, move] of Array.from(this.inPlaceMoves)) {
       let ok =
         this.movedSet.has(n) &&
@@ -1382,12 +1444,21 @@ export default class MutationBuffer {
         ok = false;
       if (ok) {
         const sent = this.mirror.getMeta(n);
-        const sn = this.serializeAdded(n, false, maskCache);
-        ok = !!sn && !!sent && this.keepsAsSent(sent, sn);
-        if (ok && sent) {
+        // a probe: no canvas or image encoding (`rr_` values are neither compared nor sent)
+        const sn = this.serializeAdded(n, false, maskCache, true);
+        if (
+          sent &&
+          sn &&
+          !this.keepsAsSent(n, sent, sn, [move.parent, move.from])
+        )
+          ok = false;
+        // the probe replaced what the mirror holds for it: what was sent stays (the replay has it), demoted or not
+        if (sent) this.mirror.add(n, sent);
+        ok = ok && !!sn && !!sent;
+        if (ok && sent && sn) {
+          syncs.push([n, sent, sn]);
           // the add carries what the replay has, so that it reuses the node (`isNodeMetaEqual` on what it stored);
-          // the attribute changes since then were applied by their attribute mutations, and this batch's follow it
-          this.mirror.add(n, sent);
+          // its attributes are then set as they serialize now (`syncAttributes`)
           // the element alone: what a snapshot stored for it holds its serialized subtree (not compared, not sent)
           kept.set(
             n,
@@ -1397,11 +1468,26 @@ export default class MutationBuffer {
           );
         }
       }
-      if (!ok) {
-        this.demoteInPlace(n);
-        continue;
-      }
-      if (!move.dropped) {
+      if (!ok) this.demoteInPlace(n);
+    }
+    // a move kept under an ancestor whose own move was demoted after it was decided: the replay removes that ancestor
+    // with its subtree, so this one is an ordinary move too
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const n of Array.from(kept.keys()))
+        for (let a = dom.parentNode(n); a; a = dom.parentNode(a))
+          if ((this.movedSet.has(a) || this.addedSet.has(a)) && !kept.has(a)) {
+            kept.delete(n);
+            this.demoteInPlace(n);
+            changed = true;
+            break;
+          }
+    }
+    for (const [n, sent, sn] of syncs)
+      if (kept.has(n)) this.syncAttributes(n, sent, sn);
+    for (const n of Array.from(kept.keys())) {
+      const move = this.inPlaceMoves.get(n);
+      if (move && !move.dropped) {
         move.dropped = true;
         dropped.add(move.entry);
       }
@@ -1519,6 +1605,18 @@ export default class MutationBuffer {
       }
       case 'attributes': {
         if (this.locked) this.lockedTargets.add(m.target);
+        // P16: a change a block or mask rule reads (raw values; the first record of an attribute has its old value)
+        if (
+          this.mutationStormManager.movesInPlace &&
+          m.attributeName &&
+          ruleReadsChange(
+            this.rules(),
+            m.attributeName,
+            m.oldValue,
+            (m.target as Element).getAttribute(m.attributeName),
+          )
+        )
+          this.mutationStormManager.ruleTouched.add(m.target);
         const target = m.target as HTMLElement;
         const tagNameLower = toLowerCase(target.tagName);
         let attributeName = m.attributeName as string;
@@ -1803,7 +1901,10 @@ export default class MutationBuffer {
         (removed.from === target ||
           (this.inPlaceParent(target) &&
             !this.rules().combinators &&
-            !this.rules().all))
+            !this.rules().all &&
+            // a text or input masking function may read the ancestors
+            !this.maskTextFn &&
+            !this.maskInputFn))
       ) {
         this.inPlaceRemoved.delete(n);
         removed.parent = target;

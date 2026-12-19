@@ -1545,7 +1545,10 @@ export function ruleReadsChange(
   if (n === 'type') return true;
   if (n !== 'class') return false;
   const tokens = (v: unknown) =>
-    new Set(typeof v === 'string' ? v.split(/\s+/).filter(Boolean) : []);
+    // class tokens split at ASCII whitespace only (U+00A0 is part of a token)
+    new Set(
+      typeof v === 'string' ? v.split(/[\t\n\f\r ]+/).filter(Boolean) : [],
+    );
   const a = tokens(from);
   const b = tokens(to);
   for (const t of Array.from(a).concat(Array.from(b))) {

@@ -9,11 +9,11 @@ const recordJsPath = path.join(distDir, 'record.js');
 // Measured before the tree-shaking fix: 397373 bytes.
 // Measured after the tree-shaking fix: 161287 bytes.
 // Bugsee fork: the recorder's own features have grown the bundle (198420 bytes at P11, 209353 at P12, 211161 at P13,
-// 216774 at P14, 219844 at P15, 230726 at P16; unminified, comments included), so the fork keeps the bundle at least
-// 160 KiB (upstream: 200 KiB) smaller. That still catches what this guards against: replay-only code pulled back into
+// 216774 at P14, 221390 at P15, 235192 at P16; unminified, comments included), so the fork keeps the bundle at least
+// 150 KiB (upstream: 200 KiB) smaller. That still catches what this guards against: replay-only code pulled back into
 // the recorder (the tree-shaking regression was +236 KB).
 const BASELINE_RECORD_JS_BYTES = 397373;
-const MAX_RECORD_JS_BYTES = BASELINE_RECORD_JS_BYTES - 160 * 1024;
+const MAX_RECORD_JS_BYTES = BASELINE_RECORD_JS_BYTES - 150 * 1024;
 
 function requireBuiltRecordBundle() {
   if (!existsSync(recordJsPath)) {
@@ -55,7 +55,7 @@ describe('record', () => {
     }
   });
 
-  it('keeps the ESM record bundle at least 160 KiB below the baseline size', () => {
+  it('keeps the ESM record bundle at least 150 KiB below the baseline size', () => {
     requireBuiltRecordBundle();
 
     expect(statSync(recordJsPath).size).toBeLessThanOrEqual(

@@ -33,6 +33,12 @@ export class MutationStormManager {
   public readonly afterFrameMinNodes: number;
   /** P16: moves within one parent are recorded as one add of the moved element (`record({ moveInPlace })`). */
   public readonly movesInPlace: boolean;
+  /**
+   * P16: elements with a change to an attribute a block or mask rule reads since the last full snapshot: what was sent
+   * for them and their subtrees may differ from what they serialize to now, so none of them is kept in place. Shared by
+   * every buffer; a full snapshot serializes everything again (`lock` clears it).
+   */
+  public ruleTouched = new WeakSet<Node>();
 
   constructor(
     options: MutationStormOptions | undefined,

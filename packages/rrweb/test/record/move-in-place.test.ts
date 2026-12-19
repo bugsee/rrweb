@@ -249,6 +249,76 @@ describe('moves within one parent (P16)', () => {
       { maskTextSelector: '#box span' },
     ));
 
+  it('demotes a move kept under an ancestor whose own move is demoted after it (review of #33)', async () => {
+    page(10);
+    $('box').classList.add('mk'); // before recording
+    start();
+    await settle();
+    const li = $('i3');
+    li.appendChild(li.querySelector('span')!); // decided first: kept, its ancestor being a move in place
+    $('c').appendChild(li); // then demoted: the other parent masks differently
+    await settle();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('records an ordinary move when a rule reads an attribute whose masked value did not change', async () => {
+    const extra = {
+      maskAttributeFn: (key: string, value: string) =>
+        key === 'data-x' ? '*'.repeat(value.length) : value,
+      maskTextSelector: '[data-x="1"]',
+    };
+    page(10);
+    $('i3').setAttribute('data-x', '2'); // before recording
+    start(extra);
+    await settle();
+    $('i3').setAttribute('data-x', '1'); // serialized as '*' before and after
+    $('a').appendChild($('i3'));
+    await settle();
+    expect(muts()[0].removes).toHaveLength(1);
+    expect(JSON.stringify(muts())).not.toContain('deep 3');
+    expect(replay(events)).toBe(expectedFor({ ...OPTS, ...extra }));
+  });
+
+  it("sends a kept element's attributes as they serialize now (a masking function redacts one)", async () => {
+    const extra = {
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key === 'title' && el.getAttribute('data-private') === '1'
+          ? 'REDACTED'
+          : value,
+    };
+    page(10);
+    $('i3').setAttribute('title', 'clear title'); // before recording
+    start(extra);
+    await settle();
+    $('i3').setAttribute('data-private', '1');
+    $('a').insertBefore($('i3'), $('a').firstChild);
+    await settle();
+    expect(muts()[0].removes).toHaveLength(0);
+    expect(JSON.stringify(muts())).toContain('REDACTED');
+    expect(replay(events)).toBe(expectedFor({ ...OPTS, ...extra }));
+  });
+
+  it('records an ordinary move when the parent it left became masked in the batch', async () => {
+    page(10);
+    $('box').classList.add('mk'); // before recording
+    start();
+    await settle();
+    $('a').classList.add('mk');
+    $('c').appendChild($('i3'));
+    await settle();
+    expect(muts()[0].removes).toHaveLength(1);
+    expect(JSON.stringify(muts())).not.toContain('deep 3');
+  });
+
+  it('records what it records without the option under a state selector', () =>
+    asWithout(
+      () => {
+        const a = $('a');
+        a.insertBefore($('i3'), a.firstChild);
+      },
+      { maskTextSelector: ':focus-within' },
+    ));
+
   it('records both moves in place when the parent moved within its own parent', async () => {
     page(10);
     start();

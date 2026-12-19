@@ -34,6 +34,10 @@ describe('ruleReferences / ruleReadsChange', () => {
     expect(ruleReadsChange(SDK, 'class', 'secret-x a', 'a')).toBe(true);
     expect(ruleReadsChange(SDK, 'class', 'rr-block', '')).toBe(true);
     expect(ruleReadsChange(SDK, 'type', 'text', 'password')).toBe(true);
+    // U+00A0 does not separate class tokens
+    expect(
+      ruleReadsChange(SDK, 'class', 'a\u00a0bugsee-mask', 'a bugsee-mask'),
+    ).toBe(true);
   });
 
   it('does not read other attributes, other classes, or an unchanged value', () => {
