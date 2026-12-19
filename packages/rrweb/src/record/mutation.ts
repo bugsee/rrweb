@@ -827,11 +827,14 @@ export default class MutationBuffer {
           }
         },
         onIframeLoad: (iframe, childSn) => {
+          // loaded after recording stopped (an iframe serialized by the last emit, at stop): nothing goes out
+          if (this.detached) return;
           // a refused (blocked) iframe is not observed in any way
           if (this.iframeManager.attachIframe(iframe, childSn))
             this.shadowDomManager.observeAttachShadow(iframe);
         },
         onStylesheetLoad: (link, childSn) => {
+          if (this.detached) return;
           this.stylesheetManager.attachLinkElement(link, childSn);
         },
         cssCaptured,

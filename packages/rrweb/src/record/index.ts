@@ -1151,6 +1151,8 @@ function record<T = eventWithTime>(
     // Observers of same-origin iframe documents, stopped when the document unloads.
     const iframeObservers = new Map<Document, listenerHandler>();
     iframeManager.addLoadListener((iframeEl) => {
+      // an iframe serialized by the last emit at stop can load after it: nothing would stop that observer
+      if (stopping) return;
       try {
         const doc = iframeEl.contentDocument!;
         // Iframes are attached again on every full snapshot, but each document needs to be observed only once.

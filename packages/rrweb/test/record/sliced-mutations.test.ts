@@ -776,4 +776,19 @@ describe('sliced mutation emit', () => {
       expect(replay(events)).toBe(expectedFor(OPTS));
     });
   });
+
+  it('starts no iframe observer after stop for an iframe its last emit serialized', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    await drain();
+    const iframe = document.createElement('iframe');
+    document.getElementById('m')!.append(iframe); // in the same task as the stop: emitted by its drain
+    stop!();
+    stop = undefined;
+    const count = events.length;
+    await new Promise((resolve) => setTimeout(resolve, 50)); // the iframe loads
+    iframe.contentDocument!.body.append('after stop');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(events.length).toBe(count);
+  });
 });
