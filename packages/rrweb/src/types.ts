@@ -72,6 +72,16 @@ export type recordOptions<T> = {
    * See `MutationStormOptions`.
    */
   mutationStorm?: MutationStormOptions;
+  /**
+   * Bugsee (P11): serialize full snapshots in slices of about `budgetMs` (default 30) of main-thread time, yielding to
+   * the page in between, so no snapshot is one long task. Events of other kinds are held back until the snapshot is
+   * emitted. A snapshot still running after `maxDurationMs` (default 2000), or when recording stops, completes at once.
+   * Masking and blocking are re-applied before emission to whatever changed during it, and, with a selector that
+   * follows browser state or other elements, under every element a block or mask rule matches then; that last step
+   * is one task, sized by what the rules cover. With `maskAllText`, a RegExp `blockClass`/`maskTextClass` or a selector
+   * that cannot be queried, it covers the whole page (one long task again on a large page). Off when absent.
+   */
+  sliceSnapshot?: { budgetMs?: number; maxDurationMs?: number };
   blockClass?: blockClass;
   blockSelector?: string;
   unblockSelector?: string | null;

@@ -522,14 +522,99 @@ function extractOrigin(url: string): string {
   return origin;
 }
 
-const URL_IN_CSS_REF = /url\((?:(')([^']*)'|(")(.*?)"|([^)]*))\)/gm;
 const URL_PROTOCOL_MATCH = /^(?:[a-z+]+:)?\/\//i;
 const URL_WWW_MATCH = /^www\..*/i;
 const DATA_URI = /^(data:)([^,]*),(.*)/i;
 const BLOB_URI = /^blob:/i;
+/**
+ * The first index at or after `from` where `test` holds, or -1. It remembers its last answer, so a scan
+ * whose `from` only grows reads each character once.
+ */
+function forwardFinder(s: string, test: (code: number) => boolean) {
+  let found = -2; // not searched yet
+  return (from: number): number => {
+    if (found === -1 || (found >= from && found !== -2)) return found;
+    for (let k = from; k < s.length; k++)
+      if (test(s.charCodeAt(k))) return (found = k);
+    return (found = -1);
+  };
+}
+
+const SINGLE_QUOTE = 39;
+const DOUBLE_QUOTE = 34;
+const CLOSE_PAREN = 41;
+const isLineTerminator = (c: number) =>
+  c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+
+/**
+ * Calls `replace` for each `url(...)` in `cssText`, as `cssText.replace(/url\((?:(')([^']*)'|(")(.*?)"|([^)]*))\)/gm,
+ * replace)` would, with the same matches and groups, in linear time: that regular expression is quadratic on CSS
+ * with many unclosed `url(` (each one re-scans to the end).
+ */
+function replaceCssUrls(
+  cssText: string,
+  replace: (
+    origin: string,
+    quote1: string,
+    path1: string,
+    quote2: string,
+    path2: string,
+    path3: string,
+  ) => string,
+): string {
+  const nextSingleQuote = forwardFinder(cssText, (c) => c === SINGLE_QUOTE);
+  const nextCloseParen = forwardFinder(cssText, (c) => c === CLOSE_PAREN);
+  const nextLineTerminator = forwardFinder(cssText, isLineTerminator);
+  // `"` then `)`: the end of a double-quoted url (`.*?"` then `\)`)
+  let quoteParen = -2;
+  const nextQuoteParen = (from: number) => {
+    if (quoteParen === -1 || (quoteParen !== -2 && quoteParen >= from))
+      return quoteParen;
+    return (quoteParen = cssText.indexOf('")', from));
+  };
+  let out = '';
+  let last = 0;
+  let pos = 0;
+  for (;;) {
+    const i = cssText.indexOf('url(', pos);
+    if (i === -1) break;
+    const p = i + 4; // after `url(`
+    const c = cssText.charCodeAt(p);
+    let end = -1;
+    let groups: [string, string, string, string, string] = ['', '', '', '', ''];
+    if (c === SINGLE_QUOTE) {
+      // '([^']*)' then `)`
+      const q = nextSingleQuote(p + 1);
+      if (q !== -1 && cssText.charCodeAt(q + 1) === CLOSE_PAREN) {
+        end = q + 2;
+        groups = ["'", cssText.slice(p + 1, q), '', '', ''];
+      }
+    }
+    if (end === -1 && c === DOUBLE_QUOTE) {
+      // "(.*?)" then `)`: the first `")`, with no line terminator before it (`.` matches none)
+      const q = nextQuoteParen(p + 1);
+      const lt = nextLineTerminator(p + 1);
+      if (q !== -1 && (lt === -1 || lt > q)) {
+        end = q + 2;
+        groups = ['', '', '"', cssText.slice(p + 1, q), ''];
+      }
+    }
+    if (end === -1) {
+      // ([^)]*) then `)`; with no `)` left, no later `url(` can match either
+      const q = nextCloseParen(p);
+      if (q === -1) break;
+      end = q + 1;
+      groups = ['', '', '', '', cssText.slice(p, q)];
+    }
+    out += cssText.slice(last, i) + replace(cssText.slice(i, end), ...groups);
+    last = pos = end;
+  }
+  return out + cssText.slice(last);
+}
+
 export function absolutifyURLs(cssText: string | null, href: string): string {
-  return (cssText || '').replace(
-    URL_IN_CSS_REF,
+  return replaceCssUrls(
+    cssText || '',
     (
       origin: string,
       quote1: string,

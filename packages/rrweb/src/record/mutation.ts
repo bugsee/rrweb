@@ -174,9 +174,25 @@ export default class MutationBuffer {
     this.locked = true;
   }
 
-  public unlock() {
+  /**
+   * `stormCheck` (P11, the end of a sliced pass): the batch held while locked is checked for a storm (P9) first, as it
+   * would have been as it came in, and a stormed one is left for the checkout that replaces it (`isStormed`).
+   */
+  public unlock(stormCheck = false) {
     this.locked = false;
+    this.lockedTargets.clear();
+    this.lockedParents.clear();
+    this.lockedChanged = false;
+    if (stormCheck) {
+      if (!this.stormed) this.checkStorm();
+      if (this.stormed) return;
+    }
     this.emit();
+  }
+
+  /** P11: a stormed batch waits for its checkout (see `unlock`). */
+  public isStormed(): boolean {
+    return this.stormed;
   }
 
   public processMutations = (mutations: mutationRecord[]) => {
@@ -216,6 +232,9 @@ export default class MutationBuffer {
    * the removed subtrees, plus the new nodes.
    */
   private checkStorm() {
+    // P11: not while a sliced snapshot holds this buffer: the pass in progress reads the live DOM, and its own
+    // checkout could not be replaced by another one (the batch is emitted after it instead)
+    if (this.locked) return;
     const added = this.addedSet.size + this.movedSet.size;
     if (added < this.mutationStormManager.snapshotMinNodes) return;
     const pageAfter = Math.max(
@@ -243,6 +262,166 @@ export default class MutationBuffer {
     this.mapRemoves = [];
     this.resetBuffer();
   }
+
+  /** P11: whether this buffer holds `n` as added or moved (a sliced snapshot leaves it to the mutation). */
+  public holdsAdded(n: Node): boolean {
+    return this.addedSet.has(n) || this.movedSet.has(n);
+  }
+
+  /**
+   * P11: the elements whose attributes changed, and the nodes inserted anywhere, while this buffer was locked, whether
+   * or not the change is recorded. A change that blocks its own element is not recorded, nor is a move into a blocked
+   * element, and those are exactly the ones a sliced snapshot must re-apply to what it serialized before.
+   */
+  public changedTargets(): Node[] {
+    return Array.from(this.lockedTargets);
+  }
+  private lockedTargets = new Set<Node>();
+
+  /** P11: the nodes whose child list changed while this buffer was locked (for a re-check of their attributes alone). */
+  public changedParents(): Node[] {
+    return Array.from(this.lockedParents);
+  }
+  private lockedParents = new Set<Node>();
+
+  /** P11: the records its observer has not delivered yet (set by `initMutationObserver`). */
+  public takeRecords: () => mutationRecord[] = () => [];
+
+  /**
+   * P11: process now the records the observer has not delivered yet (a change made in the same task as a forced
+   * completion, e.g. right before stop), so the snapshot's final re-check sees them.
+   */
+  public drainRecords() {
+    const records = this.takeRecords();
+    if (records.length) this.processMutations(records);
+  }
+
+  /**
+   * P11: drop everything held: a sliced snapshot failed before it was emitted, so held changes would name nodes the
+   * replay never got. The removed nodes leave the mirror as in a normal emit.
+   */
+  public discardPending() {
+    if (this.coalesceTimer !== null) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+    this.stormed = false;
+    for (const n of this.mapRemoves) this.mirror.removeNodeFromMap(n);
+    this.mapRemoves = [];
+    this.resetBuffer();
+  }
+
+  /**
+   * P11: the text and attribute values this buffer captured while a sliced snapshot held it were masked as the page
+   * was then. Before they are emitted, apply the page as it is now: drop those of a node now blocked (itself or by an
+   * ancestor), mask text that needs masking now, and re-apply the attribute and input value rules. Only tightens.
+   */
+  public remaskHeld() {
+    const blocked = (n: Node | null) =>
+      !!n &&
+      isBlockedForRecord(
+        n,
+        this.blockClass,
+        this.blockSelector,
+        this.unblockSelector,
+        true,
+      );
+    this.texts = this.texts.filter((t) => {
+      if (blocked(dom.parentNode(t.node))) return false;
+      if (
+        t.value &&
+        needMaskingText(
+          t.node,
+          this.maskTextClass,
+          this.maskTextSelector,
+          this.unmaskTextClass,
+          this.unmaskTextSelector,
+          this.maskAllText,
+        )
+      )
+        t.value = this.maskTextFn
+          ? this.maskTextFn(t.value, closestElementOfNode(t.node))
+          : t.value.replace(/[\S]/g, '*');
+      return true;
+    });
+    this.attributes = this.attributes.filter((a) => !blocked(a.node));
+    // Attribute and input values under the rules as they are now. Only tightens: a value is replaced only when its
+    // rule redacts it now; one redacted at capture stays so if a rule allows more now. An emptied field stays empty.
+    for (const a of this.attributes) {
+      const el = a.node as HTMLElement;
+      const tagName = toLowerCase(el.tagName);
+      for (const [name, value] of Object.entries(a.attributes)) {
+        if (typeof value !== 'string' || !value || name === 'style') continue;
+        if (
+          name === 'value' &&
+          ['input', 'textarea', 'select'].includes(tagName)
+        ) {
+          // as when captured: the input rules, then the attribute rule (`maskAttributeFn` sees the value too)
+          const resolved = resolveInputValue({
+            element: el,
+            type: getInputType(el),
+            tagName,
+            value,
+            maskInputOptions: this.maskInputOptions,
+            maskInputFn: this.maskInputFn,
+            unmaskInputSelector: this.unmaskInputSelector,
+          });
+          let masked = resolved;
+          if (this.maskAttributeFn) {
+            const viaFn = transformAttribute(
+              this.doc,
+              tagName,
+              'value',
+              resolved,
+              el,
+              this.maskAttributeFn,
+            );
+            if (
+              viaFn !==
+              transformAttribute(
+                this.doc,
+                tagName,
+                'value',
+                resolved,
+                el,
+                undefined,
+              )
+            )
+              masked = viaFn ?? ''; // redacted: an absent value is an empty one
+          }
+          if (masked !== value) a.attributes[name] = masked;
+          continue;
+        }
+        if (!this.maskAttributeFn) continue;
+        const masked = transformAttribute(
+          this.doc,
+          tagName,
+          toLowerCase(name),
+          value,
+          el,
+          this.maskAttributeFn,
+        );
+        if (
+          masked !==
+          transformAttribute(
+            this.doc,
+            tagName,
+            toLowerCase(name),
+            value,
+            el,
+            undefined,
+          )
+        )
+          a.attributes[name] = masked;
+      }
+    }
+  }
+
+  /** P11: whether any mutation was observed while this buffer was locked, recorded or not. */
+  public changedWhileLocked(): boolean {
+    return this.lockedChanged;
+  }
+  private lockedChanged = false;
 
   private resetBuffer() {
     this.texts = [];
@@ -589,11 +768,13 @@ export default class MutationBuffer {
   };
 
   private processMutation = (m: mutationRecord) => {
+    if (this.locked) this.lockedChanged = true;
     if (isIgnored(m.target, this.mirror, this.slimDOMOptions)) {
       return;
     }
     switch (m.type) {
       case 'characterData': {
+        if (this.locked) this.lockedTargets.add(m.target);
         const value = dom.textContent(m.target);
 
         if (
@@ -626,6 +807,7 @@ export default class MutationBuffer {
         break;
       }
       case 'attributes': {
+        if (this.locked) this.lockedTargets.add(m.target);
         const target = m.target as HTMLElement;
         const tagNameLower = toLowerCase(target.tagName);
         let attributeName = m.attributeName as string;
@@ -743,6 +925,10 @@ export default class MutationBuffer {
         break;
       }
       case 'childList': {
+        if (this.locked) {
+          m.addedNodes.forEach((n) => this.lockedTargets.add(n));
+          this.lockedParents.add(m.target);
+        }
         /**
          * Parent is blocked, ignore all child mutations
          */
@@ -859,7 +1045,7 @@ export default class MutationBuffer {
     }
     this.callbackAdds++;
     const added = this.addedSet.size + this.movedSet.size;
-    if (added >= this.nextStormCheck) {
+    if (!this.locked && added >= this.nextStormCheck) {
       // Early storm check, before the removals of this callback are known: the page estimate ignores them, so it is
       // larger than the final one and this never fires where `checkStorm` would not. Re-checked every 1000 nodes.
       this.nextStormCheck = added + 1000;

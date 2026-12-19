@@ -107,6 +107,12 @@ export class IframeManager {
   }
 
   /**
+   * P11: the cross-origin iframe whose forwarded event is being emitted right now. Its ids are in this recorder's
+   * id space for that iframe, not in the local mirror, so a recorder holding the event re-checks this iframe instead.
+   */
+  public emittingFrom: HTMLIFrameElement | null = null;
+
+  /**
    * Whether `doc` is the document of an iframe that is (now) blocked, attached to the recording or not. If so
    * the recording of that iframe is released here and the caller must drop whatever it was about to emit. The
    * recorded document and documents of iframes that are not blocked are never affected.
@@ -334,11 +340,18 @@ export class IframeManager {
       crossOriginMessageEvent.data.event,
     );
 
-    if (transformedEvent)
-      this.wrappedEmit(
-        transformedEvent,
-        crossOriginMessageEvent.data.isCheckout,
-      );
+    if (transformedEvent) {
+      const outer = this.emittingFrom;
+      this.emittingFrom = iframeEl;
+      try {
+        this.wrappedEmit(
+          transformedEvent,
+          crossOriginMessageEvent.data.isCheckout,
+        );
+      } finally {
+        this.emittingFrom = outer;
+      }
+    }
   }
 
   private transformCrossOriginEvent(

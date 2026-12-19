@@ -27,6 +27,7 @@ import {
 } from '@rrweb/types';
 import type {
   mutationCallBack,
+  mutationRecord,
   mousemoveCallBack,
   mousePosition,
   mouseInteractionCallBack,
@@ -78,6 +79,13 @@ function getEventTarget(event: Event | NonStandardEvent): EventTarget | null {
   return event && event.target;
 }
 
+// P11: while a time-sliced snapshot is in progress, a buffer created for a newly found shadow root or iframe document
+// starts locked like the others, so nothing it sees is emitted before the snapshot is.
+let lockNewBuffers = false;
+export function setNewBuffersLocked(locked: boolean) {
+  lockNewBuffers = locked;
+}
+
 export function initMutationObserver(
   options: MutationBufferParam,
   rootEl: Node,
@@ -86,6 +94,7 @@ export function initMutationObserver(
   mutationBuffers.add(mutationBuffer);
   // see mutation.ts for details
   mutationBuffer.init(options);
+  if (lockNewBuffers) mutationBuffer.lock();
   const [ObserverCtor, releaseObserverConstructor] = mutationObserverCtor();
   const observer = new (ObserverCtor as new (
     callback: MutationCallback,
@@ -100,6 +109,7 @@ export function initMutationObserver(
     childList: true,
     subtree: true,
   });
+  mutationBuffer.takeRecords = () => observer.takeRecords() as mutationRecord[];
   const stop = () => {
     mutationBuffer.flushDeferred(); // a batch held back by coalescing is emitted, not lost
     observer.disconnect();
