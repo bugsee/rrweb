@@ -20,7 +20,9 @@ export async function launchPuppeteer(
 ) {
   return await puppeteer.launch({
     // `test:headful` sets PUPPETEER_HEADLESS=false: only an unset, empty or 'false' value shows the browser
-    headless: !['', 'false', undefined].includes(process.env.PUPPETEER_HEADLESS),
+    headless: !['', 'false', undefined].includes(
+      process.env.PUPPETEER_HEADLESS,
+    ),
     defaultViewport: {
       width: 1920,
       height: 1080,
