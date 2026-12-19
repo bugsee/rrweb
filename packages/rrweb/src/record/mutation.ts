@@ -36,7 +36,7 @@ import {
 import dom from '@rrweb/utils';
 import { AddRate, MutationStormManager } from './mutation-storm';
 import { callbackWrapper } from './error-handler';
-import { yieldToPage } from './yield';
+import { yieldToPage, afterFrame } from './yield';
 
 // a buffer built without one (direct construction, as in tests) has the storm handling off
 const NO_STORM = new MutationStormManager(undefined);
@@ -197,6 +197,8 @@ export default class MutationBuffer {
   private pendingTakenByRemoval = false;
   /** The deadline of the observer callback in progress, which its `emit` shares (it walked first). */
   private callbackDeadline: number | null = null;
+  /** P15: this batch is emitted after the next frame; the batches of the callbacks before then join it. */
+  private frameDeferred = false;
 
   public init(options: MutationBufferParam) {
     (
@@ -305,7 +307,8 @@ export default class MutationBuffer {
       // what this callback walked counts toward the coalescing rate (P9) now; the rest as it is walked (`walkPending`)
       if (this.mutationStormManager.coalesces)
         this.addRate.add(Date.now(), this.callbackAdds);
-      return this.scheduleContinuation();
+      // P15: a batch already large enough waits for the next frame before the rest of its walk and its serialization
+      return this.scheduleContinuation(this.defersToFrame());
     }
     if (!this.stormed) this.checkStorm();
     const storm = this.mutationStormManager;
@@ -326,6 +329,13 @@ export default class MutationBuffer {
         return;
       }
     }
+    // P15: a large batch waits for the next frame (`defersToFrame`), and what later callbacks add before then joins it
+    if (this.frameDeferred && !this.stormed && !this.locked && !this.frozen) {
+      // emitted after the frame: what was captured is re-masked under the rules of then (`remaskHeld`)
+      this.heldAcrossTasks = true;
+      return;
+    }
+    if (this.defersToFrame()) return this.scheduleContinuation(true);
     this.emit(); // clears buffer if not locked/frozen
   }
 
@@ -350,6 +360,15 @@ export default class MutationBuffer {
   }
 
   /** P12: a sliced batch is in progress (its walk or its emit continues in a later task). */
+  /** Whether a batch is held for a later task (sliced, waiting for the frame, coalesced): its nodes have no ids yet. */
+  public holdsBatch(): boolean {
+    return (
+      this.walkStack.length > 0 ||
+      this.continuationScheduled ||
+      this.coalesceTimer !== null
+    );
+  }
+
   public hasSlicedWork(): boolean {
     return this.walkStack.length > 0 || this.continuationScheduled;
   }
@@ -418,6 +437,23 @@ export default class MutationBuffer {
     for (const n of this.mapRemoves) this.mirror.removeNodeFromMap(n);
     this.mapRemoves = [];
     this.resetBuffer();
+  }
+
+  /**
+   * A node added to a shadow root whose host another buffer holds and has not sent yet: that buffer's batch waits (P9
+   * coalescing, P12 slicing, P15 the next frame) while this one's is emitted. Dropped here it would be lost, as the
+   * host's add does not carry its children: it is handed to that buffer, which adds it after the host.
+   */
+  private handOver(n: Node, root: ShadowRoot) {
+    const host = dom.host(root);
+    if (!host) return;
+    const holder = this.mutationStormManager.holderOf(host);
+    if (holder && holder !== this) holder.adoptAdded(n, host);
+  }
+
+  /** See `handOver`: `n`, under the shadow root of `host`, is added by this buffer with its subtree. */
+  public adoptAdded(n: Node, host: Node) {
+    this.genAdds(n, host);
   }
 
   /** P11: whether this buffer holds `n` as added or moved (a sliced snapshot leaves it to the mutation). */
@@ -583,6 +619,25 @@ export default class MutationBuffer {
   }
   private lockedChanged = false;
 
+  /**
+   * P15: whether this callback's batch waits for the next frame (see `sliceMutations.afterFrameMinNodes`); marks it.
+   * Not a storm (its checkout is taken now, as before), nor while a snapshot pass holds the buffer or the page is
+   * frozen (nothing is emitted then anyway).
+   */
+  private defersToFrame(): boolean {
+    if (
+      this.stormed ||
+      this.locked ||
+      this.frozen ||
+      this.callbackDeadline === null ||
+      this.addedSet.size + this.movedSet.size <
+        this.mutationStormManager.afterFrameMinNodes
+    )
+      return false;
+    this.frameDeferred = true;
+    return true;
+  }
+
   private resetBuffer() {
     this.texts = [];
     this.attributes = [];
@@ -596,6 +651,8 @@ export default class MutationBuffer {
     this.walkStack = [];
     this.pendingTakenByRemoval = false;
     this.heldAcrossTasks = false;
+    // P15: the batch it was set for is gone (emitted, or dropped for a checkout): a later small one is not held
+    this.frameDeferred = false;
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
@@ -781,6 +838,8 @@ export default class MutationBuffer {
       if (this.movesPending.has(n)) movesTaken.push(n);
 
       if (!parentNode || parentId === -1) {
+        if (parentNode && isShadowRoot(parentNode))
+          this.handOver(n, parentNode);
         missingParents.add(n); // ensure any added child nodes can also early-out
         continue;
       } else if (ancestorBad) {
@@ -1089,14 +1148,18 @@ export default class MutationBuffer {
     return true;
   }
 
-  /** P12: continue a sliced emit in a later task, once the page had its turn. */
-  private scheduleContinuation() {
+  /**
+   * P12: continue a sliced emit in a later task, once the page had its turn. P15: or after the next frame, for a batch
+   * deferred to it (a continuation already scheduled is sooner, and it emits the batch).
+   */
+  private scheduleContinuation(nextFrame = false) {
     this.heldAcrossTasks = true;
     if (this.continuationScheduled) return;
     this.continuationScheduled = true;
-    yieldToPage(
+    (nextFrame ? afterFrame : yieldToPage)(
       callbackWrapper(() => {
         this.continuationScheduled = false;
+        this.frameDeferred = false;
         this.emit(); // nothing if a change in between already emitted the rest, or the buffer is locked or frozen
       }),
     );

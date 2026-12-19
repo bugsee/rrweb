@@ -326,6 +326,42 @@ function record<T = eventWithTime>(
     }
   };
 
+  // Interactions on nodes a held mutation batch has not sent yet (`awaitIds`): emitted after the batch, with their
+  // ids then, in their order. A held batch is emitted within about a frame (P15), a coalescing window (P9) or the
+  // slices of a sliced emit (P12); after a second, what still waits is emitted as it is.
+  const awaiting: Array<{ nodes: Node[]; emit: () => void }> = [];
+  let awaitTimer: ReturnType<typeof setTimeout> | null = null;
+  const batchHeld = () => {
+    for (const buf of mutationBuffers) if (buf.holdsBatch()) return true;
+    return false;
+  };
+  const flushAwaiting = (force: boolean) => {
+    if (awaitTimer !== null) {
+      clearTimeout(awaitTimer);
+      awaitTimer = null;
+    }
+    const held = !force && batchHeld();
+    while (awaiting.length) {
+      const next = awaiting[0];
+      if (held && next.nodes.some((n) => mirror.getId(n) === -1)) break;
+      awaiting.shift();
+      next.emit();
+    }
+    if (awaiting.length)
+      awaitTimer = setTimeout(() => flushAwaiting(true), 1000);
+  };
+  const awaitIds = (nodes: Node[], emit: () => void): boolean => {
+    if (
+      !awaiting.length &&
+      (!nodes.some((n) => mirror.getId(n) === -1) || !batchHeld())
+    )
+      return false;
+    awaiting.push({ nodes, emit });
+    if (awaitTimer === null)
+      awaitTimer = setTimeout(() => flushAwaiting(true), 1000);
+    return true;
+  };
+
   const wrappedMutationEmit = (m: mutationCallbackParam) => {
     wrappedEmit({
       type: EventType.IncrementalSnapshot,
@@ -334,6 +370,7 @@ function record<T = eventWithTime>(
         ...m,
       },
     });
+    if (awaiting.length) flushAwaiting(false);
   };
   const wrappedScrollEmit: scrollCallback = (p) =>
     wrappedEmit({
@@ -401,6 +438,7 @@ function record<T = eventWithTime>(
   const mutationStormManager = new MutationStormManager(
     mutationStorm,
     sliceMutations ? sliceMutations.budgetMs ?? 30 : null,
+    sliceMutations ? sliceMutations.afterFrameMinNodes ?? null : null,
   );
 
   canvasManager = new CanvasManager({
@@ -1001,8 +1039,12 @@ function record<T = eventWithTime>(
       wrappedEmit(r, isCheckout);
     }
   };
-  mutationStormManager.bind(takeFullSnapshot, (doc) =>
-    iframeManager.isDocBlocked(doc),
+  mutationStormManager.bind(
+    takeFullSnapshot,
+    (doc) => iframeManager.isDocBlocked(doc),
+    (n) => {
+      for (const buf of mutationBuffers) if (buf.holdsAdded(n)) return buf;
+    },
   );
 
   try {
@@ -1036,6 +1078,7 @@ function record<T = eventWithTime>(
                 positions,
               },
             }),
+          awaitIds,
           mouseInteractionCb: (d) =>
             emit({
               type: EventType.IncrementalSnapshot,
@@ -1249,6 +1292,8 @@ function record<T = eventWithTime>(
         }
       });
       iframeObservers.clear();
+      // the observers emitted what they held: interactions still waiting go now
+      if (awaiting.length) flushAwaiting(true);
       stopped = true;
       iframeManager.destroy();
       processedNodeManager.destroy();

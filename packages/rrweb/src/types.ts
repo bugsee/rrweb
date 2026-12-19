@@ -90,8 +90,15 @@ export type recordOptions<T> = {
    * mutation events, each complete (a node's parent and next sibling always come in the same or an earlier event) and
    * masked and blocked as the page is at its own emission. Changes made in between join the pending part. When
    * recording stops, what is pending is emitted at once. `budgetMs: 0` yields every 64 nodes. Off when absent.
+   *
+   * Bugsee (P15) `afterFrameMinNodes`: a batch that adds or moves at least this many nodes is serialized after the
+   * next frame (or 100 ms, when no frame comes), not in the task that made it: the page wrote the DOM there, so the
+   * first layout read of the serializer (a blocked element's size) forces the layout the browser would do anyway in
+   * its next frame. Batches of later observer callbacks before then join it, so several batches in one frame cost one
+   * layout instead of one each. Events are emitted up to a frame later, re-masked like any batch held across tasks.
+   * Off when absent.
    */
-  sliceMutations?: { budgetMs?: number };
+  sliceMutations?: { budgetMs?: number; afterFrameMinNodes?: number };
   blockClass?: blockClass;
   blockSelector?: string;
   unblockSelector?: string | null;
@@ -186,6 +193,11 @@ export type observerParam = {
   mutationStormManager: MutationStormManager;
   /** Scroll targets of this recording, so snapshots read offsets only where they can be non-zero (see ScrollTracker). */
   scrollTracker?: ScrollTracker;
+  /**
+   * Bugsee: an interaction on nodes a pending mutation batch has not sent yet (no id) is held until it is, and every
+   * interaction after it too, in order. Returns false when `emit` is not held (call it now).
+   */
+  awaitIds?: (nodes: Node[], emit: () => void) => boolean;
   ignoreCSSAttributes: Set<string>;
   plugins: Array<{
     observer: (

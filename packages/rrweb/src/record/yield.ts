@@ -16,6 +16,27 @@ export function yieldToPage(fn: () => void) {
   yieldByMessage(fn);
 }
 
+/**
+ * P15: run `fn` in a task after the next frame was rendered (the browser did the layout the page owed it), or after
+ * 100 ms when no frame comes; a hidden page renders no frames, so it only yields.
+ */
+export function afterFrame(fn: () => void) {
+  if (
+    typeof requestAnimationFrame !== 'function' ||
+    (typeof document !== 'undefined' && document.hidden)
+  )
+    return yieldToPage(fn);
+  let done = false;
+  const go = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    yieldToPage(fn);
+  };
+  const timer = setTimeout(go, 100);
+  requestAnimationFrame(go);
+}
+
 function yieldByMessage(fn: () => void) {
   if (typeof MessageChannel !== 'undefined') {
     const channel = new MessageChannel();

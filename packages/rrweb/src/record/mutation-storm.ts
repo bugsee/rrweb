@@ -1,4 +1,5 @@
 import type { MutationStormOptions } from '../types';
+import type MutationBuffer from './mutation';
 
 /**
  * Bugsee (P9): bounds what a mutation storm costs the page. One per recording, shared by every mutation buffer
@@ -24,14 +25,23 @@ export class MutationStormManager {
   private lastStormSnapshotAt = -Infinity;
   private takeFullSnapshot: ((isCheckout?: boolean) => void) | null = null;
   private isDocBlocked: (doc: Document) => boolean = () => false;
+  /** The buffer that holds `n` as added or moved and has not sent it yet, if any (wired by `bind`). */
+  public holderOf: (n: Node) => MutationBuffer | undefined = () => undefined;
   /** P12: the main-thread time one mutation emit may take before it emits what it has and yields (null: no limit). */
   public readonly emitBudgetMs: number | null;
+  /** P15: a sliced batch adding or moving at least this many nodes is serialized after the next frame (Infinity: off). */
+  public readonly afterFrameMinNodes: number;
 
   constructor(
     options: MutationStormOptions | undefined,
     emitBudgetMs: number | null = null,
+    afterFrameMinNodes: number | null = null,
   ) {
     this.emitBudgetMs = emitBudgetMs;
+    this.afterFrameMinNodes =
+      emitBudgetMs !== null && afterFrameMinNodes !== null
+        ? Math.max(1, afterFrameMinNodes)
+        : Infinity;
     const snapshot = options ? options.snapshot ?? {} : false;
     const coalesce = options ? options.coalesce ?? {} : false;
     this.snapshotEnabled = snapshot !== false;
@@ -52,9 +62,11 @@ export class MutationStormManager {
   public bind(
     takeFullSnapshot: (isCheckout?: boolean) => void,
     isDocBlocked: (doc: Document) => boolean,
+    holderOf?: (n: Node) => MutationBuffer | undefined,
   ) {
     this.takeFullSnapshot = takeFullSnapshot;
     this.isDocBlocked = isDocBlocked;
+    if (holderOf) this.holderOf = holderOf;
   }
 
   public get coalesces(): boolean {
