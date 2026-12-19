@@ -15,5 +15,11 @@ export default {
      * causing tests to hang indefinitely
      */
     pool: 'forks',
+    /**
+     * The fuzz and property tests take 1-5 s locally; CI runners are several times slower, and vitest 5 runs more
+     * files at once, so some of them crossed the 5 s default (sliced-mutations, mask-cache). A test that hangs still
+     * fails, just later.
+     */
+    testTimeout: 30_000,
   },
 };
