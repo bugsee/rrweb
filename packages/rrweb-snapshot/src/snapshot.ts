@@ -1459,6 +1459,110 @@ export function hasNonLocalSelectors(
 }
 
 /**
+ * Bugsee (P16): what the block and mask rules can read of an element. A change to anything else of it (an attribute
+ * no rule names, a class token no rule names) cannot change any block or mask decision, for it or for anything below
+ * it, whatever the combinators. `all` when that cannot be told: a CSS escape, an attribute with a namespace, or a
+ * pseudo-class other than `:not`, `:is` and `:where`. `combinators`: a selector relates an element to its ancestors.
+ */
+export type RuleReferences = {
+  all: boolean;
+  combinators: boolean;
+  attributes: Set<string>;
+  classes: Set<string>;
+  classPatterns: RegExp[];
+  ids: boolean;
+};
+
+const IDENT = /^[-\w\u00a0-\uffff]+/;
+
+export function ruleReferences(
+  selectors: Array<string | null | undefined>,
+  classRules: Array<string | RegExp | null | undefined>,
+): RuleReferences {
+  const refs: RuleReferences = {
+    all: false,
+    combinators: false,
+    attributes: new Set(),
+    classes: new Set(),
+    classPatterns: [],
+    ids: false,
+  };
+  for (const rule of classRules) {
+    if (typeof rule === 'string') {
+      if (rule) refs.classes.add(rule);
+    } else if (rule) refs.classPatterns.push(rule);
+  }
+  for (const s of selectors) {
+    if (!s) continue;
+    if (s.includes('\\')) {
+      refs.all = true;
+      continue;
+    }
+    // attribute names, read from the raw selector (outside quotes)
+    let quote = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (quote) {
+        if (c === quote) quote = '';
+      } else if (c === '"' || c === "'") quote = c;
+      else if (c === '[') {
+        const rest = s.slice(i + 1).replace(/^\s+/, '');
+        const name = IDENT.exec(rest)?.[0];
+        if (!name || /^\s*\|(?!=)/.test(rest.slice(name.length)))
+          refs.all = true; // `[*|a]`, `[ns|a]`, or unreadable
+        else refs.attributes.add(name.toLowerCase());
+      }
+    }
+    const syntax = selectorSyntax(s);
+    for (const m of syntax.matchAll(/\.([-\w\u00a0-\uffff]+)/g))
+      refs.classes.add(m[1]);
+    if (syntax.includes('#')) refs.ids = true;
+    for (const p of syntax.match(/::?[-a-z]+/gi) ?? [])
+      if (!p.startsWith('::') && !/^:(?:not|is|where)$/i.test(p))
+        refs.all = true;
+    const compact = syntax
+      .replace(/\s*([(),])\s*/g, '$1')
+      .trim()
+      .replace(/\s*,\s*/g, ',');
+    if (/[\s>+~]/.test(compact)) refs.combinators = true;
+  }
+  return refs;
+}
+
+/** Bugsee (P16): whether the rules `refs` describes can read a change of attribute `name` from `from` to `to`. */
+export function ruleReadsChange(
+  refs: RuleReferences,
+  name: string,
+  from: unknown,
+  to: unknown,
+): boolean {
+  if (from === to) return false;
+  if (refs.all) return true;
+  const n = name.toLowerCase();
+  if (refs.attributes.has(n)) return true;
+  if (n === 'id') return refs.ids;
+  // the input masking rules read the type
+  if (n === 'type') return true;
+  if (n !== 'class') return false;
+  const tokens = (v: unknown) =>
+    // class tokens split at ASCII whitespace only (U+00A0 is part of a token)
+    new Set(
+      typeof v === 'string' ? v.split(/[\t\n\f\r ]+/).filter(Boolean) : [],
+    );
+  const a = tokens(from);
+  const b = tokens(to);
+  for (const t of Array.from(a).concat(Array.from(b))) {
+    if (a.has(t) && b.has(t)) continue;
+    if (refs.classes.has(t)) return true;
+    for (const re of refs.classPatterns) {
+      re.lastIndex = 0;
+      if (re.test(t)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * What a re-check may rewrite: the nodes serialized by the pass in question, with the object the snapshot holds for
  * each (`seen`); the elements already serialized as blocked placeholders (added to as it goes); and, if known, the
  * text nodes serialized masked (their redaction is kept; without it, a text whose serialized form differs from the

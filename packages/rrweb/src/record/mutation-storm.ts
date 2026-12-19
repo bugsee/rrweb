@@ -31,13 +31,23 @@ export class MutationStormManager {
   public readonly emitBudgetMs: number | null;
   /** P15: a sliced batch adding or moving at least this many nodes is serialized after the next frame (Infinity: off). */
   public readonly afterFrameMinNodes: number;
+  /** P16: moves within one parent are recorded as one add of the moved element (`record({ moveInPlace })`). */
+  public readonly movesInPlace: boolean;
+  /**
+   * P16: elements with a change to an attribute a block or mask rule reads since the last full snapshot: what was sent
+   * for them and their subtrees may differ from what they serialize to now, so none of them is kept in place. Shared by
+   * every buffer; a full snapshot serializes everything again (`lock` clears it).
+   */
+  public ruleTouched = new WeakSet<Node>();
 
   constructor(
     options: MutationStormOptions | undefined,
     emitBudgetMs: number | null = null,
     afterFrameMinNodes: number | null = null,
+    movesInPlace = false,
   ) {
     this.emitBudgetMs = emitBudgetMs;
+    this.movesInPlace = movesInPlace;
     this.afterFrameMinNodes =
       emitBudgetMs !== null && afterFrameMinNodes !== null
         ? Math.max(1, afterFrameMinNodes)
