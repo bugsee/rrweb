@@ -31,6 +31,7 @@ import rebuild, {
   rebuildIntoSandboxedIframe,
 } from './rebuild';
 export * from './types';
+export { ScrollTracker, type ScrollPass } from './scroll-tracker';
 // Legacy broad export kept for compatibility. New internal imports should
 // prefer snapshot-utils.ts / rebuild-utils.ts domain entrypoints.
 export * from './utils';

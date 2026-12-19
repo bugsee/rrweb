@@ -33,6 +33,7 @@ import {
   markCssSplits,
 } from './snapshot-utils';
 import dom from '@rrweb/utils';
+import type { ScrollPass } from './scroll-tracker';
 
 let _id = 1;
 const tagNameRegex = new RegExp('[^a-z0-9-_:]');
@@ -703,6 +704,8 @@ function serializeNode(
      * `newlyAddedElement: true` skips scrollTop and scrollLeft check
      */
     newlyAddedElement?: boolean;
+    /** Read scroll offsets only where they can be non-zero (see {@link ScrollTracker}). */
+    scrollPass?: ScrollPass;
     cssCaptured?: boolean;
   },
 ): serializedNode | false {
@@ -725,6 +728,7 @@ function serializeNode(
     keepIframeSrcFn,
     newlyAddedElement = false,
     cssCaptured = false,
+    scrollPass,
   } = options;
   // Only record root id when document object is not the base document
   const rootId = getRootId(doc, mirror);
@@ -766,6 +770,7 @@ function serializeNode(
         recordCanvas,
         keepIframeSrcFn,
         newlyAddedElement,
+        scrollPass,
         rootId,
       });
     case n.TEXT_NODE:
@@ -862,6 +867,8 @@ function serializeElementNode(
      * `newlyAddedElement: true` skips scrollTop and scrollLeft check
      */
     newlyAddedElement?: boolean;
+    /** Read scroll offsets only where they can be non-zero (see {@link ScrollTracker}). */
+    scrollPass?: ScrollPass;
     rootId: number | undefined;
   },
 ): serializedNode | false {
@@ -880,6 +887,7 @@ function serializeElementNode(
     recordCanvas,
     keepIframeSrcFn,
     newlyAddedElement = false,
+    scrollPass,
     rootId,
   } = options;
   const needBlock = _isBlockedElement(
@@ -1067,17 +1075,25 @@ function serializeElementNode(
     mediaAttributes.rr_mediaVolume = (n as HTMLMediaElement).volume;
   }
   // Scroll
-  if (!newlyAddedElement) {
-    // `scrollTop` and `scrollLeft` are expensive calls because they trigger reflow.
-    // Since `scrollTop` & `scrollLeft` are always 0 when an element is added to the DOM.
-    // And scrolls also get picked up by rrweb's ScrollObserver
-    // So we can safely skip the `scrollTop/Left` calls for newly added elements
-    if (n.scrollLeft) {
-      attributes.rr_scrollLeft = n.scrollLeft;
+  // `scrollTop` and `scrollLeft` are expensive calls because they trigger reflow.
+  // Since `scrollTop` & `scrollLeft` are always 0 when an element is added to the DOM.
+  // And scrolls also get picked up by rrweb's ScrollObserver
+  // So we can safely skip the `scrollTop/Left` calls for newly added elements.
+  // With a tracker, only elements that can be scrolled are read, newly added ones included: one that scrolled
+  // before it was serialized (a sliced emit) has no id for its scroll event, so its offset is read here.
+  if (
+    scrollPass
+      ? scrollPass.tracker.mustRead(n, scrollPass, newlyAddedElement)
+      : !newlyAddedElement
+  ) {
+    const { scrollLeft, scrollTop } = n;
+    if (scrollLeft) {
+      attributes.rr_scrollLeft = scrollLeft;
     }
-    if (n.scrollTop) {
-      attributes.rr_scrollTop = n.scrollTop;
+    if (scrollTop) {
+      attributes.rr_scrollTop = scrollTop;
     }
+    if (scrollPass && (scrollLeft || scrollTop)) scrollPass.tracker.found(n);
   }
   // block element
   if (needBlock) {
@@ -1829,6 +1845,8 @@ export function serializeNodeWithId(
     maskCache?: MaskCache;
     /** A time-sliced pass (see {@link SerializeSlice}): children left when its budget runs out become continuations. */
     slice?: SerializeSlice;
+    /** Read scroll offsets only where they can be non-zero (see {@link ScrollTracker}). */
+    scrollPass?: ScrollPass;
   },
 ): serializedNodeWithId | null {
   const {
@@ -1863,6 +1881,7 @@ export function serializeNodeWithId(
     cssCaptured = false,
     maskCache,
     slice,
+    scrollPass,
   } = options;
   let { preserveWhiteSpace = true } = options;
 
@@ -1900,6 +1919,7 @@ export function serializeNodeWithId(
     keepIframeSrcFn,
     newlyAddedElement,
     cssCaptured,
+    scrollPass,
   });
   if (!_serializedNode) {
     // TODO: dev only
@@ -2016,6 +2036,7 @@ export function serializeNodeWithId(
       cssCaptured: false,
       maskCache,
       slice,
+      scrollPass,
     };
 
     if (
@@ -2037,7 +2058,11 @@ export function serializeNodeWithId(
 
     if (isElement(n) && dom.shadowRoot(n)) {
       if (slice) slice.shadowRoots.add(dom.shadowRoot(n) as ShadowRoot);
-      serializeChildList(n, serializedNode, true, bypassOptions);
+      // the tracker does not cover shadow roots (see ScrollTracker): read their elements as without one
+      serializeChildList(n, serializedNode, true, {
+        ...bypassOptions,
+        scrollPass: undefined,
+      });
     }
   }
 
@@ -2097,8 +2122,9 @@ export function serializeNodeWithId(
             onStylesheetLoad,
             stylesheetLoadTimeout,
             keepIframeSrcFn,
-            // a later task than the pass that scheduled it: its own cache
+            // a later task than the pass that scheduled it: its own cache and scroll pass
             maskCache: createMaskCache(),
+            scrollPass: scrollPass?.tracker.pass(),
           });
 
           if (serializedIframeNode) {
@@ -2156,8 +2182,9 @@ export function serializeNodeWithId(
             onStylesheetLoad,
             stylesheetLoadTimeout,
             keepIframeSrcFn,
-            // a later task than the pass that scheduled it: its own cache
+            // a later task than the pass that scheduled it: its own cache and scroll pass
             maskCache: createMaskCache(),
+            scrollPass: scrollPass?.tracker.pass(),
           });
 
           if (serializedLinkNode) {
@@ -2212,6 +2239,8 @@ function snapshot(
     keepIframeSrcFn?: KeepIframeSrcFn;
     /** Time-slice the pass (see {@link SerializeSlice}): the result is complete once `resumeSerializeSlice` says so. */
     slice?: SerializeSlice;
+    /** Read scroll offsets only where they can be non-zero (see {@link ScrollTracker}). */
+    scrollPass?: ScrollPass;
   },
 ): serializedNodeWithId | null {
   const {
@@ -2242,6 +2271,7 @@ function snapshot(
     stylesheetLoadTimeout,
     keepIframeSrcFn = () => false,
     slice,
+    scrollPass,
   } = options || {};
   const maskInputOptions: MaskInputOptions =
     maskAllInputs === true
@@ -2303,6 +2333,7 @@ function snapshot(
     newlyAddedElement: false,
     maskCache: createMaskCache(),
     slice,
+    scrollPass,
   });
 }
 
