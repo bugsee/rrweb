@@ -44,6 +44,9 @@ import { callbackWrapper } from './error-handler';
 import { yieldToPage, afterFrame } from './yield';
 
 /** P16: a removal that may be half of a move within the parent, and whether `removes` still holds its entry. */
+/** P16: elements whose browser state a detach resets: a frame reloads its document, media pauses. */
+const DETACH_RESETS = 'iframe,frame,object,embed,video,audio';
+
 type InPlaceMove = {
   /** where it is added: the parent it left, or another one (no rule then relates an element to its ancestors) */
   parent: Node;
@@ -1440,6 +1443,13 @@ export default class MutationBuffer {
           this.unblockSelector,
           true,
         )
+      )
+        ok = false;
+      // what a detach resets in the browser (a frame reloads, media pauses) is re-sent only by an ordinary move
+      if (
+        ok &&
+        ((n as Element).matches(DETACH_RESETS) ||
+          (n as Element).querySelector(DETACH_RESETS) !== null)
       )
         ok = false;
       if (ok) {

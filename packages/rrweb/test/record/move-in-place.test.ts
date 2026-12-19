@@ -310,6 +310,28 @@ describe('moves within one parent (P16)', () => {
     expect(JSON.stringify(muts())).not.toContain('deep 3');
   });
 
+  it('records an ordinary move of an element holding a frame or media (a detach reloads or pauses them)', async () => {
+    for (const html of [
+      '<video src="data:video/mp4;base64,AAAA"></video>',
+      '<audio></audio>',
+      '<iframe></iframe>',
+      '<object></object>',
+    ]) {
+      stop?.();
+      page(10);
+      $('i3').querySelector('i')!.insertAdjacentHTML('beforeend', html);
+      start();
+      await settle();
+      $('a').insertBefore($('i3'), $('a').firstChild);
+      await settle();
+      // (an iframe's own load adds mutation events of its own)
+      expect([html, muts().flatMap((m) => m.removes).length]).toEqual([
+        html,
+        1,
+      ]);
+    }
+  });
+
   it('records what it records without the option under a state selector', () =>
     asWithout(
       () => {

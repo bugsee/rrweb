@@ -112,7 +112,8 @@ export type recordOptions<T> = {
    * `maskTextFn` or `maskInputFn`, an element whose attributes changed at all or that moved to another parent; a move
    * to another parent when a selector relates elements to their ancestors (a combinator), or the two parents differ in
    * what they mask, block or unmask; a move whose parent moved, was added or is blocked; inside a shadow root;
-   * `<style>`, `<link>`, `<iframe>`; under selectors that depend on position, on other elements or on state; while a
+   * `<style>`, `<link>`; an element that is or holds a frame, `<object>`, `<embed>` or media (a detach reloads or
+   * pauses them); under selectors that depend on position, on other elements or on state; while a
    * snapshot pass holds the buffer or a batch is emitted in parts. Off when absent.
    */
   moveInPlace?: boolean;
