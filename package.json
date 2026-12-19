@@ -31,7 +31,7 @@
     "@typescript-eslint/eslint-plugin": "^5.62.0",
     "@typescript-eslint/parser": "^5.62.0",
     "browserslist": "^4.28.7",
-    "concurrently": "^7.1.0",
+    "concurrently": "^9.2.5",
     "cross-env": "^7.0.3",
     "esbuild": "^0.28.2",
     "esbuild-plugin-umd-wrapper": "^2.0.0",
@@ -40,8 +40,9 @@
     "eslint-plugin-jest": "^27.6.0",
     "eslint-plugin-tsdoc": "^0.2.17",
     "happy-dom": "^21.0.4",
-    "markdownlint": "^0.25.1",
-    "markdownlint-cli": "^0.31.1",
+    "jsdom": "^16.7.0",
+    "markdownlint": "^0.42.2",
+    "markdownlint-cli": "^0.50.1",
     "mri": "^1.2.0",
     "pkg-pr-new": "0.0.88",
     "prettier": "2.8.4",
@@ -70,7 +71,13 @@
   },
   "resolutions": {
     "**/cssom": "https://registry.npmjs.org/rrweb-cssom/-/rrweb-cssom-0.6.0.tgz",
-    "**/@types/dom-webcodecs": "0.1.5"
+    "**/@types/dom-webcodecs": "0.1.5",
+    "**/@microsoft/api-extractor/semver": "^7.8.6",
+    "**/@rushstack/node-core-library/semver": "^7.8.6",
+    "**/@microsoft/api-extractor/lodash": "^4.18.1",
+    "**/@microsoft/api-extractor/minimatch": "~3.1.5",
+    "**/web-ext-run/tmp": "^0.2.6",
+    "**/fx-runner/shell-quote": "^1.9.0"
   },
   "browserslist": [
     "defaults",
