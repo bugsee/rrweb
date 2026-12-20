@@ -464,6 +464,19 @@ describe('P18: options outside the masked-select rule', () => {
     expect(all).toContain('"selected"');
   });
 
+  it('masks a changed option value like the snapshot does: by its select', async () => {
+    document.body.innerHTML = `
+      <select id="s" class="pub"><option id="a" value="a">A</option></select>
+      <select id="t"><option id="b" value="b">B</option></select>`;
+    start({ maskAllInputs: true, unmaskInputSelector: '.pub' });
+    await tick();
+    $('a').setAttribute('value', 'OPENCHANGED');
+    $('b').setAttribute('value', 'SECRETCHANGED');
+    await tick();
+    expect(everything()).toContain('OPENCHANGED');
+    expectNoSecret('SECRETCHANGED');
+  });
+
   it('does not count the select itself as its region (a mask selector meant for option text)', async () => {
     document.body.innerHTML =
       '<select id="s"><option value="a">A</option><option value="b" selected>B</option></select>';

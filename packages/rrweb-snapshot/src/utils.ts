@@ -325,7 +325,10 @@ export function shouldMaskInput({
   );
 }
 
-/** What a masked `<select>` value (and an option's value) is recorded as, whatever its length. */
+/**
+ * What a masked `<select>` value (and an option's value) is recorded as, whatever its length. `maskInputFn` is not
+ * consulted for them: a function's result may carry the length of the choice (`**` is "no" among yes/no).
+ */
 export const MASKED_CHOICE = '***';
 
 export function maskInputValue({

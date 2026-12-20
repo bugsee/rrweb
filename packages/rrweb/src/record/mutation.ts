@@ -6,6 +6,7 @@ import {
   isShadowRoot,
   needMaskingText,
   needMaskingRegion,
+  MASKED_CHOICE,
   shouldMaskOptionSelection,
   resolveInputValue,
   isNativeShadowDom,
@@ -655,6 +656,8 @@ export default class MutationBuffer {
         ) {
           // as when captured: the input rules, then the attribute rule (`maskAttributeFn` sees the value too)
           const mask = (v: string) => {
+            if (tagName === 'option')
+              return this.masksSelection(el) ? MASKED_CHOICE : v;
             const resolved = resolveInputValue({
               element: el,
               type: getInputType(el),
@@ -1706,7 +1709,10 @@ export default class MutationBuffer {
         let value = (m.target as HTMLElement).getAttribute(attributeName);
         const rawValue = value;
 
-        if (attributeName === 'value') {
+        if (attributeName === 'value' && tagNameLower === 'option') {
+          // an option's value follows its select, as in the snapshot (one rule: `shouldMaskOptionSelection`)
+          if (value && this.masksSelection(target)) value = MASKED_CHOICE;
+        } else if (attributeName === 'value') {
           const type = getInputType(target);
 
           value = resolveInputValue({
