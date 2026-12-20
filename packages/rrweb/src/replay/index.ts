@@ -426,7 +426,7 @@ export class Replayer {
           return;
         }
         this.firstFullSnapshot = firstFullsnapshot;
-        this.rebuildFullSnapshot(
+        this.rebuildFullSnapshotSafe(
           firstFullsnapshot as fullSnapshotEvent & { timestamp: number },
         );
         this.iframe.contentWindow?.scrollTo(
@@ -847,7 +847,7 @@ export class Replayer {
           }
           this.mediaManager.reset();
           this.styleSheetMap.clear();
-          this.rebuildFullSnapshot(event, isSync);
+          this.rebuildFullSnapshotSafe(event, isSync);
           this.iframe.contentWindow?.scrollTo(event.data.initialOffset);
         };
         break;
@@ -913,6 +913,22 @@ export class Replayer {
     return wrappedCastFn;
   };
 
+  /**
+   * A snapshot that cannot be rebuilt must not take the timer (or a seek)
+   * down with it: the page stays as far as it was built and later events are
+   * still applied (each one on its own, see `Timer.rafCheck`).
+   */
+  private rebuildFullSnapshotSafe(
+    event: fullSnapshotEvent & { timestamp: number },
+    isSync = false,
+  ) {
+    try {
+      this.rebuildFullSnapshot(event, isSync);
+    } catch (error) {
+      this.warn('Failed to rebuild the full snapshot', error);
+    }
+  }
+
   private rebuildFullSnapshot(
     event: fullSnapshotEvent & { timestamp: number },
     isSync = false,
@@ -977,12 +993,13 @@ export class Replayer {
       );
     }
     const { documentElement, head } = this.iframe.contentDocument;
-    this.insertStyleRules(documentElement, head);
+    // a snapshot may have no <html> element
+    if (documentElement) this.insertStyleRules(documentElement, head);
     collectedDialogs.forEach((d) => applyDialogToTopLevel(d));
     if (!this.service.state.matches('playing')) {
       this.iframe.contentDocument
         .getElementsByTagName('html')[0]
-        .classList.add('rrweb-paused');
+        ?.classList.add('rrweb-paused');
     }
     this.emitter.emit(ReplayerEvents.FullsnapshotRebuilded, event);
     if (!isSync) {
@@ -1673,6 +1690,14 @@ export class Replayer {
         );
         return;
       }
+      if (mutation.node.type === NodeType.Document) {
+        // a document can only be the child of an iframe; building it here
+        // would close()/open() and wipe the replayed document
+        return this.warn(
+          'a document node was added under a parent that is not an iframe',
+          mutation,
+        );
+      }
       const afterAppend = (node: Node | RRNode, id: number) => {
         // Skip the plugin onBuild callback for virtual dom
         if (this.usingVirtualDom) return;
@@ -1901,6 +1926,14 @@ export class Replayer {
           return;
         }
         return this.warnNodeNotFound(d, mutation.id);
+      }
+      if (target.nodeType !== 1 /* Node.ELEMENT_NODE */) {
+        // text, comment, ...: no attributes (removeAttribute would throw and
+        // abort the rest of this mutation)
+        return this.warn(
+          'attributes mutation targets a node that is not an element',
+          target,
+        );
       }
       for (const attributeName in mutation.attributes) {
         if (typeof attributeName === 'string') {

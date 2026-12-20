@@ -70,7 +70,14 @@ export class Timer {
 
       if (this.timeOffset >= action.delay) {
         this.actions.shift();
-        action.doAction();
+        try {
+          action.doAction();
+        } catch (error) {
+          // One throwing event must not stop the frame loop: the remaining
+          // actions still have to run and the next frame must be scheduled.
+          // eslint-disable-next-line no-console
+          console.warn('[replayer] an event failed to replay', error);
+        }
       } else {
         break;
       }

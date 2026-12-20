@@ -94,7 +94,10 @@ const REBUILD_TARGET_ERROR =
 const SANDBOXED_IFRAME_ROOT_ERROR =
   'rrweb-snapshot.createSandboxedIframe() requires root to be connected to a document before creating a sandboxed iframe.';
 
-const sandboxedRebuildDocuments = new WeakSet<Document>();
+// Track the iframe ELEMENT, not its document: the browser may replace the
+// iframe's initial about:blank document (Firefox ESR after insertion, every
+// browser when the iframe is re-attached), and the element stays the same.
+const sandboxedRebuildIframes = new WeakSet<HTMLIFrameElement>();
 
 /**
  * Options used to rebuild a serialized snapshot into a live document.
@@ -180,9 +183,11 @@ function assertRebuildTargetAllowed(options: RebuildOptions): void {
     return;
   }
 
+  const frameElement = win.frameElement;
   if (
-    sandboxedRebuildDocuments.has(options.doc) &&
-    isSupportedSandboxedIframe(win.frameElement)
+    frameElement &&
+    sandboxedRebuildIframes.has(frameElement as HTMLIFrameElement) &&
+    isSupportedSandboxedIframe(frameElement)
   ) {
     return;
   }
@@ -339,12 +344,23 @@ function buildNode(
           doc.defaultView?.customElements &&
           // If the custom element hasn't been defined yet
           !doc.defaultView.customElements.get(n.tagName)
-        )
-          doc.defaultView.customElements.define(
-            n.tagName,
-            class extends doc.defaultView.HTMLElement {},
-          );
-        node = doc.createElement(tagName);
+        ) {
+          try {
+            doc.defaultView.customElements.define(
+              n.tagName,
+              class extends doc.defaultView.HTMLElement {},
+            );
+          } catch (e) {
+            // invalid custom element name (e.g. Electron's <webview>): the
+            // element is still built, just not as a defined custom element
+          }
+        }
+        try {
+          node = doc.createElement(tagName);
+        } catch (e) {
+          // not a valid element name at all
+          node = doc.createElement('div');
+        }
       }
       /**
        * Attribute names start with `rr_` are internal attributes added by rrweb.
@@ -556,7 +572,8 @@ function buildNode(
       }
       return doc.createTextNode(n.textContent);
     case NodeType.CDATA:
-      return doc.createCDATASection(n.textContent);
+      // createCDATASection throws NotSupportedError in HTML documents
+      return doc.createTextNode(n.textContent);
     case NodeType.Comment:
       return doc.createComment(n.textContent);
     default:
@@ -613,6 +630,9 @@ export function buildNodeWithSN(
     // close before open to make sure document was closed
     doc.close();
     doc.open();
+    // open() may have been skipped (e.g. after a parser abort), leaving the
+    // previous rebuild in place; appending a second root would then throw
+    while (doc.firstChild) doc.removeChild(doc.firstChild);
     if (
       n.compatMode === 'BackCompat' &&
       n.childNodes &&
@@ -799,7 +819,7 @@ export function createSandboxedIframe(
     throw new Error(SANDBOXED_IFRAME_ROOT_ERROR);
   }
 
-  sandboxedRebuildDocuments.add(doc);
+  sandboxedRebuildIframes.add(iframe);
 
   return iframe;
 }
