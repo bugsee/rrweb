@@ -602,11 +602,17 @@ function record<T = eventWithTime>(
     // even start a nested checkout, with `checkoutEveryNth`).
     settingUp = true;
     try {
-      if (!sliceSnapshot)
+      if (!sliceSnapshot) {
+        // P29: the snapshot is of the live page, so it covers everything pending: what the buffers hold (a coalesced or
+        // sliced batch) and the records the observers have not delivered yet (a change in the task of this checkout).
+        // Sent after it, either would name the parent a node had before, and the replay would build the node twice.
+        // Two rounds: a drain can hand an add over to another buffer, which the discard then drops too.
         mutationBuffers.forEach((buf) => {
           buf.lock();
-          buf.discardSlicedWork();
+          buf.drainRecords();
         });
+        mutationBuffers.forEach((buf) => buf.discardPending());
+      }
 
       // When we take a full snapshot, old tracked StyleSheets need to be removed.
       stylesheetManager.reset();
@@ -745,6 +751,8 @@ function record<T = eventWithTime>(
         return;
       }
       failedPasses = 0;
+      // P15: interactions that waited for the ids of a batch the snapshot covered have them now
+      if (awaiting.length) flushAwaiting(false);
       // a retry after a failed pass is paired with the Meta of the first attempt: the viewport may have changed since
       // (its resizes were dropped with the rest while there was no baseline)
       const width = getWindowWidth();

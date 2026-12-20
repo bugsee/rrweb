@@ -496,9 +496,19 @@ describe('moves within one parent (P16)', () => {
       },
     ],
     [' coalesced', { mutationStorm: { snapshot: false } }],
+    // P29: the defaults (no move in place), whose synchronous checkouts once repeated a node moved in their task
+    [' no move in place', { moveInPlace: false }],
+    [
+      ' coalesced, no move in place',
+      { moveInPlace: false, mutationStorm: { snapshot: false } },
+    ],
   ];
   for (const [name, extra] of variants)
-    for (let seed = 1; seed <= 200; seed++)
+    for (
+      let seed = 1;
+      seed <= (extra.moveInPlace === false ? 300 : 200);
+      seed++
+    )
       it(`fuzz: replays the live page, seed ${seed}${name}`, async () => {
         await scenario(seed, extra, false, true);
         expect(replay(events, true)).toBe(expectedFor(OPTS));
@@ -572,27 +582,54 @@ describe('moves in place: review of the SDK vendoring of P13-P16 (P17)', () => {
     expect(replay(events)).toBe(expectedFor(OPTS));
   });
 
-  // P29: a change made in the task that takes a checkout is not delivered to the observer yet. A sliced pass serialized
-  // the page as it is (the node already in its new parent) and then recorded the move after the FullSnapshot, a removal
-  // naming the old parent: the replayer only unmaps a node whose parent differs, and the add built it a second time.
-  // (The strict oracle replays that as the replayer does; the lenient one removed the node wherever it was.)
-  for (const [name, extra] of [
+  // P29: a change made in the task that takes a checkout is not delivered to the observer yet. The snapshot is of the
+  // page as it is (the node already under its new parent); recorded after it, the move was a removal naming the old
+  // parent, which the replayer only unmaps, and an add: the node twice. The strict oracle replays as the replayer does
+  // (the lenient one removed the node wherever it was). The move goes from a later list into an earlier one, so that it
+  // is the sliced pass's own first slice (`budgetMs: 0`: about `ul#a`) that serialized it before the record came.
+  const checkoutOpts: Array<[string, Record<string, unknown>]> = [
     ['sliced', { sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 } }],
-    ['synchronous', {}],
     [
       'sliced, no move in place',
       { sliceSnapshot: { budgetMs: 0 }, moveInPlace: false },
     ],
-  ] as Array<[string, Record<string, unknown>]>)
+    ['synchronous', {}],
+    ['synchronous, no move in place', { moveInPlace: false }],
+    [
+      'synchronous, coalesced, no move in place',
+      {
+        moveInPlace: false,
+        mutationStorm: { snapshot: false, coalesce: { nodesPerSecond: 0 } },
+      },
+    ],
+  ];
+  for (const [name, extra] of checkoutOpts)
     it(`a move made in the task of a checkout is not recorded again after it (${name})`, async () => {
       page(6);
       start({ ...extra });
       await settle();
-      // across parents, and within one
-      $('c').insertBefore($('i0'), $('i2001'));
-      $('a').appendChild($('i3'));
+      $('a').insertBefore($('i2001'), $('i1')); // from a later list into an earlier one
+      $('c').insertBefore($('i0'), $('i2002')); // and the other way
+      $('a').appendChild($('i3')); // within one parent
       record.takeFullSnapshot(true);
       await settle();
       expect(replay(events, true)).toBe(expectedFor(OPTS));
     });
+
+  // a coalesced batch held across a synchronous checkout (the snapshot covers it; sent after it, it repeated the node)
+  it('a coalesced batch held when a synchronous checkout is taken is covered by it', async () => {
+    page(6);
+    start({
+      moveInPlace: false,
+      mutationStorm: { snapshot: false, coalesce: { nodesPerSecond: 0 } },
+    });
+    await settle();
+    $('b').appendChild(document.createElement('hr'));
+    await flush();
+    $('c').insertBefore($('i0'), $('i2001'));
+    await Promise.resolve();
+    record.takeFullSnapshot(true);
+    await settle();
+    expect(replay(events, true)).toBe(expectedFor(OPTS));
+  });
 });
