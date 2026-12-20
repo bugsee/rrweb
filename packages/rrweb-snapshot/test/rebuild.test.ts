@@ -782,3 +782,78 @@ ul li.specified c.\\:hover img {
     );
   });
 });
+
+describe('script-bearing attributes stay inert in a rebuild (RP3)', () => {
+  const el = (
+    tagName: string,
+    attributes: Record<string, string>,
+    isSVG = false,
+  ) => ({
+    id: 2,
+    type: NodeType.Element as const,
+    tagName,
+    attributes,
+    childNodes: [],
+    ...(isSVG ? { isSVG } : {}),
+  });
+  const build = (n: ReturnType<typeof el>) =>
+    buildNodeWithSN(n, {
+      doc: document,
+      mirror: createMirror(),
+      skipChild: true,
+      cache: createCache(),
+    }) as Element;
+
+  it.each([
+    ['img', 'onerror', 'x()'],
+    ['div', 'ONCLICK', 'x()'],
+    ['div', 'onpointerdown', 'x()'],
+    ['iframe', 'srcdoc', '<script>x()</script>'],
+    ['a', 'href', 'javascript:x()'],
+    ['a', 'href', ' \n\tJaVa\tScRiPt:x()'],
+    ['iframe', 'src', 'javascript:x()'],
+    ['form', 'action', 'javascript:x()'],
+    ['button', 'formaction', 'javascript:x()'],
+    ['object', 'data', 'javascript:x()'],
+    ['embed', 'src', 'javascript:x()'],
+    ['iframe', 'src', 'data:text/html,<script>x()</script>'],
+    ['object', 'data', 'data:image/svg+xml,<svg onload=x()>'],
+    ['iframe', 'src', 'data:application/rss+xml,<x/>'],
+    ['iframe', 'src', 'data:,hello'],
+  ])('%s %s=%j is set under another name', (tag, name, value) => {
+    const node = build(el(tag, { [name]: value }));
+    // a link keeps a harmless href, so it is still a link
+    if (tag === 'a') expect(node.getAttribute('href')).toBe('#');
+    else expect(node.hasAttribute(name)).toBe(false);
+    expect(node.getAttribute('_' + name)).toBe(value);
+  });
+
+  it('keeps ordinary attributes and URLs', () => {
+    const node = build(
+      el('a', { href: 'https://example.com/?q=javascript:', title: 'x' }),
+    );
+    expect(node.getAttribute('href')).toBe(
+      'https://example.com/?q=javascript:',
+    );
+    const frame = build(el('iframe', { src: 'data:image/png;base64,AAAA' }));
+    expect(frame.getAttribute('src')).toBe('data:image/png;base64,AAAA');
+    const img = build(el('img', { src: 'data:text/html,hi' }));
+    expect(img.getAttribute('src')).toBe('data:text/html,hi');
+  });
+
+  it('keeps an SVG animation from setting a handler or a link', () => {
+    for (const tag of ['set', 'animate']) {
+      for (const target of ['onmouseover', 'href', 'xlink:href']) {
+        const node = build(el(tag, { attributeName: target }, true));
+        expect(node.hasAttribute('attributeName')).toBe(false);
+      }
+    }
+    const ok = build(el('set', { attributeName: 'fill' }, true));
+    expect(ok.getAttribute('attributeName')).toBe('fill');
+  });
+
+  it('a recorded script element is not a script', () => {
+    const node = build(el('script', { src: 'data:text/javascript,x()' }));
+    expect(node.localName).toBe('noscript');
+  });
+});

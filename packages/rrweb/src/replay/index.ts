@@ -2,6 +2,8 @@ import {
   rebuild,
   adaptCssForReplay,
   buildNodeWithSN,
+  setSafeAttribute,
+  removeSafeAttribute,
   type BuildCache,
   createCache,
   createSandboxedIframe,
@@ -113,6 +115,32 @@ function indicatesTouchDevice(e: eventWithTime) {
       (e.data.source == IncrementalSource.MouseInteraction &&
         e.data.type == MouseInteractions.TouchStart))
   );
+}
+
+/**
+ * Whether the viewer could type in the field, where browsers offer autofill.
+ * The prototype's method is used, as a control named matches hides a form's.
+ */
+const isEditable = (el: Element) =>
+  Element.prototype.matches.call(el, 'input:read-write, textarea:read-write');
+
+/**
+ * With its accessibility support on, which any assistive tech or app using
+ * accessibility APIs turns on, Chrome treats focus as a click and offers the
+ * viewer's saved addresses, even on autocomplete="off" fields. It offers
+ * nothing on a read-only field, so the field is read-only during the call,
+ * unless a recorded style hides read-only fields, which then refuse focus.
+ */
+function focusWithoutAutofill(el: HTMLElement) {
+  const lock = isEditable(el);
+  if (lock) el.setAttribute('readonly', '');
+  if (lock && el.checkVisibility?.({ checkVisibilityCSS: true }) === false)
+    el.removeAttribute('readonly');
+  try {
+    el.focus({ preventScroll: true });
+  } finally {
+    if (lock) el.removeAttribute('readonly');
+  }
 }
 
 export class Replayer {
@@ -740,6 +768,51 @@ export class Replayer {
   }
 
   /**
+   * Unless the viewer may interact, keys that would edit a recorded field or
+   * open the browser's autofill do nothing. Navigation, shortcuts and fields
+   * the host added keep working.
+   */
+  private blockViewerEdits = (event: Event) => {
+    const target = event.composedPath()[0] as HTMLElement;
+    if (
+      this.iframe.style.pointerEvents !== 'none' ||
+      !event.isTrusted ||
+      this.mirror.getId(target) <= 0 ||
+      !isEditable(target)
+    )
+      return;
+    if (event.type !== 'keydown') {
+      // beforeinput (typing, IME, undo, paste, drop), paste, cut, drop
+      event.preventDefault();
+      return;
+    }
+    const { key, ctrlKey, metaKey } = event as KeyboardEvent;
+    if (
+      !ctrlKey &&
+      !metaKey &&
+      (/^(.|Backspace|Delete|Enter)$/u.test(key) ||
+        (target.tagName === 'INPUT' && /^Arrow(Up|Down)$/.test(key)))
+    )
+      event.preventDefault();
+  };
+
+  /** Adds the viewer-edit guard to a replay document (not a virtual one). */
+  private guardViewerEdits(doc: Document) {
+    // The replay window's own method is used, as a recorded form named
+    // addEventListener hides the document's and the host page may have patched
+    // its own.
+    const { EventTarget } = doc.defaultView as typeof window;
+    for (const type of ['keydown', 'beforeinput', 'paste', 'cut', 'drop']) {
+      EventTarget.prototype.addEventListener.call(
+        doc,
+        type,
+        this.blockViewerEdits,
+        true,
+      );
+    }
+  }
+
+  /**
    * Empties the replayer's cache and reclaims memory.
    * The replayer will use this cache to speed up the playback.
    */
@@ -1029,6 +1102,8 @@ export class Replayer {
     const { documentElement, head } = this.iframe.contentDocument;
     // a snapshot may have no <html> element
     if (documentElement) this.insertStyleRules(documentElement, head);
+    // Rebuilding removes listeners.
+    this.guardViewerEdits(this.iframe.contentDocument);
     collectedDialogs.forEach((d) => applyDialogToTopLevel(d));
     if (!this.service.state.matches('playing')) {
       this.iframe.contentDocument
@@ -1133,6 +1208,9 @@ export class Replayer {
       cache: this.cache,
     });
     afterAppend(iframeEl.contentDocument! as Document, mutation.node.id);
+    if (!this.usingVirtualDom) {
+      this.guardViewerEdits(iframeEl.contentDocument as Document);
+    }
 
     for (const { mutationInQueue, builtNode } of collectedIframes) {
       this.attachDocumentToIframe(mutationInQueue, builtNode);
@@ -1355,9 +1433,7 @@ export class Replayer {
             break;
           case MouseInteractions.Focus:
             if (triggerFocus && (target as HTMLElement).focus) {
-              (target as HTMLElement).focus({
-                preventScroll: true,
-              });
+              focusWithoutAutofill(target as HTMLElement);
             }
             break;
           case MouseInteractions.Click:
@@ -1980,7 +2056,11 @@ export class Replayer {
           }
           const value = mutation.attributes[attributeName];
           if (value === null) {
-            (target as Element | RRElement).removeAttribute(attributeName);
+            removeSafeAttribute(
+              target as Element,
+              target.nodeName.toLowerCase(),
+              attributeName,
+            );
             if (attributeName === 'open')
               removeDialogFromTopLevel(target, mutation);
           } else if (typeof value === 'string') {
@@ -2043,7 +2123,10 @@ export class Replayer {
                   textarea.appendChild(tn as TNode);
                 }
               } else {
-                (target as Element | RRElement).setAttribute(
+                // an event handler, srcdoc or javascript: URL is kept inert
+                setSafeAttribute(
+                  target as Element,
+                  target.nodeName.toLowerCase(),
                   attributeName,
                   value,
                 );
