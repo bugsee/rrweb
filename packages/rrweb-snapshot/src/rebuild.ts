@@ -55,6 +55,124 @@ const tagMap: tagMap = {
   lineargradient: 'linearGradient',
   radialgradient: 'radialGradient',
 };
+const FRAME_LIKE_TAGS = new Set(['iframe', 'frame', 'object', 'embed']);
+const URL_ATTRIBUTES = new Set([
+  'href',
+  'src',
+  'action',
+  'formaction',
+  'data',
+  'xlink:href',
+]);
+// A `data:` document can be any kind that runs scripts (html, xhtml, svg,
+// xml, `+xml` types such as rss: the list never ends), so as the source of a
+// frame, `<object>` or `<embed>` only these inert ones are kept.
+const INERT_DATA_URL =
+  /^data:\s*(?:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon)|text\/plain)\s*[;,]/i;
+// Elements whose `href` makes them links (`:any-link`, link styles).
+const LINK_TAGS = new Set(['a', 'area']);
+
+/**
+ * What name an attribute of a recorded element is set under in the replay.
+ *
+ * The replay frame is sandboxed without `allow-scripts`, which stops all of
+ * these, but a `Replayer` with `UNSAFE_replayCanvas` allows scripts in the
+ * frame, and any other host may rebuild into a frame of its own. So an
+ * attribute that would run script is set under `_` + its name instead: an event
+ * handler (`on*`, in any case), `srcdoc`, a `javascript:` URL (ASCII tabs and
+ * newlines and leading control characters and spaces are ignored by browsers)
+ * in `href`, `src`, `action`, `formaction`, `data` or `xlink:href`, any
+ * `data:` source of a frame, `<object>` or `<embed>` but raster images and
+ * plain text, and the `attributeName` of an SVG animation that
+ * names an event handler or a link.
+ */
+export function getSafeAttributeName(
+  tagName: string,
+  name: string,
+  value: unknown,
+): string {
+  const lower = name.toLowerCase();
+  if (
+    lower.length > 2 &&
+    lower.charCodeAt(0) === 111 &&
+    lower.charCodeAt(1) === 110
+  ) {
+    return '_' + name; // on*
+  }
+  if (typeof value !== 'string') return name;
+  if (lower === 'srcdoc') return '_' + name;
+  if (URL_ATTRIBUTES.has(lower)) {
+    // eslint-disable-next-line no-control-regex
+    const url = value.replace(/[\t\n\r]/g, '').replace(/^[\u0000-\u0020]+/, '');
+    if (/^javascript:/i.test(url)) return '_' + name;
+    if (
+      FRAME_LIKE_TAGS.has(tagName) &&
+      /^data:/i.test(url) &&
+      !INERT_DATA_URL.test(url)
+    ) {
+      return '_' + name;
+    }
+  } else if (
+    lower === 'attributename' &&
+    (tagName === 'set' || tagName === 'animate')
+  ) {
+    const target = value.trim().toLowerCase();
+    if (/^on./.test(target) || target === 'href' || target === 'xlink:href') {
+      return '_' + name;
+    }
+  }
+  return name;
+}
+
+/**
+ * Sets an attribute of a replayed element, inert (see `getSafeAttributeName`).
+ * A link whose `href` is renamed keeps `href="#"`, so it is still a link for
+ * styles and `:any-link`; the original is in `_href`. Whatever the attribute
+ * held before under its own name is removed.
+ */
+export function setSafeAttribute(
+  node: Element,
+  tagName: string,
+  name: string,
+  value: string,
+): void {
+  const safeName = getSafeAttributeName(tagName, name, value);
+  node.setAttribute(safeName, value);
+  if (safeName === name) {
+    removeInertTwin(node, tagName, name); // safe now: the inert copy is stale
+    return;
+  }
+  const lower = name.toLowerCase();
+  if (LINK_TAGS.has(tagName) && (lower === 'href' || lower === 'xlink:href')) {
+    node.setAttribute('href', '#');
+  } else {
+    node.removeAttribute(name);
+  }
+}
+
+// `_name` is an inert copy made here when its value is one that `name` would
+// not be set to as is. A recorded `_name` of the page itself (a safe value) is
+// never taken for one, whatever the replay's state: nothing is tracked.
+function removeInertTwin(node: Element, tagName: string, name: string) {
+  const held = node.getAttribute('_' + name);
+  if (held !== null && getSafeAttributeName(tagName, name, held) !== name) {
+    node.removeAttribute('_' + name);
+  }
+}
+
+/**
+ * Removes an attribute of a replayed element, and the inert copy that
+ * `setSafeAttribute` made of it (a recorded `_name` with a safe value stays).
+ */
+export function removeSafeAttribute(
+  node: Element,
+  tagName: string,
+  name: string,
+): void {
+  node.removeAttribute(name);
+  removeInertTwin(node, tagName, name);
+}
+
 function getTagName(n: elementNode): string {
   let tagName = tagMap[n.tagName] ? tagMap[n.tagName] : n.tagName;
   if (tagName === 'link' && n.attributes._cssText) {
@@ -421,21 +539,16 @@ function buildNode(
         }
 
         try {
-          if (n.isSVG && name === 'xlink:href') {
+          const lowerTag = tagName.toLowerCase();
+          if (getSafeAttributeName(lowerTag, name, value) !== name) {
+            // Not set as is: it would run script when the frame allows it.
+            setSafeAttribute(node, lowerTag, name, value.toString());
+          } else if (n.isSVG && name === 'xlink:href') {
             node.setAttributeNS(
               'http://www.w3.org/1999/xlink',
               name,
               value.toString(),
             );
-          } else if (
-            name === 'onload' ||
-            name === 'onclick' ||
-            name.substring(0, 7) === 'onmouse'
-          ) {
-            // Rename some of the more common atttributes from https://www.w3schools.com/tags/ref_eventattributes.asp
-            // as setting them triggers a console.error (which shows up despite the try/catch)
-            // Assumption: these attributes are not used to css
-            node.setAttribute('_' + name, value.toString());
           } else if (
             tagName === 'meta' &&
             n.attributes['http-equiv'] === 'Content-Security-Policy' &&

@@ -38,6 +38,9 @@ import rebuild, {
   createCache,
   createSandboxedIframe,
   rebuildIntoSandboxedIframe,
+  getSafeAttributeName,
+  setSafeAttribute,
+  removeSafeAttribute,
 } from './rebuild';
 export * from './types';
 export { ScrollTracker, type ScrollPass } from './scroll-tracker';
@@ -51,6 +54,9 @@ export {
   rebuild,
   createSandboxedIframe,
   rebuildIntoSandboxedIframe,
+  getSafeAttributeName,
+  setSafeAttribute,
+  removeSafeAttribute,
   buildNodeWithSN,
   fallbackTagNames,
   adaptCssForReplay,
