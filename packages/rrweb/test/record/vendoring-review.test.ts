@@ -224,6 +224,38 @@ describe('P24: a held textarea value is form state', () => {
     expect(all()).toContain('typed-plain');
     expect(all()).not.toContain('REDACTED');
   });
+
+  it('a select value a move in place syncs is form state too (held = immediate)', async () => {
+    const items = Array.from(
+      { length: 100 },
+      (_, i) =>
+        `<select id="in${i}"><option value="a">A</option><option value="b">B</option></select>`,
+    ).join('');
+    document.body.innerHTML = `<ul id="u">${items}</ul>`;
+    start({
+      sliceMutations: { budgetMs: 0 },
+      moveInPlace: true,
+      maskAttributeFn: privateValue,
+    });
+    await settle();
+    const input = document.getElementById('in3') as HTMLSelectElement;
+    const u = document.getElementById('u')!;
+    input.value = 'b';
+    document.body.insertAdjacentHTML('beforeend', `<div>${rows(300)}</div>`); // the batch is held
+    for (const li of Array.from(u.children).reverse()) u.appendChild(li);
+    await new Promise((resolve) => setTimeout(resolve, 0)); // the observer callback: the batch is captured, held
+    input.classList.add('private'); // the rule of emission time
+    await settle();
+    expect(
+      JSON.stringify(
+        events
+          .filter((e) => e.type === 3 && (e.data as any).source === 0)
+          .map((e) => (e.data as any).attributes),
+      ),
+    ).toContain('"value":"b"');
+    expect(all()).toContain('"value":"b"');
+    expect(all()).not.toContain('REDACTED');
+  });
 });
 
 describe('P24: the serializer names attributes as lowercase', () => {

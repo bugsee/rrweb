@@ -1510,6 +1510,7 @@ export default class MutationBuffer {
         const type = now.attributes.type;
         if (
           (now.tagName === 'textarea' ||
+            now.tagName === 'select' ||
             (now.tagName === 'input' &&
               type !== 'radio' &&
               type !== 'checkbox' &&
