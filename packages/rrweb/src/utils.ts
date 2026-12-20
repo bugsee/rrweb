@@ -149,7 +149,13 @@ export function hookSetter<T>(
     get: inherited?.get,
     set(value) {
       // put hooked setter into event loop to avoid of set latency
-      if (active && !d.skip?.(this))
+      let skip = false;
+      try {
+        skip = !!d.skip?.(this);
+      } catch {
+        skip = true; // fail closed; the page's own write below always happens
+      }
+      if (active && !skip)
         untaintedSetTimeout(() => {
           d.set!.call(this, value);
         }, 0);

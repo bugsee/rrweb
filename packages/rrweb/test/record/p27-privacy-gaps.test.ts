@@ -91,6 +91,16 @@ describe('P27: srcdoc is never recorded', () => {
     expect(all()).not.toContain('srcdoc');
   });
 
+  it('a srcdoc-only change emits no attribute entry', async () => {
+    document.body.innerHTML = `<iframe id="f"></iframe>${rows(5)}`;
+    start();
+    await settle();
+    const before = events.length;
+    (document.getElementById('f') as HTMLElement).setAttribute('srcdoc', doc);
+    await settle();
+    expect(JSON.stringify(events.slice(before))).not.toContain('"attributes"');
+  });
+
   it('another element keeps an attribute of that name (only an iframe is covered)', async () => {
     document.body.innerHTML = `<div id="d" srcdoc="PLAIN"></div>`;
     start();

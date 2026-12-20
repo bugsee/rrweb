@@ -1911,7 +1911,9 @@ export default class MutationBuffer {
             return;
           }
         }
-        if (!item) {
+        // not for an attribute that is never recorded (P27 `srcdoc`): no empty entry
+        const ignored = ignoreAttribute(tagNameLower, attributeName, value);
+        if (!item && !ignored) {
           item = {
             node: m.target,
             attributes: {},
@@ -1932,7 +1934,7 @@ export default class MutationBuffer {
           target.setAttribute('data-rr-is-password', 'true');
         }
 
-        if (!ignoreAttribute(tagNameLower, attributeName, value)) {
+        if (item && !ignored) {
           // The records of one element's `style` in one callback all read the live attribute and `style`, so they have
           // one answer: it is computed for the first (a theme change sets hundreds of properties one by one, and a
           // string transform and a diff per record is quadratic).
