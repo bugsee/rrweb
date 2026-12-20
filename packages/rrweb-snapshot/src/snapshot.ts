@@ -2388,7 +2388,7 @@ export function serializeNodeWithId(
       slice.maskedText.add(n); // masked (style text is rewritten, not masked)
     else if (serializedNode.type === NodeType.Element && maskAttributeFn) {
       let changed: Set<string> | undefined;
-      const tag = toLowerCase((n as Element).tagName);
+      const tag = serializedNode.tagName as Lowercase<string>; // validated (a form's `tagName` can be an input)
       for (const name of Object.keys(serializedNode.attributes)) {
         const value = serializedNode.attributes[name];
         if (typeof value !== 'string') continue;

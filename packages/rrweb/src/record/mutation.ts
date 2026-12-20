@@ -344,6 +344,22 @@ export default class MutationBuffer {
     return true;
   }
 
+  /**
+   * P24: a checkout serialized a blocked element at a size other than the one the tracker knew: a size queued for it
+   * before (held behind a batch) would be emitted after the FullSnapshot and replace the checkout's.
+   */
+  public dropBlockedSize(el: Element) {
+    if (this.doc !== el.ownerDocument) return;
+    const item = this.attributeMap.get(el);
+    if (!item || !('rr_width' in item.attributes)) return;
+    delete item.attributes.rr_width;
+    delete item.attributes.rr_height;
+    if (!Object.keys(item.attributes).length) {
+      this.attributes = this.attributes.filter((a) => a !== item);
+      this.attributeMap.delete(el);
+    }
+  }
+
   /** P23: the sizes queued by `blockedResized` go through the batch logic once (one callback may carry hundreds). */
   public flushBlockedResizes() {
     if (!this.resizesQueued) return;

@@ -480,6 +480,8 @@ function record<T = eventWithTime>(
     },
     // one callback may carry many entries: each buffer goes through its batch logic once
     () => mutationBuffers.forEach((buf) => buf.flushBlockedResizes()),
+    // a checkout serialized the element at the size the cache now holds: a size queued before it is stale
+    (el) => mutationBuffers.forEach((buf) => buf.dropBlockedSize(el)),
   );
   const mutationStormManager = new MutationStormManager(
     mutationStorm,
