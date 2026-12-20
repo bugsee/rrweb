@@ -31,6 +31,8 @@ export class ShadowDomManager {
   private bypassOptions: BypassOptions;
   private mirror: Mirror;
   private restoreHandlers: (() => void)[] = [];
+  // P21: the `attachShadow` patch of each observed iframe document
+  private iframePatches: Map<Document, listenerHandler> = new Map();
   private isDocBlocked: (doc: Document) => boolean;
 
   constructor(options: {
@@ -145,13 +147,25 @@ export class ShadowDomManager {
       const win = iframeElement.contentWindow;
       const doc = iframeElement.contentDocument;
       if (!win || !doc) return;
-      this.patchAttachShadow(
+      // P21: one patch per document, released with it (`releaseIframeDocument`), not kept until the next checkout
+      if (this.iframePatches.has(doc)) return;
+      const restore = this.patchAttachShadow(
         (win as Window & { Element: { prototype: Element } }).Element,
         doc,
       );
+      this.iframePatches.set(doc, restore);
     } catch {
       // not observable
     }
+  }
+
+  /** P21: an iframe's document is gone (unloaded or its iframe removed): its `attachShadow` patch no longer pins its realm. */
+  public releaseIframeDocument(doc: Document) {
+    const restore = this.iframePatches.get(doc);
+    if (!restore) return;
+    this.iframePatches.delete(doc);
+    this.restoreHandlers = this.restoreHandlers.filter((h) => h !== restore);
+    runHandler(restore);
   }
 
   /**
@@ -162,32 +176,33 @@ export class ShadowDomManager {
       prototype: Element;
     },
     doc: Document,
-  ) {
+  ): listenerHandler {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const manager = this;
-    this.restoreHandlers.push(
-      patch(
-        element.prototype,
-        'attachShadow',
-        function (original: (init: ShadowRootInit) => ShadowRoot) {
-          return function (this: Element, option: ShadowRootInit) {
-            const sRoot = original.call(this, option);
-            // For the shadow dom elements in the document, monitor their dom mutations.
-            // For shadow dom elements that aren't in the document yet,
-            // we start monitoring them once their shadow dom host is appended to the document.
-            const shadowRootEl = dom.shadowRoot(this);
-            if (shadowRootEl && inDom(this))
-              manager.addShadowRoot(shadowRootEl, doc);
-            return sRoot;
-          };
-        },
-      ),
+    const restore = patch(
+      element.prototype,
+      'attachShadow',
+      function (original: (init: ShadowRootInit) => ShadowRoot) {
+        return function (this: Element, option: ShadowRootInit) {
+          const sRoot = original.call(this, option);
+          // For the shadow dom elements in the document, monitor their dom mutations.
+          // For shadow dom elements that aren't in the document yet,
+          // we start monitoring them once their shadow dom host is appended to the document.
+          const shadowRootEl = dom.shadowRoot(this);
+          if (shadowRootEl && inDom(this))
+            manager.addShadowRoot(shadowRootEl, doc);
+          return sRoot;
+        };
+      },
     );
+    this.restoreHandlers.push(restore);
+    return restore;
   }
 
   public reset() {
     this.restoreHandlers.forEach(runHandler);
     this.restoreHandlers = [];
+    this.iframePatches = new Map();
     const shadowDoms = this.shadowDoms;
     this.shadowDoms = new Map();
     shadowDoms.forEach((handlers) => handlers.forEach(runHandler));

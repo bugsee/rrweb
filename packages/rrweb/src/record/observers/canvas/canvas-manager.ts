@@ -2,6 +2,7 @@ import {
   untaintedRequestAnimationFrame,
   untaintedCancelAnimationFrame,
   untaintedAddEventListener,
+  untaintedRemoveEventListener,
 } from '@rrweb/utils';
 import type { Mirror } from 'rrweb-snapshot';
 import type {
@@ -30,6 +31,11 @@ type pendingCanvasMutationsMap = Map<
   canvasMutationWithType[]
 >;
 
+// P21: how long the commands of a canvas that is neither on the page nor known are kept
+const OFF_PAGE_CANVAS_MS = 10_000;
+// ... and how many of them at most (a page that draws on a new buffer canvas every frame would hold them all)
+const OFF_PAGE_CANVAS_MAX = 16;
+
 export class CanvasManager {
   private pendingCanvasMutations: pendingCanvasMutationsMap = new Map();
   private rafStamps: RafStamps = { latestId: 0, invokeId: null };
@@ -40,9 +46,29 @@ export class CanvasManager {
   private frozen = false;
   private locked = false;
 
+  // P21: set by `reset()` (a recording is over, it never starts again): the loops below end, and what comes late is dropped
+  private stopped = false;
+  // the frame requests the loops of a canvas manager have pending
+  private rafIds = new Set<number>();
+  // when a canvas that is not on the page was first seen with commands waiting
+  private offPageSince = new Map<HTMLCanvasElement, number>();
+
   public reset() {
+    this.stopped = true;
     this.pendingCanvasMutations.clear();
+    this.offPageSince.clear();
+    this.rafIds.forEach((id) => untaintedCancelAnimationFrame(id));
+    this.rafIds.clear();
     this.resetObservers && this.resetObservers();
+  }
+
+  private requestFrame(cb: FrameRequestCallback) {
+    if (this.stopped) return;
+    const id = untaintedRequestAnimationFrame((t) => {
+      this.rafIds.delete(id);
+      cb(t);
+    });
+    this.rafIds.add(id);
   }
 
   public freeze() {
@@ -108,6 +134,7 @@ export class CanvasManager {
     target,
     mutation,
   ) => {
+    if (this.stopped) return;
     const newFrame =
       this.rafStamps.invokeId &&
       this.rafStamps.latestId !== this.rafStamps.invokeId;
@@ -148,6 +175,7 @@ export class CanvasManager {
     const onWorkerMessage = (
       e: Parameters<ImageBitmapDataURLRequestWorker['onmessage']>[0],
     ) => {
+      if (this.stopped) return;
       const { id } = e.data;
       snapshotInProgressMap.set(id, false);
       if ('failed' in e.data) {
@@ -189,19 +217,15 @@ export class CanvasManager {
         ],
       });
     };
-    if (
-      !untaintedAddEventListener(
-        worker as unknown as EventTarget,
-        'message',
-        onWorkerMessage,
-      )
-    )
-      worker.onmessage = onWorkerMessage;
+    const listening = untaintedAddEventListener(
+      worker as unknown as EventTarget,
+      'message',
+      onWorkerMessage,
+    );
+    if (!listening) worker.onmessage = onWorkerMessage;
 
     const timeBetweenSnapshots = 1000 / fps;
     let lastSnapshotTime = 0;
-    let rafId: number;
-
     const getCanvas = (): HTMLCanvasElement[] => {
       const matchedCanvas: HTMLCanvasElement[] = [];
       win.document.querySelectorAll('canvas').forEach((canvas) => {
@@ -225,7 +249,7 @@ export class CanvasManager {
         lastSnapshotTime &&
         timestamp - lastSnapshotTime < timeBetweenSnapshots
       ) {
-        rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
+        this.requestFrame(takeCanvasSnapshots);
         return;
       }
       lastSnapshotTime = timestamp;
@@ -255,6 +279,10 @@ export class CanvasManager {
             // canvas that keeps no drawing buffer and was created before recording is sampled blank instead, as when
             // `preserveDrawingBuffer` could not be forced.)
             const bitmap = await createImageBitmap(canvas);
+            if (this.stopped) {
+              bitmap.close?.();
+              return;
+            }
             worker.postMessage(
               {
                 id,
@@ -275,14 +303,21 @@ export class CanvasManager {
               unreadable.set(canvas, sizeAtRequest);
           }
         });
-      rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
+      this.requestFrame(takeCanvasSnapshots);
     };
 
-    rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
+    this.requestFrame(takeCanvasSnapshots);
 
     this.resetObservers = () => {
       canvasContextReset();
-      untaintedCancelAnimationFrame(rafId);
+      // P21: the worker is not kept alive by a recording that is over
+      if (listening)
+        untaintedRemoveEventListener(
+          worker as unknown as EventTarget,
+          'message',
+          onWorkerMessage,
+        );
+      worker.terminate();
     };
   }
 
@@ -326,15 +361,15 @@ export class CanvasManager {
   }
 
   private startPendingCanvasMutationFlusher() {
-    untaintedRequestAnimationFrame(() => this.flushPendingCanvasMutations());
+    this.requestFrame(() => this.flushPendingCanvasMutations());
   }
 
   private startRAFTimestamping() {
     const setLatestRAFTimestamp = (timestamp: DOMHighResTimeStamp) => {
       this.rafStamps.latestId = timestamp;
-      untaintedRequestAnimationFrame(setLatestRAFTimestamp);
+      this.requestFrame(setLatestRAFTimestamp);
     };
-    untaintedRequestAnimationFrame(setLatestRAFTimestamp);
+    this.requestFrame(setLatestRAFTimestamp);
   }
 
   flushPendingCanvasMutations() {
@@ -344,7 +379,7 @@ export class CanvasManager {
         this.flushPendingCanvasMutationFor(canvas, id);
       },
     );
-    untaintedRequestAnimationFrame(() => this.flushPendingCanvasMutations());
+    this.requestFrame(() => this.flushPendingCanvasMutations());
   }
 
   flushPendingCanvasMutationFor(canvas: HTMLCanvasElement, id: number) {
@@ -353,8 +388,31 @@ export class CanvasManager {
     }
 
     const valuesWithType = this.pendingCanvasMutations.get(canvas);
-    if (!valuesWithType || id === -1) return;
-
+    if (!valuesWithType) return;
+    if (id === -1) {
+      // P21: a canvas the recording does not know and that is not on the page (removed, or an off-screen buffer) would
+      // keep every command drawn on it, and the canvas itself, for good. One that is added soon still has them (they
+      // are what a WebGL canvas drawn before it was added is made of); one that has been off the page for long does not.
+      if (!canvas.isConnected) {
+        const now = Date.now();
+        const since = this.offPageSince.get(canvas);
+        if (since === undefined) {
+          this.offPageSince.set(canvas, now);
+          // the oldest ones go first (a Map keeps the order they were first seen in)
+          while (this.offPageSince.size > OFF_PAGE_CANVAS_MAX) {
+            const oldest = this.offPageSince.keys().next();
+            if (oldest.done) break;
+            this.offPageSince.delete(oldest.value);
+            this.pendingCanvasMutations.delete(oldest.value);
+          }
+        } else if (now - since > OFF_PAGE_CANVAS_MS) {
+          this.pendingCanvasMutations.delete(canvas);
+          this.offPageSince.delete(canvas);
+        }
+      }
+      return;
+    }
+    this.offPageSince.delete(canvas);
     const values = valuesWithType.map((value) => {
       const { type, ...rest } = value;
       return rest;
@@ -364,5 +422,6 @@ export class CanvasManager {
     this.mutationCb({ id, type, commands: values });
 
     this.pendingCanvasMutations.delete(canvas);
+    this.offPageSince.delete(canvas);
   }
 }

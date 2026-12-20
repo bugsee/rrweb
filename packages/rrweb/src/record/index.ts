@@ -18,6 +18,7 @@ import {
   type SerializeSlice,
   ScrollTracker,
   contentDocumentOf,
+  cancelAllPendingLoads,
 } from 'rrweb-snapshot';
 import { BlockedSizeTracker } from './blocked-size';
 import {
@@ -644,11 +645,14 @@ function record<T = eventWithTime>(
         }
       },
       onIframeLoad: (iframe, childSn) => {
+        // P21: loaded after the recording stopped: nothing goes out and nothing is observed
+        if (stopping || stopped) return;
         // a refused (blocked) iframe is not observed in any way
         if (iframeManager.attachIframe(iframe, childSn))
           shadowDomManager.observeAttachShadow(iframe);
       },
       onStylesheetLoad: (linkEl, childSn) => {
+        if (stopping || stopped) return;
         stylesheetManager.attachLinkElement(linkEl, childSn);
       },
       keepIframeSrcFn,
@@ -1369,6 +1373,7 @@ function record<T = eventWithTime>(
       }
     });
     iframeManager.addUnloadListener((doc) => {
+      shadowDomManager.releaseIframeDocument(doc);
       const stopObserving = iframeObservers.get(doc);
       if (!stopObserving) return;
       iframeObservers.delete(doc);
@@ -1440,6 +1445,8 @@ function record<T = eventWithTime>(
       iframeObservers.clear();
       // the observers emitted what they held: interactions still waiting go now
       if (awaiting.length) flushAwaiting(true);
+      // P21: nothing is waited for any more (the iframes and links serialized wait for a load: a listener, a timer)
+      cancelAllPendingLoads();
       stopped = true;
       iframeManager.destroy();
       processedNodeManager.destroy();
