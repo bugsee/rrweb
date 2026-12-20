@@ -429,15 +429,24 @@ export class CanvasManager {
     } catch {
       // an invalid selector: fail closed
     }
+    const { type } = valuesWithType[0];
+    let queued = valuesWithType;
     if (blockedNow) {
-      this.pendingCanvasMutations.delete(canvas);
-      return;
+      // WebGL commands that make objects (their indices are the recorder's, the replay numbers what it creates) carry
+      // no drawing: kept, so the objects of the commands after keep their identity
+      queued =
+        type === CanvasContext['2D']
+          ? []
+          : valuesWithType.filter((v) => /^(create|get)/.test(v.property));
+      if (!queued.length) {
+        this.pendingCanvasMutations.delete(canvas);
+        return;
+      }
     }
-    const values = valuesWithType.map((value) => {
+    const values = queued.map((value) => {
       const { type, ...rest } = value;
       return rest;
     });
-    const { type } = valuesWithType[0];
 
     this.mutationCb({ id, type, commands: values });
 

@@ -168,6 +168,17 @@ describe('blocked canvas, moved within a tick (real browser)', function () {
       );
       expect(canvasEvents).not.toContain('MOVEDINTEXT');
     });
+    it('WebGL: a blocked flush keeps the object-making commands (identity) and drops the rest', async () => {
+      const { canvasEvents } = await run(
+        `<div class="blk" id="b"></div><canvas id="c" width="50" height="50"></canvas>`,
+        `const c = document.getElementById('c'); const gl = c.getContext('webgl');
+         const sh = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(sh, 'SHADERSECRETSRC');
+         document.getElementById('b').appendChild(c);`,
+      );
+      expect(canvasEvents).toContain('createShader');
+      expect(canvasEvents).not.toContain('shaderSource');
+      expect(canvasEvents).not.toContain('SHADERSECRETSRC');
+    });
     it('control: queued commands of a canvas that stays visible are flushed', async () => {
       const { canvasEvents } = await run(
         `<canvas id="c" width="50" height="50"></canvas>`,
