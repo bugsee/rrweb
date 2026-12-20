@@ -908,12 +908,23 @@ export class Replayer {
       default:
     }
     const wrappedCastFn = () => {
+      // a throwing event must not skip the bookkeeping below (skip-inactive
+      // reset, plugin handlers, CAST_EVENT, EventCast)
       if (castFn) {
-        castFn();
+        try {
+          castFn();
+        } catch (error) {
+          this.warn('An event failed to replay', error);
+        }
       }
 
       for (const plugin of this.config.plugins || []) {
-        if (plugin.handler) plugin.handler(event, isSync, { replayer: this });
+        if (!plugin.handler) continue;
+        try {
+          plugin.handler(event, isSync, { replayer: this });
+        } catch (error) {
+          this.warn('A plugin handler failed', error);
+        }
       }
 
       this.service.send({ type: 'CAST_EVENT', payload: { event } });

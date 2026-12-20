@@ -119,6 +119,30 @@ describe('replay stability (RP1)', () => {
     expect(result).toEqual([]);
   });
 
+  it('a throwing event still reaches the bookkeeping after it (event-cast, later handlers)', async () => {
+    const result = await page.evaluate(`(async () => {
+      const cast = [];
+      const handled = [];
+      const events = [meta(0), snap(0, page([])), custom(100, 'boom'), custom(200, 'after')];
+      const replayer = new rrweb.Replayer(events, {
+        showWarning: false,
+        plugins: [
+          { handler: (e) => { if (e.data && e.data.tag === 'boom') throw new Error('boom'); } },
+          { handler: (e) => { if (e.data && e.data.tag) handled.push(e.data.tag); } },
+        ],
+      });
+      // a listener that throws makes the cast of the 'boom' event itself throw
+      replayer.on('custom-event', (e) => { if (e.data.tag === 'boom') throw new Error('listener'); });
+      replayer.on('event-cast', (e) => { if (e.data && e.data.tag) cast.push(e.data.tag); });
+      await run(replayer, 3000);
+      return { cast, handled };
+    })()`);
+    expect(result).toEqual({
+      cast: ['boom', 'after'],
+      handled: ['boom', 'after'],
+    });
+  });
+
   it('a seek past a throwing event still applies the later events', async () => {
     const result = await page.evaluate(`(async () => {
       const events = [
