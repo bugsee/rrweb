@@ -279,3 +279,111 @@ describe('P24: the serializer names attributes as lowercase', () => {
     expect(all()).not.toContain('svg-SECRET');
   });
 });
+
+// Bugsee P25: gaps left in the sliced revalidation (issue #57).
+describe('P25: sliced revalidation gaps', () => {
+  const waitFor = async (el: Node) => {
+    for (let i = 0; i < 2000 && !record.mirror.hasNode(el); i++) await tick();
+    expect(record.mirror.hasNode(el)).toBe(true);
+    expect(full()).toHaveLength(0);
+  };
+
+  it('drops a stale iframe rr_src when the src that made it is removed under a new rule', async () => {
+    document.body.innerHTML = `<section id="s0"><iframe id="f" src="/frame-SECRET"></iframe>${rows()}</section>`;
+    const f = document.getElementById('f')!;
+    Object.defineProperty(f, 'contentDocument', { get: () => null }); // cross-origin
+    start({
+      sliceSnapshot: { budgetMs: 0 },
+      maskAttributeFn: (name: string, v: string, el: HTMLElement) =>
+        name === 'src' && el.classList.contains('private') && v
+          ? 'redacted'
+          : v,
+    });
+    await waitFor(f);
+    f.classList.add('private');
+    f.removeAttribute('src');
+    await settle();
+    expect(full()).toHaveLength(1);
+    expect(all()).not.toContain('frame-SECRET');
+  });
+
+  it('applies the input rule of now to a captured clear value when the live value masks to itself', async () => {
+    document.body.innerHTML = `<section id="s0"><input id="i" class="open" type="text">${rows()}</section>`;
+    const input = document.getElementById('i') as HTMLInputElement;
+    input.value = 'SECRET';
+    start({
+      sliceSnapshot: { budgetMs: 0 },
+      maskInputOptions: { text: true },
+      unmaskInputSelector: '.open',
+    });
+    await waitFor(input);
+    input.classList.remove('open');
+    input.value = '*'; // the default mask maps `*` to `*`
+    await settle();
+    expect(full()).toHaveLength(1);
+    expect(all()).not.toContain('SECRET');
+  });
+
+  it('still drops a captured value when the field is emptied', async () => {
+    document.body.innerHTML = `<section id="s0"><input id="i" class="open" type="text">${rows()}</section>`;
+    const input = document.getElementById('i') as HTMLInputElement;
+    input.value = 'SECRET';
+    start({
+      sliceSnapshot: { budgetMs: 0 },
+      maskInputOptions: { text: true },
+      unmaskInputSelector: '.open',
+    });
+    await waitFor(input);
+    input.classList.remove('open');
+    input.value = '';
+    await settle();
+    expect(all()).not.toContain('SECRET');
+  });
+
+  describe('a redaction is never replaced by a weaker one', () => {
+    // `full` redacts everything, `partial` keeps a prefix of the value
+    const rule = (v: string, el: HTMLElement) =>
+      el.classList.contains('partial')
+        ? v.slice(0, 5) + '*'.repeat(v.length - 5)
+        : '*'.repeat(v.length);
+    const attrFn = (name: string, v: string, el: HTMLElement) =>
+      name === 'title' && v ? rule(v, el) : v;
+
+    for (const [from, to] of [
+      ['full', 'partial'],
+      ['partial', 'full'],
+    ]) {
+      it(`attribute: ${from} to ${to} while sliced is the stricter of the two`, async () => {
+        document.body.innerHTML = `<section id="s0"><a id="l" class="${from}" title="secretvalue">l</a>${rows()}</section>`;
+        start({ sliceSnapshot: { budgetMs: 0 }, maskAttributeFn: attrFn });
+        const link = document.getElementById('l')!;
+        await waitFor(link);
+        link.className = to;
+        await settle();
+        expect(full()).toHaveLength(1);
+        expect(all()).not.toContain('secretvalue');
+        // full is what shows nothing of the value: neither direction may leave the partial one
+        expect(all()).not.toContain('secre');
+        expect(all()).toContain('***********');
+      });
+
+      it(`input value: ${from} to ${to} while sliced is the stricter of the two`, async () => {
+        document.body.innerHTML = `<section id="s0"><input id="i" class="${from}" type="text">${rows()}</section>`;
+        const input = document.getElementById('i') as HTMLInputElement;
+        input.value = 'secretvalue';
+        start({
+          sliceSnapshot: { budgetMs: 0 },
+          maskInputOptions: { text: true },
+          maskInputFn: (text: string, el: HTMLElement) => rule(text, el),
+        });
+        await waitFor(input);
+        input.className = to;
+        await settle();
+        expect(full()).toHaveLength(1);
+        expect(all()).not.toContain('secretvalue');
+        expect(all()).not.toContain('secre');
+        expect(all()).toContain('***********');
+      });
+    }
+  });
+});

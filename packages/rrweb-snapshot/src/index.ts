@@ -1,5 +1,6 @@
 import snapshot, {
   serializeNodeWithId,
+  getValidTagName,
   transformAttribute,
   transformAttributePlain,
   maskTransformed,
@@ -65,6 +66,7 @@ export {
   createCache,
   transformAttribute,
   transformAttributePlain,
+  getValidTagName,
   maskTransformed,
   ignoreAttribute,
   slimDOMDefaults,

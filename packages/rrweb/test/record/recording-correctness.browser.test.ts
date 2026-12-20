@@ -490,6 +490,46 @@ describe('P23 recording correctness (real browser)', function () {
       expect(events.some((e) => e.type === EventType.FullSnapshot)).toBe(true);
       await page.close();
     });
+
+    it('records attribute changes of a form with a control named tagName, immediate and held (P25)', async () => {
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on('pageerror', (e) => errors.push(String(e)));
+      await page.goto('about:blank');
+      await page.setContent(
+        `<!DOCTYPE html><html><body><form id="f"><input name="tagName" value="x"></form>${Array.from(
+          { length: 100 },
+          (_, i) => `<p>row ${i}</p>`,
+        ).join('')}</body></html>`,
+      );
+      await page.evaluate(code);
+      const events: eventWithTime[] = [];
+      await page.exposeFunction('emit', (e: eventWithTime) => {
+        events.push(e);
+      });
+      await page.evaluate(() => {
+        const w = window as unknown as IWindow & { rrweb: any };
+        w.rrweb.record({
+          emit: (e: eventWithTime) => w.emit(e),
+          sliceSnapshot: { budgetMs: 0 },
+          maskAttributeFn: (_n: string, v: string) => v,
+        });
+        // while the sliced snapshot holds the buffer: the batch is held, then re-masked
+        document.getElementById('f')!.setAttribute('data-held', 'h');
+      });
+      await sleep(500);
+      await page.evaluate(() => {
+        document.getElementById('f')!.setAttribute('data-now', 'n'); // immediate
+      });
+      await sleep(300);
+      const seen = JSON.stringify(
+        events.filter((e) => e.type === EventType.IncrementalSnapshot),
+      );
+      expect(errors).toEqual([]);
+      expect(seen).toContain('data-now');
+      expect(JSON.stringify(events)).toContain('data-held');
+      await page.close();
+    });
   });
 
   describe('blocked placeholders follow the size of their element', () => {

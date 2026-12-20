@@ -14,6 +14,7 @@ import {
   isNativeShadowDom,
   getInputType,
   toLowerCase,
+  getValidTagName,
   createMaskCache,
   type ScrollPass,
   hasNonLocalSelectors,
@@ -726,7 +727,7 @@ export default class MutationBuffer {
     // Attribute and input values under the rules as they are now (see `tighten`). An emptied field stays empty.
     for (const a of this.attributes) {
       const el = a.node as HTMLElement;
-      const tagName = toLowerCase(el.tagName);
+      const tagName = getValidTagName(el); // not `el.tagName`: a form's control named `tagName` shadows it
       const rawOf = this.rawAttributes.get(a);
       for (const [name, captured] of Object.entries(a.attributes)) {
         if (
@@ -1837,7 +1838,7 @@ export default class MutationBuffer {
         )
           this.mutationStormManager.ruleTouched.add(m.target);
         const target = m.target as HTMLElement;
-        const tagNameLower = toLowerCase(target.tagName);
+        const tagNameLower = getValidTagName(target);
         let attributeName = m.attributeName as string;
         let value = (m.target as HTMLElement).getAttribute(attributeName);
         const rawValue = value;
@@ -1851,7 +1852,7 @@ export default class MutationBuffer {
           value = resolveInputValue({
             element: target,
             maskInputOptions: this.maskInputOptions,
-            tagName: target.tagName,
+            tagName: tagNameLower,
             type,
             value,
             maskInputFn: this.maskInputFn,
@@ -1999,7 +2000,7 @@ export default class MutationBuffer {
                 item.styleDiff[pname] = false; // delete
               }
             }
-          } else if (attributeName === 'open' && target.tagName === 'DIALOG') {
+          } else if (attributeName === 'open' && tagNameLower === 'dialog') {
             if (target.matches('dialog:modal')) {
               item.attributes['rr_open_mode'] = 'modal';
             } else {

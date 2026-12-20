@@ -75,7 +75,7 @@ export function genId(): number {
   return _id++;
 }
 
-function getValidTagName(element: HTMLElement): Lowercase<string> {
+export function getValidTagName(element: HTMLElement): Lowercase<string> {
   if (element instanceof HTMLFormElement) {
     return 'form';
   }
@@ -1564,6 +1564,8 @@ export type SerializeSlice = {
    * rewritten by the serializer). A re-check never replaces those with what the rule says now (it only tightens).
    */
   maskedAttributes: Map<Node, Set<string>>;
+  /** Fields whose `value` was serialized as something other than the live value (redacted); kept by a re-check. */
+  maskedInputs: Set<Node>;
   /** Shadow roots whose content this pass serialized: a rule is queried in each (see {@link currentRuleRoots}). */
   shadowRoots: Set<ShadowRoot>;
   pending: SliceContinuation[];
@@ -1591,6 +1593,7 @@ export function createSerializeSlice(
     blocked: new Set(),
     maskedText: new Set(),
     maskedAttributes: new Map(),
+    maskedInputs: new Set(),
     shadowRoots: new Set(),
     pending: [],
   };
@@ -1896,6 +1899,20 @@ export function currentRuleRoots(
   return out;
 }
 
+/**
+ * How much of `raw` a redaction shows: the characters it has at the same place from the start or from the end (a
+ * partial mask keeps a prefix or a suffix). Linear, as a value can be long; a heuristic that orders masks, never a proof.
+ */
+function leaked(redacted: string, raw: string): number {
+  let head = 0;
+  let tail = 0;
+  for (let i = Math.min(redacted.length, raw.length); i--; ) {
+    if (redacted[i] === raw[i]) head++;
+    if (redacted[redacted.length - 1 - i] === raw[raw.length - 1 - i]) tail++;
+  }
+  return Math.max(head, tail);
+}
+
 export type RevalidateScope = {
   seen: {
     has(n: Node): boolean;
@@ -1904,6 +1921,7 @@ export type RevalidateScope = {
   blocked: Set<Node>;
   maskedText?: Set<Node>;
   maskedAttributes?: Map<Node, Set<string>>;
+  maskedInputs?: Set<Node>;
 };
 
 /**
@@ -2018,16 +2036,22 @@ export function revalidateSerialized(
     if (maskAttributeFn) {
       for (const key of Object.keys(meta.attributes)) {
         // DOM-backed attributes only: not the serializer's own (`_cssText`, `rr_*`) nor those read from properties
+        // (an iframe `src` serialized as `rr_src` is checked as `src`: the attribute it came from)
+        const iframeSrc =
+          key === 'rr_src' &&
+          tagName === 'iframe' &&
+          typeof meta.attributes.src !== 'string';
         if (
           key[0] === '_' ||
-          key.startsWith('rr_') ||
+          (key.startsWith('rr_') && !iframeSrc) ||
           key === 'value' ||
           key === 'checked' ||
           key === 'selected' ||
           typeof meta.attributes[key] !== 'string'
         )
           continue;
-        if (!el.hasAttribute(key)) delete meta.attributes[key];
+        if (!el.hasAttribute(iframeSrc ? 'src' : key))
+          delete meta.attributes[key];
       }
     }
     for (let i = 0; i < el.attributes.length; i++) {
@@ -2049,7 +2073,17 @@ export function revalidateSerialized(
       const plain = transformAttributePlain(doc, tagName, name, attr.value);
       const masked = maskTransformed(maskAttributeFn, name, plain, el);
       if (masked !== plain) {
-        meta.attributes[key] = masked;
+        // Never weaker than a redaction made before: of two, the one that shows less of the raw value stays (a tie goes
+        // to the rule of now)
+        const prior = meta.attributes[key];
+        if (
+          !(
+            slice.maskedAttributes?.get(el)?.has(key) &&
+            typeof prior === 'string' &&
+            leaked(prior, plain ?? '') < leaked(masked ?? '', plain ?? '')
+          )
+        )
+          meta.attributes[key] = masked;
         // P17: kept as a redaction made when serializing is (see the `else` branch): a later revalidation must not
         // apply an element-aware rule to it again
         if (slice.maskedAttributes) {
@@ -2131,7 +2165,38 @@ export function revalidateSerialized(
       });
       // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
       if (!live) delete meta.attributes.value;
-      else if (masked !== live) meta.attributes.value = masked;
+      else {
+        const stored = meta.attributes.value;
+        // a redaction made when serializing (not known for a scope without the set: any value that is not the live one)
+        const redacted = slice.maskedInputs
+          ? slice.maskedInputs.has(el)
+          : stored !== live;
+        let next = stored;
+        if (redacted) {
+          // kept unless the rule of now redacts the raw value too; then the one that shows less of it
+          if (masked !== live && leaked(masked, live) <= leaked(stored, live))
+            next = masked;
+        } else if (masked !== live) next = masked;
+        else {
+          // the live value masks to itself (`*` to `*`) and says nothing of the clear value captured earlier: the
+          // rule of now is applied to that
+          next = resolveInputValue({
+            element: el,
+            type: getInputType(el),
+            tagName,
+            value: stored,
+            maskInputOptions,
+            maskInputFn,
+            unmaskInputSelector,
+            inMaskRegion: inRegion,
+            maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
+          });
+        }
+        if (next !== stored) {
+          meta.attributes.value = next;
+          slice.maskedInputs?.add(el);
+        }
+      }
     }
   };
   const serializedOf = (n: Node) =>
@@ -2386,7 +2451,16 @@ export function serializeNodeWithId(
       !serializedNode.isStyle
     )
       slice.maskedText.add(n); // masked (style text is rewritten, not masked)
-    else if (serializedNode.type === NodeType.Element && maskAttributeFn) {
+    else if (
+      serializedNode.type === NodeType.Element &&
+      typeof serializedNode.attributes.value === 'string' &&
+      (serializedNode.tagName === 'input' ||
+        serializedNode.tagName === 'textarea' ||
+        serializedNode.tagName === 'select') &&
+      serializedNode.attributes.value !== (n as HTMLInputElement).value
+    )
+      slice.maskedInputs.add(n); // a field's value that is not the live one (masked)
+    if (serializedNode.type === NodeType.Element && maskAttributeFn) {
       let changed: Set<string> | undefined;
       const tag = serializedNode.tagName as Lowercase<string>; // validated (a form's `tagName` can be an input)
       for (const name of Object.keys(serializedNode.attributes)) {
