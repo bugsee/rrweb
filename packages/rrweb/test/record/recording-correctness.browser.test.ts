@@ -434,6 +434,41 @@ describe('P23 recording correctness (real browser)', function () {
       expect(r[0].attributes).toEqual({ rr_width: '200px', rr_height: '50px' });
       await page.close();
     });
+    it('a checkout refreshes the size the element is known by (P24)', async () => {
+      const page = await browser.newPage();
+      await page.goto('about:blank');
+      await page.setContent(
+        '<!DOCTYPE html><html><body><img id="b" class="rr-block" style="display:block;width:100px;height:50px"></body></html>',
+      );
+      await page.evaluate(code);
+      const events: eventWithTime[] = [];
+      await page.exposeFunction('emit', (e: eventWithTime) => {
+        events.push(e);
+      });
+      await page.evaluate(async () => {
+        const w = window as unknown as IWindow & { rrweb: any };
+        // recording starts: serialized at 100px, observed, its first notification still pending
+        w.rrweb.record({
+          emit: (e: eventWithTime) => w.emit(e),
+          blockClass: 'rr-block',
+        });
+        const img = document.getElementById('b')!;
+        img.style.width = '200px';
+        w.rrweb.record.takeFullSnapshot(); // a checkout at 200px: the replay holds 200px
+        img.style.width = '100px'; // back to what the first notification reports
+        await new Promise((r) =>
+          requestAnimationFrame(() => setTimeout(r, 50)),
+        );
+      });
+      await sleep(100);
+      const r = resizes(events);
+      expect(r.length).toBeGreaterThan(0);
+      expect(r[r.length - 1].attributes).toEqual({
+        rr_width: '100px',
+        rr_height: '50px',
+      });
+      await page.close();
+    });
     it('the replayer resizes the placeholder (live and fast-forwarded)', async () => {
       const { page, events } = await open(
         '<img class="rr-block" style="display:block;width:100px;height:50px">',

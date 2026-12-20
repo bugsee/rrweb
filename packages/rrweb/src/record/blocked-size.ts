@@ -46,7 +46,8 @@ export class BlockedSizeTracker {
     if (this.stopped) return;
     const win = el.ownerDocument?.defaultView;
     if (!win) return;
-    if (this.sizes.has(el)) return;
+    // a checkout serializes it again, at the size it has now: that is what replay holds
+    const known = this.sizes.has(el);
     let observer = this.observers.get(win);
     if (observer === undefined) {
       this.sweep();
@@ -58,7 +59,7 @@ export class BlockedSizeTracker {
       el,
       `${String(attributes.rr_width)} ${String(attributes.rr_height)}`,
     );
-    observer.observe(el);
+    if (!known) observer.observe(el);
   }
 
   private create(win: Window): ResizeObserver | null {

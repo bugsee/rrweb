@@ -123,6 +123,12 @@ export default class MutationBuffer {
   >();
   private attributes: attributeCursor[] = [];
   /**
+   * P24: attribute records whose `value` is a textarea's content (`genTextAreaValueMutation`): form state, resolved by
+   * the input rules alone as in the snapshot and the input events. `remaskHeld` does not apply `maskAttributeFn` to it
+   * (an author `value` attribute is not in this set: it gets the attribute rule too).
+   */
+  private formStateValue = new WeakSet<attributeCursor>();
+  /**
    * P19: attribute records whose `style` was redacted by `maskAttributeFn` (or rewritten by it): the compact style diff
    * is built from the live CSSOM values, which the function never saw, so such a record is emitted as the masked
    * string instead.
@@ -748,7 +754,8 @@ export default class MutationBuffer {
               unmaskInputSelector: this.unmaskInputSelector,
               inMaskRegion: () => this.inMaskRegion(el),
             });
-            if (!this.maskAttributeFn) return resolved;
+            if (!this.maskAttributeFn || this.formStateValue.has(a))
+              return resolved;
             const plainResolved = transformAttributePlain(
               this.doc,
               tagName,
@@ -1496,6 +1503,22 @@ export default class MutationBuffer {
     for (const name of names) {
       const v = now.attributes[name];
       item.attributes[name] = v === undefined || v === null ? null : String(v);
+      // P24: the `value` of a field the snapshot resolves from the live value (the input rules alone) is form state
+      // (as the snapshot decides it: `isValueField`); a checkable's or button's `value` attribute keeps the attribute rule
+      if (name === 'value') {
+        const type = now.attributes.type;
+        if (
+          (now.tagName === 'textarea' ||
+            (now.tagName === 'input' &&
+              type !== 'radio' &&
+              type !== 'checkbox' &&
+              type !== 'submit' &&
+              type !== 'button')) &&
+          typeof v === 'string'
+        )
+          this.formStateValue.add(item);
+        else this.formStateValue.delete(item);
+      }
     }
   }
 
@@ -1690,6 +1713,7 @@ export default class MutationBuffer {
       unmaskInputSelector: this.unmaskInputSelector,
       inMaskRegion: () => this.inMaskRegion(textarea),
     });
+    this.formStateValue.add(item);
     if (this.mayHold()) this.setRawAttribute(item, 'value', value);
   };
 
@@ -1912,6 +1936,7 @@ export default class MutationBuffer {
             target,
           );
           item.attributes[attributeName] = maskedValue;
+          if (attributeName === 'value') this.formStateValue.delete(item); // an author attribute now
           if (this.mayHold())
             this.setRawAttribute(item, attributeName, rawValue);
           // P19: `maskAttributeFn` saw the style string (URLs absolutified); the compact diff below is built from the
