@@ -1346,7 +1346,8 @@ export default class MutationBuffer {
       recordCanvas: probe ? false : this.recordCanvas,
       inlineImages: probe ? false : this.inlineImages,
       onSerialize: (currentN) => {
-        this.blockedSizes?.trackSerialized(currentN);
+        // a probe's output is discarded (a kept move sends no `rr_*`): the size it read is not what the replay has
+        if (!probe) this.blockedSizes?.trackSerialized(currentN);
         if (isSerializedIframe(currentN, this.mirror)) {
           this.iframeManager.addIframe(currentN as HTMLIFrameElement);
         }

@@ -469,6 +469,31 @@ describe('P23 recording correctness (real browser)', function () {
       });
       await page.close();
     });
+    it('a blocked element resized and moved in place in one task still reports its size (P24)', async () => {
+      const { page, events } = await open(
+        ['a', 'b', 'c']
+          .map(
+            (i) =>
+              `<img id="${i}" class="rr-block" style="display:block;width:100px;height:50px">`,
+          )
+          .join(''),
+        { blockClass: 'rr-block', moveInPlace: true },
+      );
+      await sleep(150);
+      await page.evaluate(() => {
+        const a = document.getElementById('a')!;
+        a.style.width = '200px';
+        document.body.appendChild(a); // a move within its parent, decided before the frame's notification
+      });
+      await sleep(250);
+      const id = await page.evaluate(() =>
+        (window as any).rrweb.record.mirror.getId(document.getElementById('a')),
+      );
+      const r = resizes(events).filter((x) => x.id === id);
+      expect(r.length).toBeGreaterThan(0);
+      expect(r[r.length - 1].attributes.rr_width).toBe('200px');
+      await page.close();
+    });
     it('the replayer resizes the placeholder (live and fast-forwarded)', async () => {
       const { page, events } = await open(
         '<img class="rr-block" style="display:block;width:100px;height:50px">',
