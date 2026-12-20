@@ -87,6 +87,8 @@ export type ReplayerHandler = {
     data: styleDeclarationData | styleSheetRuleData,
     styleSheet: CSSStyleSheet,
   ) => void;
+  // Called when the size of a canvas is set (which clears it), before the canvas mutations kept for it are applied.
+  onCanvasResize?(canvas: HTMLCanvasElement): void;
   // Similar to the `afterAppend` callback in the `rrweb-snapshot` package. It's a postorder traversal of the newly appended nodes.
   afterAppend?(node: Node, id: number): void;
 };
@@ -108,6 +110,19 @@ export function diff(
   rrnodeMirror: Mirror = (newTree as RRDocument).mirror ||
     (newTree.ownerDocument as RRDocument).mirror,
 ) {
+  diffNode(oldTree, newTree, replayer, rrnodeMirror);
+}
+
+/**
+ * Same as `diff`, but returns the node that ends up in the old tree's place
+ * (a replacement when the node types did not match).
+ */
+function diffNode(
+  oldTree: Node,
+  newTree: IRRNode,
+  replayer: ReplayerHandler,
+  rrnodeMirror: Mirror,
+): Node {
   oldTree = diffBeforeUpdatingChildren(
     oldTree,
     newTree,
@@ -118,6 +133,7 @@ export function diff(
   diffChildren(oldTree, newTree, replayer, rrnodeMirror);
 
   diffAfterUpdatingChildren(oldTree, newTree, replayer);
+  return oldTree;
 }
 
 /**
@@ -201,7 +217,7 @@ function diffBeforeUpdatingChildren(
        * by running `diffProps` on the parent node before `diffChildren` is called,
        * we can ensure that the correct attributes (and therefore styles) have applied to parent nodes
        */
-      diffProps(oldElement, newRRElement, rrnodeMirror);
+      diffProps(oldElement, newRRElement, rrnodeMirror, replayer);
       break;
     }
   }
@@ -333,6 +349,7 @@ function diffProps(
   oldTree: HTMLElement,
   newTree: IRRElement,
   rrnodeMirror: Mirror,
+  replayer?: ReplayerHandler,
 ) {
   const oldAttributes = oldTree.attributes;
   const newAttributes = newTree.attributes;
@@ -354,6 +371,21 @@ function diffProps(
     } else if (newTree.tagName === 'IFRAME' && name === 'srcdoc') continue;
     else {
       try {
+        if (
+          newTree.tagName === 'CANVAS' &&
+          (name === 'width' || name === 'height')
+        )
+          replayer?.onCanvasResize?.(oldTree as HTMLCanvasElement);
+        // In Chrome, setting an unchanged `type` on a <style> drops the rules
+        // added to its sheet with insertRule (CSS-in-JS). Other attributes are
+        // not skipped: for example setting a canvas width/height resets its
+        // bitmap even to the same value.
+        if (
+          newTree.tagName === 'STYLE' &&
+          name === 'type' &&
+          oldTree.getAttribute(name) === newValue
+        )
+          continue;
         oldTree.setAttribute(name, newValue);
       } catch (err) {
         // We want to continue diffing so we quietly catch
@@ -370,14 +402,191 @@ function diffProps(
   newTree.scrollTop && (oldTree.scrollTop = newTree.scrollTop);
 }
 
+function prepareHeadChildren(
+  head: Node,
+  oldChildren: Node[],
+  newChildren: IRRNode[],
+  replayer: ReplayerHandler,
+  rrnodeMirror: Mirror,
+): boolean {
+  const { mirror } = replayer;
+  const oldPositions = new Map(
+    oldChildren.map((node, index) => [mirror.getId(node), index]),
+  );
+  const retained: number[] = [];
+  const newIds = new Set<number>();
+  let inOrder = true;
+  for (const child of newChildren) {
+    const id = rrnodeMirror.getId(child);
+    if (id < 0 || newIds.has(id)) return false;
+    newIds.add(id);
+    const position = oldPositions.get(id);
+    const node = mirror.getNode(id);
+    if (position === undefined) {
+      if (node) return false; // A retained node can move between parents.
+      continue;
+    }
+    if (node !== oldChildren[position] || !sameNodeType(node, child))
+      return false;
+    if (position < (retained[retained.length - 1] ?? -1)) inOrder = false;
+    retained.push(position);
+  }
+
+  // The existing diff handles initial builds and seeks with mostly new children.
+  if (
+    inOrder ||
+    retained.length < 0.9 * Math.max(oldChildren.length, newChildren.length)
+  )
+    return false;
+  if (
+    oldPositions.size !== oldChildren.length ||
+    oldChildren.some((node) => {
+      const id = mirror.getId(node);
+      if (id < 0 || mirror.getNode(id) !== node) return true;
+      return !newIds.has(id) && !canRemoveHeadChild(node, mirror, rrnodeMirror);
+    })
+  )
+    return false;
+
+  const stationary = findStationaryHeadChildren(retained, oldChildren);
+  if (!stationary) return false;
+  for (const node of oldChildren) {
+    if (!newIds.has(mirror.getId(node))) {
+      head.removeChild(node);
+      mirror.removeNodeFromMap(node);
+    }
+  }
+  let anchor: Node | null = null;
+  for (let index = retained.length - 1; index >= 0; index--) {
+    const node = oldChildren[retained[index]];
+    if (!stationary.has(index)) head.insertBefore(node, anchor);
+    anchor = node;
+  }
+  return true;
+}
+
+function canRemoveHeadChild(
+  node: Node,
+  mirror: NodeMirror,
+  rrnodeMirror: Mirror,
+): boolean {
+  if (rrnodeMirror.getNode(mirror.getId(node)) || (node as Element).shadowRoot)
+    return false;
+  if (!node.firstChild) return true;
+
+  // A style can be removed early if none of its text nodes survive elsewhere.
+  return (
+    node.nodeName === 'STYLE' &&
+    Array.from(node.childNodes).every(
+      (child) =>
+        child.nodeType === child.TEXT_NODE &&
+        !rrnodeMirror.getNode(mirror.getId(child)),
+    )
+  );
+}
+
+function findStationaryHeadChildren(
+  retained: number[],
+  oldChildren: Node[],
+): Set<number> | undefined {
+  const stationary = new Set<number>();
+  let start = 0;
+  let lowerBound = -1;
+  // Protected children are anchors. Moving a stylesheet can discard CSSOM rules.
+  for (let end = 0; end <= retained.length; end++) {
+    const node = oldChildren[retained[end]];
+    if (
+      node &&
+      node.nodeType === node.ELEMENT_NODE &&
+      (node as Element).matches(
+        'meta:not([http-equiv]), link:not([rel~="stylesheet" i])',
+      )
+    )
+      continue;
+
+    const upperBound = retained[end] ?? oldChildren.length;
+    if (upperBound <= lowerBound) return undefined;
+    if (end < retained.length) stationary.add(end);
+    if (start < end) {
+      markIncreasingPositions(
+        retained,
+        start,
+        end,
+        lowerBound,
+        upperBound,
+        stationary,
+      );
+    }
+    start = end + 1;
+    lowerBound = upperBound;
+  }
+  return stationary;
+}
+
+// Keep the longest increasing subsequence between adjacent protected siblings.
+function markIncreasingPositions(
+  positions: number[],
+  start: number,
+  end: number,
+  lowerBound: number,
+  upperBound: number,
+  stationary: Set<number>,
+): void {
+  const tails: number[] = [];
+  const previous: number[] = [];
+  for (let index = start; index < end; index++) {
+    if (positions[index] <= lowerBound || positions[index] >= upperBound)
+      continue;
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (positions[tails[middle]] < positions[index]) low = middle + 1;
+      else high = middle;
+    }
+    previous[index - start] = low > 0 ? tails[low - 1] : -1;
+    tails[low] = index;
+  }
+  for (
+    let index = tails[tails.length - 1];
+    index >= 0;
+    index = previous[index - start]
+  ) {
+    stationary.add(index);
+  }
+}
+
 function diffChildren(
   oldTree: Node,
   newTree: IRRNode,
   replayer: ReplayerHandler,
   rrnodeMirror: Mirror,
 ) {
-  const oldChildren: (Node | undefined)[] = Array.from(oldTree.childNodes);
+  let children = Array.from(oldTree.childNodes);
   const newChildren = newTree.childNodes;
+  // Moving a link or style element can rebuild its stylesheet, even within the
+  // same head. In a large head, move only what is out of order.
+  if (
+    oldTree.nodeName === 'HEAD' &&
+    Math.min(children.length, newChildren.length) >= 100
+  ) {
+    try {
+      if (
+        prepareHeadChildren(
+          oldTree,
+          children,
+          newChildren,
+          replayer,
+          rrnodeMirror,
+        )
+      )
+        children = Array.from(oldTree.childNodes);
+    } catch (error) {
+      console.warn(error);
+      children = Array.from(oldTree.childNodes);
+    }
+  }
+  const oldChildren: (Node | undefined)[] = children;
   if (oldChildren.length === 0 && newChildren.length === 0) return;
   let oldStartIndex = 0,
     oldEndIndex = oldChildren.length - 1,
@@ -525,8 +734,9 @@ function diffChildren(
   let oldChild = oldTree.firstChild;
   let newChild = newTree.firstChild;
   while (oldChild !== null && newChild !== null) {
-    diff(oldChild, newChild, replayer, rrnodeMirror);
-    oldChild = oldChild.nextSibling;
+    // A node of another type is replaced, and the old one is then detached
+    // and has no siblings: carry on from the replacement.
+    oldChild = diffNode(oldChild, newChild, replayer, rrnodeMirror).nextSibling;
     newChild = newChild.nextSibling;
   }
 }

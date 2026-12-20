@@ -514,6 +514,101 @@ describe('diff algorithm for rrdom', () => {
       diff(element, rrIframe, replayer);
       expect(element.getAttribute('srcdoc')).toBe(null);
     });
+
+    it('never sets srcdoc, even when no document of the iframe is in the tree (RP2)', () => {
+      // recorded srcdoc is raw, unmasked HTML: a seek must not load it
+      const element = document.createElement('iframe');
+      const rrDocument = new RRDocument();
+      const rrIframe = rrDocument.createElement('iframe');
+      rrDocument.mirror.add(
+        rrIframe,
+        Object.assign({}, elementSn, { tagName: 'iframe' }),
+      );
+      rrIframe.attributes['srcdoc'] = '<img src=x onerror="alert(1)">';
+      const setAttribute = vi.spyOn(element, 'setAttribute');
+
+      diff(element, rrIframe, replayer);
+      diff(element, rrIframe, replayer);
+      expect(setAttribute).not.toHaveBeenCalledWith(
+        'srcdoc',
+        expect.anything(),
+      );
+      expect(element.hasAttribute('srcdoc')).toBe(false);
+    });
+
+    describe('unchanged attributes (RP2)', () => {
+      const rrElement = (
+        tagName: string,
+        attributes: Record<string, string>,
+      ) => {
+        const rrDocument = new RRDocument();
+        const rrNode = rrDocument.createElement(tagName);
+        rrDocument.mirror.add(
+          rrNode,
+          Object.assign({}, elementSn, { tagName: tagName.toUpperCase() }),
+        );
+        rrNode.attributes = attributes;
+        return rrNode;
+      };
+
+      // In Chrome, setting `type` on a <style> again drops the rules added to
+      // its sheet with insertRule (CSS-in-JS).
+      it('does not set an unchanged type on a style element', () => {
+        const element = document.createElement('style');
+        mirror.add(element, Object.assign({}, elementSn, { tagName: 'STYLE' }));
+        element.setAttribute('type', 'text/css');
+        const rrNode = rrElement('style', { type: 'text/css' });
+
+        const setAttribute = vi.spyOn(element, 'setAttribute');
+        diff(element, rrNode, replayer);
+        expect(setAttribute).not.toHaveBeenCalled();
+
+        rrNode.attributes = { type: 'text/plain' };
+        diff(element, rrNode, replayer);
+        expect(setAttribute).toHaveBeenCalledWith('type', 'text/plain');
+      });
+
+      it('still sets an unchanged attribute elsewhere: a canvas width or height resets the bitmap', () => {
+        const element = document.createElement('canvas');
+        mirror.add(
+          element,
+          Object.assign({}, elementSn, { tagName: 'CANVAS' }),
+        );
+        element.setAttribute('width', '200');
+        element.setAttribute('height', '100');
+        const rrNode = rrElement('canvas', { width: '200', height: '100' });
+
+        const setAttribute = vi.spyOn(element, 'setAttribute');
+        diff(element, rrNode, replayer);
+        expect(setAttribute).toHaveBeenCalledWith('width', '200');
+        expect(setAttribute).toHaveBeenCalledWith('height', '100');
+      });
+
+      it('tells the replayer when a canvas is resized, before its frames are applied', () => {
+        const element = document.createElement('canvas');
+        mirror.add(
+          element,
+          Object.assign({}, elementSn, { tagName: 'CANVAS' }),
+        );
+        const onCanvasResize = vi.fn();
+        const rrNode = rrElement('canvas', { width: '10', 'data-x': '1' });
+
+        diff(element, rrNode, { ...replayer, onCanvasResize });
+        expect(onCanvasResize).toHaveBeenCalledTimes(1);
+        expect(onCanvasResize).toHaveBeenCalledWith(element);
+      });
+
+      it('still sets an unchanged type on other elements', () => {
+        const element = document.createElement('input');
+        mirror.add(element, Object.assign({}, elementSn, { tagName: 'INPUT' }));
+        element.setAttribute('type', 'text');
+        const rrNode = rrElement('input', { type: 'text' });
+
+        const setAttribute = vi.spyOn(element, 'setAttribute');
+        diff(element, rrNode, replayer);
+        expect(setAttribute).toHaveBeenCalledWith('type', 'text');
+      });
+    });
   });
 
   describe('diff children', () => {
@@ -1181,6 +1276,142 @@ describe('diff algorithm for rrdom', () => {
       expect(mirror.getId(node.childNodes[1])).toEqual(3);
       expect(node.childNodes[0].childNodes.length).toEqual(1);
       expect(mirror.getId(node.childNodes[0].childNodes[0])).toEqual(2);
+    });
+  });
+
+  describe('diff children after a node was replaced (RP2)', () => {
+    // Some extensions append elements that share one node id (e.g. style
+    // elements). When one of them has to be replaced by a node of another type,
+    // the old node is detached and has no siblings; the diff has to go on from
+    // the replacement, or the siblings after it keep stale attributes.
+    it('goes on diffing the siblings after a replaced node', () => {
+      const parent = document.createElement('p');
+      mirror.add(
+        parent,
+        Object.assign({}, elementSn, { tagName: 'P', id: 100 }),
+      );
+      for (let i = 0; i < 4; i++) {
+        const child = document.createElement('div');
+        mirror.add(child, Object.assign({}, elementSn, { id: 1 }));
+        parent.appendChild(child);
+      }
+      const rrDocument = new RRDocument();
+      const rrParent = rrDocument.createElement('p');
+      rrDocument.mirror.add(
+        rrParent,
+        Object.assign({}, elementSn, { tagName: 'P', id: 100 }),
+      );
+      ['div', 'div', 'span', 'div', 'div'].forEach((tagName, i) => {
+        const rrChild = rrDocument.createElement(tagName);
+        rrChild.attributes = { 'data-n': String(i) };
+        rrDocument.mirror.add(
+          rrChild,
+          Object.assign({}, elementSn, {
+            tagName: tagName.toUpperCase(),
+            id: 1,
+          }),
+        );
+        rrParent.appendChild(rrChild);
+      });
+
+      diff(parent, rrParent, replayer);
+
+      const children = Array.from(parent.children);
+      expect(children.map((c) => c.tagName)).toEqual([
+        'DIV',
+        'DIV',
+        'SPAN',
+        'DIV',
+      ]);
+      // the node after the replaced one was diffed as well
+      expect(children.map((c) => c.getAttribute('data-n'))).toEqual([
+        '0',
+        '1',
+        '2',
+        '3',
+      ]);
+    });
+  });
+
+  describe('diff a large head (RP2)', () => {
+    const SN = (tagName: string, id: number) =>
+      Object.assign({}, elementSn, { tagName, id });
+    const build = (
+      rrDocument: RRDocument | undefined,
+      ids: { tag: string; id: number }[],
+    ) => {
+      const head = rrDocument
+        ? rrDocument.createElement('head')
+        : document.createElement('head');
+      if (rrDocument) rrDocument.mirror.add(head as RRNode, SN('HEAD', 1));
+      else mirror.add(head, SN('HEAD', 1));
+      for (const { tag, id } of ids) {
+        const child = (rrDocument ?? document).createElement(tag);
+        if (rrDocument)
+          rrDocument.mirror.add(child as RRNode, SN(tag.toUpperCase(), id));
+        else mirror.add(child as Node, SN(tag.toUpperCase(), id));
+        (head as Node).appendChild(child as Node);
+      }
+      return head;
+    };
+    const STYLES = Array.from({ length: 120 }, (_, i) => ({
+      tag: 'style',
+      id: 100 + i,
+    }));
+
+    it('moves the one meta that is out of order, not the styles', () => {
+      const oldHead = build(undefined, [
+        { tag: 'meta', id: 10 },
+        ...STYLES,
+      ]) as HTMLElement;
+      const styles = Array.from(oldHead.querySelectorAll('style'));
+      const rrDocument = new RRDocument();
+      const rrHead = build(rrDocument, [
+        { tag: 'meta', id: 11 },
+        ...STYLES,
+        { tag: 'meta', id: 10 },
+        { tag: 'meta', id: 12 },
+      ]) as unknown as RRNode;
+
+      const insertBefore = vi.spyOn(oldHead, 'insertBefore');
+      diff(oldHead, rrHead, replayer);
+
+      const result = Array.from(oldHead.children);
+      expect(result.map((c) => mirror.getId(c))).toEqual([
+        11,
+        ...STYLES.map((s) => s.id),
+        10,
+        12,
+      ]);
+      // every style is the node it was
+      expect(result.slice(1, 121)).toEqual(styles);
+      // a style that moved would lose the rules added to its sheet
+      const moved = insertBefore.mock.calls
+        .map(([node]) => node as Element)
+        .filter((n) => n.tagName === 'STYLE');
+      expect(moved).toEqual([]);
+    });
+
+    it('falls back to the keyed diff when stylesheets changed their order', () => {
+      const oldHead = build(undefined, [
+        { tag: 'meta', id: 10 },
+        ...STYLES,
+        { tag: 'style', id: 300 },
+      ]) as HTMLElement;
+      // a style that has to move relative to another style: the old diff runs
+      const rrDocument = new RRDocument();
+      const reordered = [STYLES[1], STYLES[0], ...STYLES.slice(2)];
+      const rrHead = build(rrDocument, [
+        { tag: 'meta', id: 10 },
+        ...reordered,
+        { tag: 'style', id: 300 },
+      ]) as unknown as RRNode;
+      diff(oldHead, rrHead, replayer);
+      expect(Array.from(oldHead.children).map((c) => mirror.getId(c))).toEqual([
+        10,
+        ...reordered.map((s) => s.id),
+        300,
+      ]);
     });
   });
 
