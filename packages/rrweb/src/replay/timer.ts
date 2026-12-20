@@ -13,17 +13,20 @@ export class Timer {
   private raf: number | true | null = null;
   private lastTimestamp: number;
   private onExhausted?: () => void;
+  private onError?: (error: unknown) => void;
 
   constructor(
     actions: actionWithDelay[] = [],
     config: {
       speed: number;
       onExhausted?: () => void;
+      onError?: (error: unknown) => void;
     },
   ) {
     this.actions = actions;
     this.speed = config.speed;
     this.onExhausted = config.onExhausted;
+    this.onError = config.onError;
   }
 
   /**
@@ -70,7 +73,17 @@ export class Timer {
 
       if (this.timeOffset >= action.delay) {
         this.actions.shift();
-        action.doAction();
+        try {
+          action.doAction();
+        } catch (error) {
+          // One throwing event must not stop the frame loop: the remaining
+          // actions still have to run and the next frame must be scheduled.
+          try {
+            this.onError?.(error);
+          } catch (e) {
+            // a failing reporter (e.g. a user logger) must not stop playback
+          }
+        }
       } else {
         break;
       }

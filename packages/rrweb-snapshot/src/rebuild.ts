@@ -89,12 +89,22 @@ export function createCache(): BuildCache {
   };
 }
 
+/**
+ * Elements built as a `div` because `createElement` refused their tag name,
+ * mapped to the recorded tag name. Lets rrdom's `sameNodeType` treat such a
+ * `div` as the element it stands for, so a seek does not replace it every time.
+ */
+export const fallbackTagNames = new WeakMap<Node, string>();
+
 const REBUILD_TARGET_ERROR =
   'rrweb-snapshot.rebuild() cannot rebuild into an unprotected browser document. Use rebuildIntoSandboxedIframe() or set UNSAFE_allowUnprotectedRebuild: true only when you accept the script-execution risk.';
 const SANDBOXED_IFRAME_ROOT_ERROR =
   'rrweb-snapshot.createSandboxedIframe() requires root to be connected to a document before creating a sandboxed iframe.';
 
-const sandboxedRebuildDocuments = new WeakSet<Document>();
+// Track the iframe ELEMENT, not its document: the browser may replace the
+// iframe's initial about:blank document (Firefox ESR after insertion, every
+// browser when the iframe is re-attached), and the element stays the same.
+const sandboxedRebuildIframes = new WeakSet<HTMLIFrameElement>();
 
 /**
  * Options used to rebuild a serialized snapshot into a live document.
@@ -180,9 +190,11 @@ function assertRebuildTargetAllowed(options: RebuildOptions): void {
     return;
   }
 
+  const frameElement = win.frameElement;
   if (
-    sandboxedRebuildDocuments.has(options.doc) &&
-    isSupportedSandboxedIframe(win.frameElement)
+    frameElement &&
+    sandboxedRebuildIframes.has(frameElement as HTMLIFrameElement) &&
+    isSupportedSandboxedIframe(frameElement)
   ) {
     return;
   }
@@ -339,12 +351,24 @@ function buildNode(
           doc.defaultView?.customElements &&
           // If the custom element hasn't been defined yet
           !doc.defaultView.customElements.get(n.tagName)
-        )
-          doc.defaultView.customElements.define(
-            n.tagName,
-            class extends doc.defaultView.HTMLElement {},
-          );
-        node = doc.createElement(tagName);
+        ) {
+          try {
+            doc.defaultView.customElements.define(
+              n.tagName,
+              class extends doc.defaultView.HTMLElement {},
+            );
+          } catch (e) {
+            // invalid custom element name (e.g. Electron's <webview>): the
+            // element is still built, just not as a defined custom element
+          }
+        }
+        try {
+          node = doc.createElement(tagName);
+        } catch (e) {
+          // not a valid element name at all
+          node = doc.createElement('div');
+          fallbackTagNames.set(node, n.tagName.toUpperCase());
+        }
       }
       /**
        * Attribute names start with `rr_` are internal attributes added by rrweb.
@@ -556,7 +580,8 @@ function buildNode(
       }
       return doc.createTextNode(n.textContent);
     case NodeType.CDATA:
-      return doc.createCDATASection(n.textContent);
+      // createCDATASection throws NotSupportedError in HTML documents
+      return doc.createTextNode(n.textContent);
     case NodeType.Comment:
       return doc.createComment(n.textContent);
     default:
@@ -613,6 +638,9 @@ export function buildNodeWithSN(
     // close before open to make sure document was closed
     doc.close();
     doc.open();
+    // open() may have been skipped (e.g. after a parser abort), leaving the
+    // previous rebuild in place; appending a second root would then throw
+    while (doc.firstChild) doc.removeChild(doc.firstChild);
     if (
       n.compatMode === 'BackCompat' &&
       n.childNodes &&
@@ -645,48 +673,53 @@ export function buildNodeWithSN(
     !skipChild
   ) {
     for (const childN of n.childNodes) {
-      const childNode = buildNodeWithSN(childN, {
-        doc,
-        mirror,
-        skipChild: false,
-        hackCss,
-        afterAppend,
-        cache,
-      });
-      if (!childNode) {
-        console.warn('Failed to rebuild', childN);
-        continue;
-      }
-
-      if (childN.isShadow && isElement(node) && node.shadowRoot) {
-        node.shadowRoot.appendChild(childNode);
-      } else if (
-        n.type === NodeType.Document &&
-        childN.type == NodeType.Element
-      ) {
-        const htmlElement = childNode as HTMLElement;
-        let body: HTMLBodyElement | null = null;
-        htmlElement.childNodes.forEach((child) => {
-          if (child.nodeName === 'BODY') body = child as HTMLBodyElement;
+      // one node that cannot be built costs only its own subtree
+      try {
+        const childNode = buildNodeWithSN(childN, {
+          doc,
+          mirror,
+          skipChild: false,
+          hackCss,
+          afterAppend,
+          cache,
         });
-        if (body) {
-          // this branch solves a problem in Firefox where css transitions are incorrectly
-          // being applied upon rebuild.  Presumably FF doesn't finished parsing the styles
-          // in time, and applies e.g. a default margin:0 to elements which have a non-zero
-          // margin set in CSS, along with a transition on them
-          htmlElement.removeChild(body);
-          // append <head> and <style>s
-          node.appendChild(childNode);
-          // now append <body>
-          htmlElement.appendChild(body);
+        if (!childNode) {
+          console.warn('Failed to rebuild', childN);
+          continue;
+        }
+
+        if (childN.isShadow && isElement(node) && node.shadowRoot) {
+          node.shadowRoot.appendChild(childNode);
+        } else if (
+          n.type === NodeType.Document &&
+          childN.type == NodeType.Element
+        ) {
+          const htmlElement = childNode as HTMLElement;
+          let body: HTMLBodyElement | null = null;
+          htmlElement.childNodes.forEach((child) => {
+            if (child.nodeName === 'BODY') body = child as HTMLBodyElement;
+          });
+          if (body) {
+            // this branch solves a problem in Firefox where css transitions are incorrectly
+            // being applied upon rebuild.  Presumably FF doesn't finished parsing the styles
+            // in time, and applies e.g. a default margin:0 to elements which have a non-zero
+            // margin set in CSS, along with a transition on them
+            htmlElement.removeChild(body);
+            // append <head> and <style>s
+            node.appendChild(childNode);
+            // now append <body>
+            htmlElement.appendChild(body);
+          } else {
+            node.appendChild(childNode);
+          }
         } else {
           node.appendChild(childNode);
         }
-      } else {
-        node.appendChild(childNode);
-      }
-      if (afterAppend) {
-        afterAppend(childNode, childN.id);
+        if (afterAppend) {
+          afterAppend(childNode, childN.id);
+        }
+      } catch (error) {
+        console.warn('Failed to rebuild', childN, error);
       }
     }
   }
@@ -799,7 +832,7 @@ export function createSandboxedIframe(
     throw new Error(SANDBOXED_IFRAME_ROOT_ERROR);
   }
 
-  sandboxedRebuildDocuments.add(doc);
+  sandboxedRebuildIframes.add(iframe);
 
   return iframe;
 }

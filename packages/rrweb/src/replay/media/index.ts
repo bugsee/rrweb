@@ -207,7 +207,8 @@ export class MediaManager {
         // i.e. media will eventually start to play when data is loaded
         // 'canplay' event fires even when currentTime attribute changes which may lead to
         // unexpected behavior
-        void target.play();
+        // play() may reject (autoplay policy, interrupted by pause())
+        void target.play()?.catch(() => undefined);
       } else {
         target.pause();
       }

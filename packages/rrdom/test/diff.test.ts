@@ -1716,9 +1716,10 @@ describe('diff algorithm for rrdom', () => {
 
       rrNode = rrDocument.createCDATASection('');
       rrDocument.mirror.add(rrNode, getDefaultSN(rrNode, 3));
-      expect(() =>
-        createOrGetNode(rrNode, mirror, rrDocument.mirror),
-      ).toThrowErrorMatchingInlineSnapshot(`DOMException {}`);
+      // createCDATASection throws in HTML documents: built as a Text node
+      result = createOrGetNode(rrNode, mirror, rrDocument.mirror);
+      expect(result).toBeInstanceOf(Text);
+      expect(mirror.getId(result)).toBe(3);
     });
 
     it('create a DocumentType from RRDocumentType', () => {
@@ -1755,6 +1756,87 @@ describe('diff algorithm for rrdom', () => {
       expect(result).toEqual(text);
       // To make sure the existed text node is used.
       expect(mirror.getMeta(result)).toEqual(mirror.getMeta(text));
+    });
+  });
+
+  describe('CDATA sections (RP1)', () => {
+    it('createOrGetNode builds a Text node: createCDATASection throws in HTML documents', () => {
+      const rrDocument = new RRDocument();
+      const rrNode = rrDocument.createCDATASection('a < b');
+      rrDocument.mirror.add(rrNode, {
+        id: 77,
+        type: RRNodeType.CDATA,
+        textContent: 'a < b',
+      });
+      const result = createOrGetNode(rrNode, mirror, rrDocument.mirror);
+      expect(result.nodeType).toBe(Node.TEXT_NODE);
+      expect((result as Node as Text).data).toBe('a < b');
+      expect(mirror.getId(result)).toBe(77);
+    });
+
+    it('a Text node counts as the same type as an RRCDATASection (no replace on every seek)', () => {
+      const rrdom = new RRDocument();
+      expect(
+        sameNodeType(
+          document.createTextNode('x'),
+          rrdom.createCDATASection('x'),
+        ),
+      ).toBe(true);
+      expect(
+        sameNodeType(
+          document.createComment('x'),
+          rrdom.createCDATASection('x'),
+        ),
+      ).toBe(false);
+    });
+  });
+
+  describe('refused tag names (RP1)', () => {
+    it('createOrGetNode falls back to a div, which sameNodeType keeps matching', () => {
+      const rrDocument = new RRDocument();
+      const rrNode = rrDocument.createElement('A<B');
+      rrDocument.mirror.add(rrNode, { ...elementSn, tagName: 'A<B', id: 88 });
+      const result = createOrGetNode(rrNode, mirror, rrDocument.mirror);
+      expect((result as Node as HTMLElement).tagName).toBe('DIV');
+      expect(sameNodeType(result, rrNode)).toBe(true);
+      // seeking again reuses the node instead of replacing it
+      expect(createOrGetNode(rrNode, mirror, rrDocument.mirror)).toBe(result);
+      // a plain div is not the stand-in for that tag name
+      expect(sameNodeType(document.createElement('div'), rrNode)).toBe(false);
+    });
+  });
+
+  describe('media play() rejections (RP1)', () => {
+    it('does not leave an unhandled rejection when play() rejects during a diff', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const rrDocument = new RRDocument();
+        const rrVideo = rrDocument.createElement('video') as RRMediaElement;
+        rrDocument.mirror.add(rrVideo, {
+          ...elementSn,
+          tagName: 'VIDEO',
+          id: 9,
+        });
+        rrVideo.paused = false;
+        const video = document.createElement('video');
+        mirror.add(video, { ...elementSn, tagName: 'VIDEO', id: 9 });
+        video.play = () => Promise.reject(new Error('NotAllowedError'));
+        const replayer = {
+          mirror,
+          applyCanvas: () => undefined,
+          applyInput: () => undefined,
+          applyScroll: () => undefined,
+          applyStyleSheetMutation: () => undefined,
+          afterAppend: () => undefined,
+        } as unknown as ReplayerHandler;
+        diff(video, rrVideo, replayer);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+      expect(unhandled).toEqual([]);
     });
   });
 

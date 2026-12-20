@@ -340,15 +340,12 @@ describe('rebuild', function () {
 
       try {
         expect(() =>
-          rebuildIntoSandboxedIframe(simpleSnapshot, {
-            root,
-            cache,
-            mirror,
-            afterAppend: () => {
-              throw new Error('after append failed');
-            },
-          }),
-        ).toThrow('after append failed');
+          rebuildIntoSandboxedIframe(
+            // a Document without childNodes: the build itself throws
+            { ...simpleSnapshot, childNodes: undefined } as never,
+            { root, cache, mirror },
+          ),
+        ).toThrow();
 
         expect(createdIframe).toBeDefined();
         expect(root.contains(createdIframe!)).toBe(false);
@@ -382,6 +379,168 @@ describe('rebuild', function () {
       ).toThrow('root to be connected to a document');
 
       expect(root.querySelector('iframe')).toBeNull();
+    });
+  });
+
+  describe('replay stability (RP1)', () => {
+    it('rebuilds CDATA as a Text node: createCDATASection throws in HTML documents', () => {
+      const root = document.createElement('div');
+      document.body.appendChild(root);
+      const restore = mockCreatedIframeSandboxDomApi();
+      try {
+        const iframe = createSandboxedIframe({ root });
+        const snapshot = {
+          id: 1,
+          type: NodeType.Document,
+          childNodes: [
+            {
+              id: 2,
+              type: NodeType.Element,
+              tagName: 'html',
+              attributes: {},
+              childNodes: [
+                {
+                  id: 3,
+                  type: NodeType.Element,
+                  tagName: 'body',
+                  attributes: {},
+                  childNodes: [
+                    { id: 4, type: NodeType.CDATA, textContent: 'a < b' },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        rebuild(snapshot as never, {
+          doc: iframe.contentDocument!,
+          cache,
+          mirror,
+        });
+        const built = mirror.getNode(4)!;
+        expect(built.nodeType).toBe(3);
+        expect(built.textContent).toBe('a < b');
+      } finally {
+        restore();
+        root.remove();
+      }
+    });
+
+    it('still accepts a sandboxed iframe whose document was replaced', () => {
+      const root = document.createElement('div');
+      document.body.appendChild(root);
+      const restore = mockCreatedIframeSandboxDomApi();
+      try {
+        const iframe = createSandboxedIframe({ root });
+        // the browser swaps the document (Firefox ESR after insertion, any
+        // browser after a re-attach); the frame element stays the same
+        const replaced = document.implementation.createHTMLDocument('');
+        Object.defineProperty(replaced, 'defaultView', {
+          value: { frameElement: iframe },
+        });
+        expect(() =>
+          rebuild(simpleSnapshot, { doc: replaced, cache, mirror }),
+        ).not.toThrow(/unprotected/);
+      } finally {
+        restore();
+        root.remove();
+      }
+    });
+
+    it('does not accept a document whose frame element was not created by createSandboxedIframe', () => {
+      const iframe = document.createElement('iframe');
+      setIframeSandbox(iframe, 'allow-same-origin');
+      const fake = document.implementation.createHTMLDocument('');
+      Object.defineProperty(fake, 'defaultView', {
+        value: { frameElement: iframe },
+      });
+      expect(() =>
+        rebuild(simpleSnapshot, { doc: fake, cache, mirror }),
+      ).toThrow(/unprotected/);
+    });
+
+    it('survives an invalid custom element name', () => {
+      const node = buildNodeWithSN(
+        {
+          id: 20,
+          type: NodeType.Element,
+          tagName: 'webview',
+          isCustom: true,
+          attributes: {},
+          childNodes: [],
+        },
+        { doc: document, mirror, hackCss: true, cache },
+      );
+      expect(node).not.toBeNull();
+      expect(node!.nodeName.toLowerCase()).toBe('webview');
+    });
+
+    it('survives a tag name that createElement refuses', () => {
+      const node = buildNodeWithSN(
+        {
+          id: 21,
+          type: NodeType.Element,
+          tagName: 'a<b',
+          attributes: {},
+          childNodes: [],
+        },
+        { doc: document, mirror, hackCss: true, cache },
+      );
+      expect(node).not.toBeNull();
+    });
+
+    it('one child that cannot be built costs only its own subtree', () => {
+      const snapshot = {
+        id: 30,
+        type: NodeType.Element,
+        tagName: 'div',
+        attributes: {},
+        childNodes: [
+          {
+            id: 31,
+            type: NodeType.Element,
+            tagName: 'p',
+            attributes: {},
+            childNodes: [],
+          },
+          { id: 32, type: NodeType.Element, tagName: 'span', attributes: {} },
+          {
+            id: 33,
+            type: NodeType.Element,
+            tagName: 'b',
+            attributes: {},
+            childNodes: [],
+          },
+        ],
+      };
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const node = buildNodeWithSN(snapshot as never, {
+        doc: document,
+        mirror,
+        hackCss: true,
+        cache,
+      }) as HTMLElement;
+      expect(Array.from(node.children).map((c) => c.tagName)).toEqual([
+        'P',
+        'B',
+      ]);
+    });
+
+    it('clears leftover children when document.open() did not', () => {
+      const doc = document.implementation.createHTMLDocument('');
+      expect(doc.childNodes.length).toBeGreaterThan(0);
+      vi.spyOn(doc, 'open').mockImplementation(() => doc);
+      vi.spyOn(doc, 'close').mockImplementation(() => undefined);
+      expect(() =>
+        buildNodeWithSN(simpleSnapshot as never, {
+          doc,
+          mirror,
+          hackCss: true,
+          cache,
+        }),
+      ).not.toThrow();
+      expect(doc.childNodes.length).toBe(1);
+      expect(doc.documentElement.childNodes.length).toBe(1);
     });
   });
 

@@ -350,6 +350,7 @@ export class Replayer {
     const timer = new Timer([], {
       speed: this.config.speed,
       onExhausted: this.onTimerExhausted,
+      onError: (error) => this.warn('An event failed to replay', error),
     });
     const unpackFn = config && config.unpackFn;
     const initialEvents = (
@@ -426,7 +427,7 @@ export class Replayer {
           return;
         }
         this.firstFullSnapshot = firstFullsnapshot;
-        this.rebuildFullSnapshot(
+        this.rebuildFullSnapshotSafe(
           firstFullsnapshot as fullSnapshotEvent & { timestamp: number },
         );
         this.iframe.contentWindow?.scrollTo(
@@ -688,7 +689,11 @@ export class Replayer {
         this.debug('Event received out of order', event, 'after', nextEvent);
       } else {
         // isSync e.g. live replay 'catchup'
-        this.getCastFn(event, true)();
+        try {
+          this.getCastFn(event, true)();
+        } catch (error) {
+          this.warn('An event failed to replay', error);
+        }
       }
     } else if (timer.isActive()) {
       addDelay(event, baselineTime);
@@ -802,8 +807,13 @@ export class Replayer {
         default:
           break;
       }
-      const castFn = this.getCastFn(event, true);
-      castFn();
+      try {
+        const castFn = this.getCastFn(event, true);
+        castFn();
+      } catch (error) {
+        // one throwing event must not abort the rest of a seek
+        this.warn('An event failed to replay', error);
+      }
     }
   };
 
@@ -847,13 +857,18 @@ export class Replayer {
           }
           this.mediaManager.reset();
           this.styleSheetMap.clear();
-          this.rebuildFullSnapshot(event, isSync);
+          this.rebuildFullSnapshotSafe(event, isSync);
           this.iframe.contentWindow?.scrollTo(event.data.initialOffset);
         };
         break;
       case EventType.IncrementalSnapshot:
         castFn = () => {
-          this.applyIncremental(event, isSync);
+          try {
+            this.applyIncremental(event, isSync);
+          } catch (error) {
+            // the skip-inactive bookkeeping below must still run
+            this.warn('An incremental event failed to replay', error);
+          }
           if (isSync) {
             // do not check skip in sync
             return;
@@ -898,12 +913,23 @@ export class Replayer {
       default:
     }
     const wrappedCastFn = () => {
+      // a throwing event must not skip the bookkeeping below (skip-inactive
+      // reset, plugin handlers, CAST_EVENT, EventCast)
       if (castFn) {
-        castFn();
+        try {
+          castFn();
+        } catch (error) {
+          this.warn('An event failed to replay', error);
+        }
       }
 
       for (const plugin of this.config.plugins || []) {
-        if (plugin.handler) plugin.handler(event, isSync, { replayer: this });
+        if (!plugin.handler) continue;
+        try {
+          plugin.handler(event, isSync, { replayer: this });
+        } catch (error) {
+          this.warn('A plugin handler failed', error);
+        }
       }
 
       this.service.send({ type: 'CAST_EVENT', payload: { event } });
@@ -912,6 +938,22 @@ export class Replayer {
     };
     return wrappedCastFn;
   };
+
+  /**
+   * A snapshot that cannot be rebuilt must not take the timer (or a seek)
+   * down with it: the page stays as far as it was built and later events are
+   * still applied (each one on its own, see `Timer.rafCheck`).
+   */
+  private rebuildFullSnapshotSafe(
+    event: fullSnapshotEvent & { timestamp: number },
+    isSync = false,
+  ) {
+    try {
+      this.rebuildFullSnapshot(event, isSync);
+    } catch (error) {
+      this.warn('Failed to rebuild the full snapshot', error);
+    }
+  }
 
   private rebuildFullSnapshot(
     event: fullSnapshotEvent & { timestamp: number },
@@ -961,13 +1003,21 @@ export class Replayer {
     }
 
     this.mirror.reset();
-    rebuild(event.data.node, {
-      doc: this.iframe.contentDocument,
-      afterAppend,
-      cache: this.cache,
-      mirror: this.mirror,
-      UNSAFE_allowUnprotectedRebuild: this.UNSAFE_replayCanvas,
-    });
+    try {
+      rebuild(event.data.node, {
+        doc: this.iframe.contentDocument,
+        afterAppend,
+        cache: this.cache,
+        mirror: this.mirror,
+        UNSAFE_allowUnprotectedRebuild: this.UNSAFE_replayCanvas,
+      });
+    } catch (error) {
+      // the mirror is already reset: show a blank page rather than the stale
+      // previous one that later events would no longer match
+      const doc = this.iframe.contentDocument;
+      while (doc.firstChild) doc.removeChild(doc.firstChild);
+      throw error;
+    }
     afterAppend(this.iframe.contentDocument, event.data.node.id);
 
     for (const { mutationInQueue, builtNode } of collectedIframes) {
@@ -977,12 +1027,13 @@ export class Replayer {
       );
     }
     const { documentElement, head } = this.iframe.contentDocument;
-    this.insertStyleRules(documentElement, head);
+    // a snapshot may have no <html> element
+    if (documentElement) this.insertStyleRules(documentElement, head);
     collectedDialogs.forEach((d) => applyDialogToTopLevel(d));
     if (!this.service.state.matches('playing')) {
       this.iframe.contentDocument
         .getElementsByTagName('html')[0]
-        .classList.add('rrweb-paused');
+        ?.classList.add('rrweb-paused');
     }
     this.emitter.emit(ReplayerEvents.FullsnapshotRebuilded, event);
     if (!isSync) {
@@ -1673,6 +1724,14 @@ export class Replayer {
         );
         return;
       }
+      if (mutation.node.type === NodeType.Document) {
+        // a document can only be the child of an iframe; building it here
+        // would close()/open() and wipe the replayed document
+        return this.warn(
+          'a document node was added under a parent that is not an iframe',
+          mutation,
+        );
+      }
       const afterAppend = (node: Node | RRNode, id: number) => {
         // Skip the plugin onBuild callback for virtual dom
         if (this.usingVirtualDom) return;
@@ -1901,6 +1960,14 @@ export class Replayer {
           return;
         }
         return this.warnNodeNotFound(d, mutation.id);
+      }
+      if (target.nodeType !== 1 /* Node.ELEMENT_NODE */) {
+        // text, comment, ...: no attributes (removeAttribute would throw and
+        // abort the rest of this mutation)
+        return this.warn(
+          'attributes mutation targets a node that is not an element',
+          target,
+        );
       }
       for (const attributeName in mutation.attributes) {
         if (typeof attributeName === 'string') {

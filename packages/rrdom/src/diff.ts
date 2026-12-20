@@ -1,4 +1,4 @@
-import { type Mirror as NodeMirror } from 'rrweb-snapshot';
+import { type Mirror as NodeMirror, fallbackTagNames } from 'rrweb-snapshot';
 import { NodeType as RRNodeType } from '@rrweb/types';
 import type {
   canvasMutationData,
@@ -240,7 +240,7 @@ function diffAfterUpdatingChildren(
           if (newMediaRRElement.paused !== undefined)
             newMediaRRElement.paused
               ? void oldMediaElement.pause()
-              : void oldMediaElement.play();
+              : void oldMediaElement.play()?.catch(() => undefined);
           if (newMediaRRElement.muted !== undefined)
             oldMediaElement.muted = newMediaRRElement.muted;
           if (newMediaRRElement.volume !== undefined)
@@ -558,7 +558,15 @@ export function createOrGetNode(
       tagName = SVGTagMap[tagName] || tagName;
       if (sn && 'isSVG' in sn && sn?.isSVG) {
         node = document.createElementNS(NAMESPACES['svg'], tagName);
-      } else node = document.createElement((rrNode as IRRElement).tagName);
+      } else {
+        try {
+          node = document.createElement((rrNode as IRRElement).tagName);
+        } catch (e) {
+          // a tag name createElement refuses: same fallback as rebuild()
+          node = document.createElement('div');
+          fallbackTagNames.set(node, (rrNode as IRRElement).tagName);
+        }
+      }
       break;
     }
     case RRNodeType.Text:
@@ -568,7 +576,9 @@ export function createOrGetNode(
       node = document.createComment((rrNode as IRRComment).data);
       break;
     case RRNodeType.CDATA:
-      node = document.createCDATASection((rrNode as IRRCDATASection).data);
+      // createCDATASection throws NotSupportedError in HTML documents; the
+      // replayer rebuilds CDATA as a Text node as well
+      node = document.createTextNode((rrNode as IRRCDATASection).data);
       break;
   }
 
@@ -585,11 +595,19 @@ export function createOrGetNode(
  * To check whether two nodes are the same type of node. If they are both Elements, check wether their tagNames are same or not.
  */
 export function sameNodeType(node1: Node, node2: IRRNode) {
-  if (node1.nodeType !== node2.nodeType) return false;
+  if (node1.nodeType !== node2.nodeType) {
+    // CDATA is rebuilt as a Text node (see createOrGetNode)
+    return (
+      node1.nodeType === node1.TEXT_NODE &&
+      node2.nodeType === node1.CDATA_SECTION_NODE
+    );
+  }
   return (
     node1.nodeType !== node1.ELEMENT_NODE ||
     (node1 as HTMLElement).tagName.toUpperCase() ===
-      (node2 as IRRElement).tagName
+      (node2 as IRRElement).tagName ||
+    // a div standing in for a tag name createElement refused
+    fallbackTagNames.get(node1) === (node2 as IRRElement).tagName
   );
 }
 

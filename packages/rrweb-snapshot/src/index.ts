@@ -28,6 +28,7 @@ import snapshot, {
 } from './snapshot';
 import rebuild, {
   buildNodeWithSN,
+  fallbackTagNames,
   adaptCssForReplay,
   createCache,
   createSandboxedIframe,
@@ -46,6 +47,7 @@ export {
   createSandboxedIframe,
   rebuildIntoSandboxedIframe,
   buildNodeWithSN,
+  fallbackTagNames,
   adaptCssForReplay,
   createCache,
   transformAttribute,
