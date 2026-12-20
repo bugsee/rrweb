@@ -496,12 +496,22 @@ describe('moves within one parent (P16)', () => {
       },
     ],
     [' coalesced', { mutationStorm: { snapshot: false } }],
+    // P29: the defaults (no move in place), whose synchronous checkouts once repeated a node moved in their task
+    [' no move in place', { moveInPlace: false }],
+    [
+      ' coalesced, no move in place',
+      { moveInPlace: false, mutationStorm: { snapshot: false } },
+    ],
   ];
   for (const [name, extra] of variants)
-    for (let seed = 1; seed <= 100; seed++)
+    for (
+      let seed = 1;
+      seed <= (extra.moveInPlace === false ? 300 : 200);
+      seed++
+    )
       it(`fuzz: replays the live page, seed ${seed}${name}`, async () => {
         await scenario(seed, extra, false, true);
-        expect(replay(events)).toBe(expectedFor(OPTS));
+        expect(replay(events, true)).toBe(expectedFor(OPTS));
       });
 
   // Under masks and blocks toggled on the moved elements and their ancestors, the replay can differ from the live page
@@ -570,5 +580,82 @@ describe('moves in place: review of the SDK vendoring of P13-P16 (P17)', () => {
     // one probe per move (before: every part probed every move left)
     expect(reads - atSnapshot).toBe(n);
     expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  // P29: a change made in the task that takes a checkout is not delivered to the observer yet. The snapshot is of the
+  // page as it is (the node already under its new parent); recorded after it, the move was a removal naming the old
+  // parent, which the replayer only unmaps, and an add: the node twice. The strict oracle replays as the replayer does
+  // (the lenient one removed the node wherever it was). The move goes from a later list into an earlier one, so that it
+  // is the sliced pass's own first slice (`budgetMs: 0`: about `ul#a`) that serialized it before the record came.
+  const checkoutOpts: Array<[string, Record<string, unknown>]> = [
+    ['sliced', { sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 } }],
+    [
+      'sliced, no move in place',
+      { sliceSnapshot: { budgetMs: 0 }, moveInPlace: false },
+    ],
+    ['synchronous', {}],
+    ['synchronous, no move in place', { moveInPlace: false }],
+    [
+      'synchronous, coalesced, no move in place',
+      {
+        moveInPlace: false,
+        mutationStorm: { snapshot: false, coalesce: { nodesPerSecond: 0 } },
+      },
+    ],
+  ];
+  for (const [name, extra] of checkoutOpts)
+    it(`a move made in the task of a checkout is not recorded again after it (${name})`, async () => {
+      page(6);
+      start({ ...extra });
+      await settle();
+      $('a').insertBefore($('i2001'), $('i1')); // from a later list into an earlier one
+      $('c').insertBefore($('i0'), $('i2002')); // and the other way
+      $('a').appendChild($('i3')); // within one parent
+      record.takeFullSnapshot(true);
+      await settle();
+      expect(replay(events, true)).toBe(expectedFor(OPTS));
+    });
+
+  // a coalesced batch held across a synchronous checkout (the snapshot covers it; sent after it, it repeated the node)
+  it('a coalesced batch held when a synchronous checkout is taken is covered by it', async () => {
+    page(6);
+    start({
+      moveInPlace: false,
+      mutationStorm: { snapshot: false, coalesce: { nodesPerSecond: 0 } },
+    });
+    await settle();
+    $('b').appendChild(document.createElement('hr'));
+    await flush();
+    $('c').insertBefore($('i0'), $('i2001'));
+    await Promise.resolve();
+    record.takeFullSnapshot(true);
+    await settle();
+    expect(replay(events, true)).toBe(expectedFor(OPTS));
+  });
+
+  // review of P29: the drain runs the page's mask functions; one that throws must not leave the buffers locked
+  it('a mask function that throws while a synchronous checkout drains is reported, and recording goes on', async () => {
+    page(6);
+    const errors: unknown[] = [];
+    start({
+      moveInPlace: false,
+      errorHandler: (e: unknown) => {
+        errors.push(e);
+        return true;
+      },
+      maskTextFn: (v: string) => {
+        if (v === 'boom' && !errors.length) throw new Error('mask'); // the drain's call only
+        return v.replace(/\S/g, '*');
+      },
+    });
+    await settle();
+    $('i0').querySelector('span')!.firstChild!.textContent = 'boom';
+    expect(() => record.takeFullSnapshot(true)).not.toThrow();
+    await settle();
+    expect(errors.length).toBeGreaterThan(0);
+    // recording was not left locked: a later change is recorded
+    $('i1').querySelector('u')!.textContent = 'later';
+    await settle();
+    expect(JSON.stringify(events.slice(-3))).toContain('later');
   });
 });

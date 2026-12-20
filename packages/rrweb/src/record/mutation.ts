@@ -540,16 +540,6 @@ export default class MutationBuffer {
     return this.walkStack.length > 0 || this.continuationScheduled;
   }
 
-  /**
-   * P12, at a synchronous checkout: it serializes the live DOM, so the rest of a sliced batch is covered by it and
-   * dropped (sent after it, its adds would repeat nodes the snapshot has). A sliced checkout (P11) needs nothing: it
-   * leaves to the mutation every node a buffer holds as added or moved (`holdsAdded`) with its subtree, and a node
-   * still to be walked is always in the subtree of one.
-   */
-  public discardSlicedWork() {
-    if (this.hasSlicedWork()) this.discardPending();
-  }
-
   /** P12: emit whatever is pending in full, whatever the budget; no storm is declared (no checkout may follow). */
   private emitUnbudgeted() {
     this.unbudgeted = true;
