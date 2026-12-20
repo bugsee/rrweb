@@ -24,6 +24,8 @@ import {
   isElement,
   isShadowRoot,
   resolveInputValue,
+  shouldMaskOptionSelection,
+  MASKED_CHOICE,
   isNativeShadowDom,
   stringifyStylesheet,
   getInputType,
@@ -34,6 +36,28 @@ import {
 } from './snapshot-utils';
 import dom from '@rrweb/utils';
 import type { ScrollPass } from './scroll-tracker';
+
+/** What `maskAllInputs: true` masks; the one list, shared with `record()`. */
+export const MASK_ALL_INPUTS: MaskInputOptions = {
+  color: true,
+  date: true,
+  'datetime-local': true,
+  email: true,
+  month: true,
+  number: true,
+  range: true,
+  search: true,
+  tel: true,
+  text: true,
+  time: true,
+  url: true,
+  week: true,
+  textarea: true,
+  select: true,
+  password: true,
+  file: true,
+  hidden: true,
+};
 
 let _id = 1;
 const tagNameRegex = new RegExp('[^a-z0-9-_:]');
@@ -425,6 +449,10 @@ export function createMatchPredicate(
 export type MaskCache = {
   /** per element: whether text directly inside it is masked */
   states: WeakMap<Node, boolean>;
+  /** the cache of region queries ({@link needMaskingRegion}) */
+  region?: MaskCache;
+  /** whether the selectors parse (checked once per pass, by {@link needMaskingRegion}) */
+  selectorsValid?: boolean;
   isMask?: (node: Node) => boolean;
   isUnmask?: (node: Node) => boolean;
 };
@@ -480,7 +508,7 @@ function elementMaskState(
 }
 
 /**
- * {@link needMaskingText} for a TEXT node, answered from the pass cache: O(1) amortized instead of one ancestor walk
+ * {@link needMaskingText} for a TEXT node (or an element: its own state, as text directly inside it), answered from the pass cache: O(1) amortized instead of one ancestor walk
  * (with a selector check per ancestor) per node. Anything the cache cannot answer exactly (a node that is not a text
  * node with an element parent, or a shadow root on the way up) goes to the full walk. Fails like the full walk: a
  * throw answers `maskAllText`.
@@ -493,9 +521,12 @@ export function needMaskingTextCached(
   unmaskTextSelector: string | null,
   maskAllText: boolean,
   cache: MaskCache | undefined,
+  failure?: boolean,
 ): boolean {
-  if (cache && node.nodeType === node.TEXT_NODE) {
-    const parent = dom.parentNode(node);
+  if (cache && node.nodeType !== node.COMMENT_NODE) {
+    // a text node: the state of its parent; an element (a region query): its own
+    const parent =
+      node.nodeType === node.TEXT_NODE ? dom.parentNode(node) : node;
     if (parent && parent.nodeType === parent.ELEMENT_NODE) {
       try {
         const isMask = (cache.isMask ||= createMatchPredicate(
@@ -515,7 +546,7 @@ export function needMaskingTextCached(
         );
         if (state !== MASK_STATE_FALLBACK) return state;
       } catch (e) {
-        return !!maskAllText;
+        return failure ?? !!maskAllText;
       }
     }
   }
@@ -526,6 +557,50 @@ export function needMaskingTextCached(
     unmaskTextClass,
     unmaskTextSelector,
     maskAllText,
+    failure,
+  );
+}
+
+/**
+ * Is the field inside a text-mask region: do its ANCESTORS (not the field itself) carry a mask mark, the nearest mark
+ * beating an unmask mark as for text? The field's own match is left out on purpose: a `maskTextSelector` such as
+ * `textarea` exists to hide a field's default child text, not its value. Not `maskAllText`, which is the default for
+ * text, not a region. Fails closed if a selector throws. Cached apart from the text states.
+ */
+export function needMaskingRegion(
+  el: Node,
+  maskTextClass: string | RegExp,
+  maskTextSelector: string | null,
+  unmaskTextClass: string | RegExp | null,
+  unmaskTextSelector: string | null,
+  cache?: MaskCache,
+): boolean {
+  // an option's region is its select's (the select's own match is left out too)
+  const select = el.nodeName === 'OPTION' && (el as Element).closest('select');
+  let parent = dom.parentNode(select || el);
+  if (parent && isShadowRoot(parent)) parent = dom.host(parent);
+  if (!parent || parent.nodeType !== parent.ELEMENT_NODE) return false;
+  // A selector that throws makes the match predicates answer "no mark" (right for text, whose fallback is the
+  // default): for a value that would be open, so it is checked here and counts as masked.
+  const region = cache && (cache.region ||= createMaskCache());
+  try {
+    if (!region?.selectorsValid) {
+      for (const sel of [maskTextSelector, unmaskTextSelector])
+        if (sel) (parent as Element).matches(sel);
+      if (region) region.selectorsValid = true;
+    }
+  } catch (e) {
+    return true;
+  }
+  return needMaskingTextCached(
+    parent,
+    maskTextClass,
+    maskTextSelector,
+    unmaskTextClass,
+    unmaskTextSelector,
+    false,
+    region,
+    true,
   );
 }
 
@@ -541,6 +616,7 @@ export function needMaskingText(
   unmaskTextClass: string | RegExp | null,
   unmaskTextSelector: string | null,
   maskAllText: boolean,
+  failure?: boolean,
 ): boolean {
   try {
     let el: Node | null =
@@ -599,7 +675,7 @@ export function needMaskingText(
   } catch (e) {
     //
   }
-  return !!maskAllText;
+  return failure ?? !!maskAllText;
 }
 
 // https://stackoverflow.com/a/36155560
@@ -696,6 +772,8 @@ function serializeNode(
     maskInputFn: MaskInputFn | undefined;
     maskAttributeFn: MaskAttributeFn | undefined;
     unmaskInputSelector?: string | null;
+    /** A field or option inside a text-mask region ({@link needMaskingRegion}) */
+    inMaskRegion?: boolean;
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
@@ -722,6 +800,7 @@ function serializeNode(
     maskInputFn,
     maskAttributeFn,
     unmaskInputSelector = null,
+    inMaskRegion,
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
@@ -765,6 +844,7 @@ function serializeNode(
         maskInputFn,
         maskAttributeFn,
         unmaskInputSelector,
+        inMaskRegion,
         dataURLOptions,
         inlineImages,
         recordCanvas,
@@ -802,6 +882,21 @@ function getRootId(doc: Document, mirror: Mirror): number | undefined {
   if (!mirror.hasNode(doc)) return undefined;
   const docId = mirror.getId(doc);
   return docId === 1 ? undefined : docId;
+}
+
+const isCheckable = (el: HTMLElement) => {
+  const type = getInputType(el);
+  return type === 'radio' || type === 'checkbox';
+};
+
+/** The elements whose value or selection the input rules decide. */
+function isFieldTag(nodeName: string): boolean {
+  return (
+    nodeName === 'INPUT' ||
+    nodeName === 'TEXTAREA' ||
+    nodeName === 'SELECT' ||
+    nodeName === 'OPTION'
+  );
 }
 
 function serializeTextNode(
@@ -859,6 +954,8 @@ function serializeElementNode(
     maskInputFn: MaskInputFn | undefined;
     maskAttributeFn: MaskAttributeFn | undefined;
     unmaskInputSelector?: string | null;
+    /** A field or option inside a text-mask region ({@link needMaskingRegion}) */
+    inMaskRegion?: boolean;
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
@@ -882,6 +979,7 @@ function serializeElementNode(
     maskInputFn,
     maskAttributeFn,
     unmaskInputSelector = null,
+    inMaskRegion = false,
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
@@ -958,18 +1056,54 @@ function serializeElementNode(
         maskInputOptions,
         maskInputFn,
         unmaskInputSelector,
+        inMaskRegion: () => inMaskRegion,
       });
     } else if (isValueField) {
       // The live value is empty (the user cleared the field), so the copied `value` ATTRIBUTE is the
       // server-rendered default: it is neither what the page shows nor masked. Drop it, or a cleared
       // field (a password included) replays its default in the clear.
       delete attributes.value;
-    } else if (checked) {
-      attributes.checked = checked;
+    } else {
+      // A radio or checkbox keeps its `value` ATTRIBUTE (author data, not typed): masked like any value, and by the
+      // attribute rule. The attribute rule is NOT applied to what the user types (see `resolveInputValue`).
+      if (typeof attributes.value === 'string' && attributes.value) {
+        attributes.value = resolveInputValue({
+          element: n,
+          type: getInputType(n),
+          tagName,
+          value: n.getAttribute('value'),
+          maskInputOptions,
+          maskInputFn,
+          unmaskInputSelector,
+          inMaskRegion: () => inMaskRegion,
+          maskAttributeFn,
+        });
+      }
+      if (checked) attributes.checked = checked;
     }
   }
   if (tagName === 'option') {
-    if ((n as HTMLOptionElement).selected && !maskInputOptions['select']) {
+    // The options of a masked select do not say which one is chosen (a value's length would): a fixed token
+    if (
+      typeof attributes.value === 'string' &&
+      attributes.value &&
+      shouldMaskOptionSelection({
+        option: n,
+        maskInputOptions,
+        unmaskInputSelector,
+        inMaskRegion: () => inMaskRegion,
+      })
+    )
+      attributes.value = MASKED_CHOICE;
+    if (
+      (n as HTMLOptionElement).selected &&
+      !shouldMaskOptionSelection({
+        option: n,
+        maskInputOptions,
+        unmaskInputSelector,
+        inMaskRegion: () => inMaskRegion,
+      })
+    ) {
       attributes.selected = true;
     } else {
       // ignore the html attribute (which corresponds to DOM (n as HTMLOptionElement).defaultSelected)
@@ -1819,6 +1953,38 @@ export function revalidateSerialized(
         }
       }
     }
+    const inRegion = () =>
+      needMaskingRegion(
+        el,
+        maskTextClass,
+        maskTextSelector,
+        unmaskTextClass,
+        unmaskTextSelector,
+        maskCache,
+      );
+    if (tagName === 'option' && meta.attributes.selected) {
+      if (
+        shouldMaskOptionSelection({
+          option: el,
+          maskInputOptions,
+          unmaskInputSelector,
+          inMaskRegion: inRegion,
+        })
+      )
+        delete meta.attributes.selected;
+    }
+    if (
+      tagName === 'option' &&
+      typeof meta.attributes.value === 'string' &&
+      meta.attributes.value &&
+      shouldMaskOptionSelection({
+        option: el,
+        maskInputOptions,
+        unmaskInputSelector,
+        inMaskRegion: inRegion,
+      })
+    )
+      meta.attributes.value = MASKED_CHOICE;
     if (isField && typeof meta.attributes.value === 'string') {
       // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
       const live = (el as HTMLInputElement).value;
@@ -1830,6 +1996,9 @@ export function revalidateSerialized(
         maskInputOptions,
         maskInputFn,
         unmaskInputSelector,
+        inMaskRegion: inRegion,
+        // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
+        maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
       });
       // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
       if (!live) delete meta.attributes.value;
@@ -2017,6 +2186,18 @@ export function serializeNodeWithId(
       maskCache,
     );
 
+  const inMaskRegion =
+    n.nodeType === n.ELEMENT_NODE &&
+    isFieldTag((n as Element).nodeName) &&
+    needMaskingRegion(
+      n,
+      maskTextClass,
+      maskTextSelector,
+      unmaskTextClass,
+      unmaskTextSelector,
+      maskCache,
+    );
+
   const _serializedNode = serializeNode(n, {
     doc,
     mirror,
@@ -2024,6 +2205,7 @@ export function serializeNodeWithId(
     blockSelector,
     unblockSelector,
     unmaskInputSelector,
+    inMaskRegion,
     needsMask,
     inlineStylesheet,
     maskInputOptions,
@@ -2392,25 +2574,7 @@ function snapshot(
   } = options || {};
   const maskInputOptions: MaskInputOptions =
     maskAllInputs === true
-      ? {
-          color: true,
-          date: true,
-          'datetime-local': true,
-          email: true,
-          month: true,
-          number: true,
-          range: true,
-          search: true,
-          tel: true,
-          text: true,
-          time: true,
-          url: true,
-          week: true,
-          textarea: true,
-          select: true,
-          password: true,
-          hidden: true,
-        }
+      ? MASK_ALL_INPUTS
       : maskAllInputs === false
       ? {
           password: true,

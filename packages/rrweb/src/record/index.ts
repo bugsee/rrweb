@@ -11,6 +11,8 @@ import {
   hasNonLocalSelectors,
   hasStateSelectors,
   resolveInputValue,
+  needMaskingRegion,
+  MASK_ALL_INPUTS,
   getInputType,
   toLowerCase,
   type SerializeSlice,
@@ -198,25 +200,7 @@ function record<T = eventWithTime>(
 
   const maskInputOptions: MaskInputOptions =
     maskAllInputs === true
-      ? {
-          color: true,
-          date: true,
-          'datetime-local': true,
-          email: true,
-          month: true,
-          number: true,
-          range: true,
-          search: true,
-          tel: true,
-          text: true,
-          time: true,
-          url: true,
-          week: true,
-          textarea: true,
-          select: true,
-          password: true,
-          hidden: true,
-        }
+      ? MASK_ALL_INPUTS
       : _maskInputOptions !== undefined
       ? _maskInputOptions
       : { password: true };
@@ -1060,6 +1044,14 @@ function record<T = eventWithTime>(
               maskInputOptions,
               maskInputFn,
               unmaskInputSelector,
+              inMaskRegion: () =>
+                needMaskingRegion(
+                  el,
+                  maskTextClass,
+                  maskTextSelector,
+                  unmaskTextClass,
+                  unmaskTextSelector,
+                ),
             });
             if (masked !== d.text) d.text = masked;
           }

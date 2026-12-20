@@ -1139,3 +1139,21 @@ describe('text masking crosses a shadow-host boundary', () => {
     expect(call(p, { maskSel: '.secret', unmaskSel: '.ok' })).toBe(true);
   });
 });
+
+describe('file inputs are masked by maskAllInputs (P18)', () => {
+  it('does not serialize the chosen file name under maskAllInputs: true', () => {
+    document.write('<!DOCTYPE html><body><input id="f" type="file"></body>');
+    const el = document.getElementById('f') as HTMLInputElement;
+    // jsdom cannot choose a file: a browser's value is a fake path that ends in the name
+    Object.defineProperty(el, 'value', {
+      get: () => 'C:\\fakepath\\SECRETFILE.pdf',
+    });
+    const mirror = new Mirror();
+    const node = snapshot(document, { mirror, maskAllInputs: true });
+    expect(JSON.stringify(node)).not.toContain('SECRETFILE');
+    expect(
+      (mirror.getMeta(el) as { attributes: Record<string, unknown> }).attributes
+        .value,
+    ).toBe('*'.repeat('C:\\fakepath\\SECRETFILE.pdf'.length));
+  });
+});

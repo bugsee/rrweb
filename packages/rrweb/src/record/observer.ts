@@ -1,5 +1,8 @@
 import {
   resolveInputValue,
+  needMaskingRegion,
+  createMaskCache,
+  type MaskCache,
   Mirror,
   getInputType,
   toLowerCase,
@@ -468,10 +471,48 @@ function initInputObserver({
   ignoreSelector,
   maskInputOptions,
   maskInputFn,
+  maskAttributeFn,
   unmaskInputSelector,
+  maskTextClass,
+  maskTextSelector,
+  unmaskTextClass,
+  unmaskTextSelector,
   sampling,
   userTriggeredOnInput,
 }: observerParam): listenerHandler {
+  // The value an event may carry: the same resolution as the full snapshot (rrweb-snapshot `resolveInputValue`). An
+  // input matching `unmaskInputSelector` records what the user typed, a sensitive one never does (this path used to
+  // ignore the unmask selector, so a value typed while recording stayed masked). A radio's or checkbox's `value` is
+  // an author ATTRIBUTE and also goes through the attribute rule; what the user TYPES never does (a rule written for
+  // attributes would star it, and turn `unmaskInputSelector` and `maskAllInputs: false` off). `cache`: the mask
+  // decisions of this event, shared by the radios of a group.
+  function resolveValue(
+    el: HTMLElement,
+    tagName: string,
+    type: string,
+    cache: MaskCache,
+  ) {
+    return resolveInputValue({
+      element: el,
+      maskInputOptions,
+      tagName,
+      type,
+      value: (el as HTMLInputElement).value,
+      maskInputFn,
+      unmaskInputSelector,
+      inMaskRegion: () =>
+        needMaskingRegion(
+          el,
+          maskTextClass,
+          maskTextSelector,
+          unmaskTextClass,
+          unmaskTextSelector,
+          cache,
+        ),
+      maskAttributeFn:
+        type === 'radio' || type === 'checkbox' ? maskAttributeFn : undefined,
+    });
+  }
   function eventHandler(event: Event) {
     let target = getEventTarget(event) as HTMLElement | null;
     const userTriggered = event.isTrusted;
@@ -505,26 +546,14 @@ function initInputObserver({
     ) {
       return;
     }
-    let text = (target as HTMLInputElement).value;
     let isChecked = false;
     const type: Lowercase<string> = getInputType(target) || '';
 
     if (type === 'radio' || type === 'checkbox') {
       isChecked = (target as HTMLInputElement).checked;
-    } else {
-      // The same resolution as the full snapshot (rrweb-snapshot `resolveInputValue`): an input matching
-      // `unmaskInputSelector` records what the user typed, a sensitive one never does. This path used to
-      // ignore the unmask selector, so a value typed while recording stayed masked.
-      text = resolveInputValue({
-        element: target,
-        maskInputOptions,
-        tagName,
-        type,
-        value: text,
-        maskInputFn,
-        unmaskInputSelector,
-      });
     }
+    const cache = createMaskCache();
+    const text = resolveValue(target, tagName, type, cache);
     cbWithDedup(
       target,
       userTriggeredOnInput
@@ -535,19 +564,43 @@ function initInputObserver({
     // the other radios with the same name attribute will be unchecked.
     const name: string | undefined = (target as HTMLInputElement).name;
     if (type === 'radio' && name && isChecked) {
-      doc
-        .querySelectorAll(`input[type="radio"][name="${name}"]`)
-        .forEach((el) => {
-          if (el !== target) {
-            const text = (el as HTMLInputElement).value;
-            cbWithDedup(
-              el,
-              userTriggeredOnInput
-                ? { text, isChecked: !isChecked, userTriggered: false }
-                : { text, isChecked: !isChecked },
-            );
-          }
-        });
+      // the group by name, with no selector built from it (a quote threw), in the tree of the radio
+      const root = target.getRootNode() as Document | ShadowRoot;
+      const group: ArrayLike<Element> =
+        typeof (root as Document).getElementsByName === 'function'
+          ? (root as Document).getElementsByName(name)
+          : root.querySelectorAll('input');
+      for (let i = 0; i < group.length; i++) {
+        const el = group[i] as HTMLInputElement;
+        if (
+          el === target ||
+          el.form !== (target as HTMLInputElement).form || // a group is per form
+          el.tagName !== 'INPUT' ||
+          el.name !== name ||
+          getInputType(el) !== 'radio'
+        )
+          continue;
+        // the gates of the clicked radio
+        if (
+          isBlockedForRecord(
+            el,
+            blockClass,
+            blockSelector,
+            unblockSelector,
+            true,
+          ) ||
+          el.classList.contains(ignoreClass) ||
+          (ignoreSelector && el.matches(ignoreSelector))
+        )
+          continue;
+        const siblingText = resolveValue(el, 'INPUT', 'radio', cache);
+        cbWithDedup(
+          el,
+          userTriggeredOnInput
+            ? { text: siblingText, isChecked: !isChecked, userTriggered: false }
+            : { text: siblingText, isChecked: !isChecked },
+        );
+      }
     }
   }
   function cbWithDedup(target: EventTarget, v: inputValue) {
