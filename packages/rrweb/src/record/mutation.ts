@@ -5,6 +5,8 @@ import {
   ignoreAttribute,
   isShadowRoot,
   needMaskingText,
+  needMaskingRegion,
+  shouldMaskOptionSelection,
   resolveInputValue,
   isNativeShadowDom,
   getInputType,
@@ -628,6 +630,14 @@ export default class MutationBuffer {
       const tagName = toLowerCase(el.tagName);
       const rawOf = this.rawAttributes.get(a);
       for (const [name, captured] of Object.entries(a.attributes)) {
+        if (
+          name === 'selected' &&
+          tagName === 'option' &&
+          this.masksSelection(el)
+        ) {
+          delete a.attributes[name]; // the choice of a select masked now
+          continue;
+        }
         if (typeof captured !== 'string' || !captured || name === 'style')
           continue;
         const attr = toLowerCase(name);
@@ -651,6 +661,7 @@ export default class MutationBuffer {
               maskInputOptions: this.maskInputOptions,
               maskInputFn: this.maskInputFn,
               unmaskInputSelector: this.unmaskInputSelector,
+              inMaskRegion: () => this.inMaskRegion(el),
             });
             if (!this.maskAttributeFn) return resolved;
             const viaFn = transformAttribute(
@@ -1589,9 +1600,29 @@ export default class MutationBuffer {
       value,
       maskInputFn: this.maskInputFn,
       unmaskInputSelector: this.unmaskInputSelector,
+      inMaskRegion: () => this.inMaskRegion(textarea),
+      maskAttributeFn: this.maskAttributeFn,
     });
     if (this.mayHold()) this.setRawAttribute(item, 'value', value);
   };
+
+  private inMaskRegion(el: Node): boolean {
+    return needMaskingRegion(
+      el,
+      this.maskTextClass,
+      this.maskTextSelector,
+      this.unmaskTextClass,
+      this.unmaskTextSelector,
+    );
+  }
+
+  private masksSelection(option: HTMLElement): boolean {
+    return shouldMaskOptionSelection({
+      option,
+      maskInputOptions: this.maskInputOptions,
+      inMaskRegion: () => this.inMaskRegion(option),
+    });
+  }
 
   /** Whether what is captured now may be emitted in a later task (and re-masked then: `remaskHeld`). */
   private mayHold(): boolean {
@@ -1684,7 +1715,16 @@ export default class MutationBuffer {
             value,
             maskInputFn: this.maskInputFn,
             unmaskInputSelector: this.unmaskInputSelector,
+            inMaskRegion: () => this.inMaskRegion(target),
           });
+        }
+        if (
+          attributeName === 'selected' &&
+          tagNameLower === 'option' &&
+          this.masksSelection(target)
+        ) {
+          // the choice of a masked select is its value
+          return;
         }
         if (
           isBlockedForRecord(

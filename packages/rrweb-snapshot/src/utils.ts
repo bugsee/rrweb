@@ -13,6 +13,7 @@
 import type {
   idNodeMap,
   MaskInputFn,
+  MaskAttributeFn,
   MaskInputOptions,
   nodeMetaMap,
 } from './types';
@@ -279,6 +280,16 @@ const SENSITIVE_AUTOCOMPLETE = new Set([
   'one-time-code',
 ]);
 
+/** `autocomplete` is a token list (`billing cc-number`): any sensitive token counts. */
+function hasSensitiveAutocomplete(element: HTMLElement | undefined): boolean {
+  const autocomplete = element?.getAttribute('autocomplete');
+  if (!autocomplete) return false;
+  for (const token of toLowerCase(autocomplete).split(/\s+/)) {
+    if (token && SENSITIVE_AUTOCOMPLETE.has(token)) return true;
+  }
+  return false;
+}
+
 /**
  * Decide whether an input's value must be masked. Adds a privacy hard-floor on top of the
  * `maskInputOptions` lookup so sensitive inputs are masked even when global input-masking is off:
@@ -302,14 +313,13 @@ export function shouldMaskInput({
   const effectiveTag =
     tagName.toUpperCase() === 'OPTION' ? 'SELECT' : tagName.toUpperCase();
   const actualType = type && toLowerCase(type);
-  const autocomplete = element?.getAttribute('autocomplete');
   return Boolean(
     maskInputOptions[effectiveTag.toLowerCase() as keyof MaskInputOptions] ||
       (actualType && maskInputOptions[actualType as keyof MaskInputOptions]) ||
       // Hard-floor: passwords are always masked, regardless of the configured options.
       actualType === 'password' ||
       // Hard-floor: credit-card / password / one-time-code autocomplete fields are always masked.
-      (autocomplete && SENSITIVE_AUTOCOMPLETE.has(toLowerCase(autocomplete))) ||
+      hasSensitiveAutocomplete(element) ||
       // Inputs without an explicit type behave like `type="text"`.
       (effectiveTag === 'INPUT' && !actualType && maskInputOptions['text']),
   );
@@ -322,6 +332,7 @@ export function maskInputValue({
   type,
   value,
   maskInputFn,
+  inMaskRegion,
 }: {
   element: HTMLElement;
   maskInputOptions: MaskInputOptions;
@@ -329,10 +340,14 @@ export function maskInputValue({
   type: string | null;
   value: string | null;
   maskInputFn?: MaskInputFn;
+  inMaskRegion?: () => boolean;
 }): string {
   let text = value || '';
 
-  if (shouldMaskInput({ maskInputOptions, tagName, type, element })) {
+  if (
+    shouldMaskInput({ maskInputOptions, tagName, type, element }) ||
+    (text && inMaskRegion?.())
+  ) {
     if (maskInputFn) {
       text = maskInputFn(text, element);
     } else {
@@ -342,16 +357,33 @@ export function maskInputValue({
   return text;
 }
 
+/** Whether an option's `selected` must not be recorded: the choice of a masked (or region) select is its value. */
+export function shouldMaskOptionSelection({
+  option,
+  maskInputOptions,
+  inMaskRegion,
+}: {
+  option: HTMLElement;
+  maskInputOptions: MaskInputOptions;
+  inMaskRegion?: () => boolean;
+}): boolean {
+  return (
+    shouldMaskInput({
+      maskInputOptions,
+      tagName: 'SELECT',
+      type: null,
+      element: option.closest('select') || option,
+    }) || !!inMaskRegion?.()
+  );
+}
+
 /**
  * Is this input sensitive by the hard floor — a password, or an `autocomplete` that marks a credit card,
  * password or one-time code? Such a value is masked no matter what any option or unmask mark says.
  */
 function isSensitiveInput(element: HTMLElement, type: string | null): boolean {
   if (type && toLowerCase(type) === 'password') return true;
-  const autocomplete = element.getAttribute('autocomplete');
-  return Boolean(
-    autocomplete && SENSITIVE_AUTOCOMPLETE.has(toLowerCase(autocomplete)),
-  );
+  return hasSensitiveAutocomplete(element);
 }
 
 /**
@@ -374,6 +406,8 @@ export function resolveInputValue({
   value,
   maskInputFn,
   unmaskInputSelector,
+  inMaskRegion,
+  maskAttributeFn,
 }: {
   element: HTMLElement;
   maskInputOptions: MaskInputOptions;
@@ -382,7 +416,12 @@ export function resolveInputValue({
   value: string | null;
   maskInputFn?: MaskInputFn;
   unmaskInputSelector?: string | null;
+  /** Is the input in a text-mask region? Asked only when the options do not mask it and it has a value. */
+  inMaskRegion?: () => boolean;
+  /** The attribute rule for `value`, applied last (not passed by a caller that applies it itself). */
+  maskAttributeFn?: MaskAttributeFn;
 }): string {
+  let text: string | undefined;
   if (unmaskInputSelector && !isSensitiveInput(element, type)) {
     let unmasked = false;
     try {
@@ -390,16 +429,23 @@ export function resolveInputValue({
     } catch {
       unmasked = false;
     }
-    if (unmasked) return value || '';
+    if (unmasked) text = value || '';
   }
-  return maskInputValue({
-    element,
-    maskInputOptions,
-    tagName,
-    type,
-    value,
-    maskInputFn,
-  });
+  if (text === undefined) {
+    text = maskInputValue({
+      element,
+      maskInputOptions,
+      tagName,
+      type,
+      value,
+      maskInputFn,
+      inMaskRegion,
+    });
+  }
+  if (maskAttributeFn && text) {
+    text = maskAttributeFn('value', text, element) ?? '';
+  }
+  return text;
 }
 
 export function toLowerCase<T extends string>(str: T): Lowercase<T> {

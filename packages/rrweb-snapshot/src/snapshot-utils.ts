@@ -13,6 +13,7 @@ export {
   isShadowRoot,
   maskInputValue,
   resolveInputValue,
+  shouldMaskOptionSelection,
   isNativeShadowDom,
   stringifyStylesheet,
   getInputType,

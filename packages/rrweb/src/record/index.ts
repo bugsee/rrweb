@@ -11,6 +11,7 @@ import {
   hasNonLocalSelectors,
   hasStateSelectors,
   resolveInputValue,
+  needMaskingRegion,
   getInputType,
   toLowerCase,
   type SerializeSlice,
@@ -215,6 +216,7 @@ function record<T = eventWithTime>(
           textarea: true,
           select: true,
           password: true,
+          file: true,
           hidden: true,
         }
       : _maskInputOptions !== undefined
@@ -1060,6 +1062,14 @@ function record<T = eventWithTime>(
               maskInputOptions,
               maskInputFn,
               unmaskInputSelector,
+              inMaskRegion: () =>
+                needMaskingRegion(
+                  el,
+                  maskTextClass,
+                  maskTextSelector,
+                  unmaskTextClass,
+                  unmaskTextSelector,
+                ),
             });
             if (masked !== d.text) d.text = masked;
           }

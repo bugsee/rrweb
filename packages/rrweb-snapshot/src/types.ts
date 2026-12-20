@@ -47,6 +47,8 @@ export type MaskInputOptions = Partial<{
   textarea: boolean;
   select: boolean;
   password: boolean;
+  // the chosen file name (a fake path that ends in it)
+  file: boolean;
   // anti-forgery / CSRF tokens and other server state ride in hidden inputs
   hidden: boolean;
 }>;
