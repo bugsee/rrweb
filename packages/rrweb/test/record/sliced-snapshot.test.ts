@@ -285,6 +285,25 @@ describe('sliced full snapshot', () => {
     );
   });
 
+  it('keeps a click on an unserialized node for a pass that outlasts the await deadline (P28)', async () => {
+    page(4, 50);
+    start({ budgetMs: 0, maxDurationMs: 10000 });
+    const late = document.getElementById('p3-49')!;
+    late.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 1300)); // past AWAIT_MS, the pass stalled
+    expect(full()).toHaveLength(0);
+    await untilSnapshot();
+    await tick();
+    const ids = events
+      .filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          e.data.source === IncrementalSource.MouseInteraction,
+      )
+      .map((e) => (e.data as { id: number }).id);
+    expect(ids).toEqual([record.mirror.getId(late)]);
+  });
+
   it('re-checks the whole tree when a selector depends on siblings', async () => {
     const opts = { ...OPTS, maskTextSelector: '.mk ~ p' };
     page(4, 50);

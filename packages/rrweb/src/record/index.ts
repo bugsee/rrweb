@@ -365,7 +365,11 @@ function record<T = eventWithTime>(
     awaitTimer = awaiting.length
       ? untaintedSetTimeout(
           () => flushAwaiting(false),
-          Math.max(0, awaiting[0].due - Date.now()),
+          // an open pass is waited for (re-checked every 100 ms), not given up on at the deadline
+          Math.max(
+            pass && pass.holding ? 100 : 0,
+            awaiting[0].due - Date.now(),
+          ),
         )
       : null;
   };
@@ -375,7 +379,7 @@ function record<T = eventWithTime>(
     const now = Date.now();
     // the last one due: it and everything before it go now, in order
     let dueUpTo = -1;
-    if (!force)
+    if (!force && !(pass && pass.holding))
       for (let i = awaiting.length - 1; i >= 0; i--)
         if (awaiting[i].due <= now) {
           dueUpTo = i;
