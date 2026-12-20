@@ -602,6 +602,20 @@ describe('P25: sliced revalidation gaps', () => {
       expect(JSON.stringify(full())).not.toContain('SECRET');
     });
 
+    it('input value: a field no rule masks keeps its value when it changed since capture (not starred)', async () => {
+      document.body.innerHTML = `<section id="s0"><input id="i" type="text">${rows()}</section>`;
+      const input = document.getElementById('i') as HTMLInputElement;
+      input.value = 'abc';
+      start({ sliceSnapshot: { budgetMs: 0 } });
+      await waitFor(input);
+      input.value = 'abcd';
+      input.setAttribute('data-x', '1');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(JSON.stringify(full())).not.toContain('"value":"*');
+      expect(JSON.stringify(full())).toContain('"value":"abc');
+    });
+
     it('input value: a clear value captured earlier when the live one is what a constant mask makes of every value', async () => {
       document.body.innerHTML = `<section id="s0"><input id="i" class="open" type="text">${rows()}</section>`;
       const input = document.getElementById('i') as HTMLInputElement;

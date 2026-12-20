@@ -2146,19 +2146,19 @@ export function revalidateSerialized(
     )
       meta.attributes.value = MASKED_CHOICE;
     if (isField && typeof meta.attributes.value === 'string') {
-      // As for attributes: what the rule makes of the live value is what is emitted, or what is held when it is that.
-      // Anything else held (a redaction made before, a clear value captured before, a value typed since) is not
-      // trusted, as which shows less cannot be told for an unknown rule: every character of the live value is
-      // starred. An emptied field has no value, as the serializer gives it.
+      // As for attributes: what the rule makes of the live value is emitted, or what is held when it is that. If the
+      // rule leaves the live value as it is, what is held stays unless the rule would redact it (a clear value
+      // captured before the rule changed, or a live value that masks to itself). Anything else held (a redaction of an
+      // earlier rule, a value typed since) is not trusted, as which shows less cannot be told for an unknown rule:
+      // every character of the live value is starred. An emptied field has no value, as the serializer gives it.
       const stored = meta.attributes.value;
       const live = (el as HTMLInputElement).value;
-      if (!live) delete meta.attributes.value;
-      else {
-        const ofLive = resolveInputValue({
+      const ask = (value: string) =>
+        resolveInputValue({
           element: el,
           type: getInputType(el),
           tagName,
-          value: live,
+          value,
           maskInputOptions,
           maskInputFn,
           unmaskInputSelector,
@@ -2166,9 +2166,14 @@ export function revalidateSerialized(
           // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
           maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
         });
+      if (!live) delete meta.attributes.value;
+      else {
+        const ofLive = ask(live);
         const next =
           stored === live || stored === ofLive
             ? ofLive
+            : ofLive === live && ask(stored) === stored
+            ? stored
             : live.replace(/[\S]/g, '*');
         if (next !== stored) meta.attributes.value = next;
       }
