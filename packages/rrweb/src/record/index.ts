@@ -963,6 +963,8 @@ function record<T = eventWithTime>(
     setNewBuffersLocked(true);
     const started = clock();
     run(() => {
+      // P29: records not delivered yet (a change in the task that took the checkout) first, as in `complete`
+      mutationBuffers.forEach((buf) => buf.drainRecords());
       node = snapshot(document, snapshotOptions(slice));
       if (!node || slice.pending.length === 0) finish();
     });

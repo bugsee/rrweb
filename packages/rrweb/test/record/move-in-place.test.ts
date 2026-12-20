@@ -498,10 +498,10 @@ describe('moves within one parent (P16)', () => {
     [' coalesced', { mutationStorm: { snapshot: false } }],
   ];
   for (const [name, extra] of variants)
-    for (let seed = 1; seed <= 100; seed++)
+    for (let seed = 1; seed <= 200; seed++)
       it(`fuzz: replays the live page, seed ${seed}${name}`, async () => {
         await scenario(seed, extra, false, true);
-        expect(replay(events)).toBe(expectedFor(OPTS));
+        expect(replay(events, true)).toBe(expectedFor(OPTS));
       });
 
   // Under masks and blocks toggled on the moved elements and their ancestors, the replay can differ from the live page
@@ -571,4 +571,28 @@ describe('moves in place: review of the SDK vendoring of P13-P16 (P17)', () => {
     expect(reads - atSnapshot).toBe(n);
     expect(replay(events)).toBe(expectedFor(OPTS));
   });
+
+  // P29: a change made in the task that takes a checkout is not delivered to the observer yet. A sliced pass serialized
+  // the page as it is (the node already in its new parent) and then recorded the move after the FullSnapshot, a removal
+  // naming the old parent: the replayer only unmaps a node whose parent differs, and the add built it a second time.
+  // (The strict oracle replays that as the replayer does; the lenient one removed the node wherever it was.)
+  for (const [name, extra] of [
+    ['sliced', { sliceSnapshot: { budgetMs: 0, maxDurationMs: 600_000 } }],
+    ['synchronous', {}],
+    [
+      'sliced, no move in place',
+      { sliceSnapshot: { budgetMs: 0 }, moveInPlace: false },
+    ],
+  ] as Array<[string, Record<string, unknown>]>)
+    it(`a move made in the task of a checkout is not recorded again after it (${name})`, async () => {
+      page(6);
+      start({ ...extra });
+      await settle();
+      // across parents, and within one
+      $('c').insertBefore($('i0'), $('i2001'));
+      $('a').appendChild($('i3'));
+      record.takeFullSnapshot(true);
+      await settle();
+      expect(replay(events, true)).toBe(expectedFor(OPTS));
+    });
 });
