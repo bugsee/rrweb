@@ -37,6 +37,28 @@ import {
 import dom from '@rrweb/utils';
 import type { ScrollPass } from './scroll-tracker';
 
+/** What `maskAllInputs: true` masks; the one list, shared with `record()`. */
+export const MASK_ALL_INPUTS: MaskInputOptions = {
+  color: true,
+  date: true,
+  'datetime-local': true,
+  email: true,
+  month: true,
+  number: true,
+  range: true,
+  search: true,
+  tel: true,
+  text: true,
+  time: true,
+  url: true,
+  week: true,
+  textarea: true,
+  select: true,
+  password: true,
+  file: true,
+  hidden: true,
+};
+
 let _id = 1;
 const tagNameRegex = new RegExp('[^a-z0-9-_:]');
 
@@ -2552,25 +2574,7 @@ function snapshot(
   } = options || {};
   const maskInputOptions: MaskInputOptions =
     maskAllInputs === true
-      ? {
-          color: true,
-          date: true,
-          'datetime-local': true,
-          email: true,
-          month: true,
-          number: true,
-          range: true,
-          search: true,
-          tel: true,
-          text: true,
-          time: true,
-          url: true,
-          week: true,
-          textarea: true,
-          select: true,
-          password: true,
-          hidden: true,
-        }
+      ? MASK_ALL_INPUTS
       : maskAllInputs === false
       ? {
           password: true,
