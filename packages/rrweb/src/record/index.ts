@@ -18,6 +18,7 @@ import {
   type SerializeSlice,
   ScrollTracker,
 } from 'rrweb-snapshot';
+import { BlockedSizeTracker } from './blocked-size';
 import {
   initObservers,
   mutationBuffers,
@@ -440,6 +441,16 @@ function record<T = eventWithTime>(
 
   const processedNodeManager = new ProcessedNodeManager();
   const scrollTracker = new ScrollTracker();
+  // P23: blocked placeholders follow the size of the element they stand for
+  const blockedSizes = new BlockedSizeTracker(
+    mirror,
+    (el, width, height) => {
+      for (const buf of mutationBuffers)
+        if (buf.blockedResized(el, width, height)) return;
+    },
+    // one callback may carry many entries: each buffer goes through its batch logic once
+    () => mutationBuffers.forEach((buf) => buf.flushBlockedResizes()),
+  );
   const mutationStormManager = new MutationStormManager(
     mutationStorm,
     sliceMutations ? sliceMutations.budgetMs ?? 30 : null,
@@ -490,6 +501,7 @@ function record<T = eventWithTime>(
       processedNodeManager,
       mutationStormManager,
       scrollTracker,
+      blockedSizes,
     },
     mirror,
   });
@@ -582,6 +594,7 @@ function record<T = eventWithTime>(
       recordCanvas,
       inlineImages,
       onSerialize: (n) => {
+        blockedSizes.trackSerialized(n);
         if (isSerializedIframe(n, mirror)) {
           iframeManager.addIframe(n as HTMLIFrameElement);
         }
@@ -1209,6 +1222,7 @@ function record<T = eventWithTime>(
           processedNodeManager,
           mutationStormManager,
           scrollTracker,
+          blockedSizes,
           canvasManager,
           ignoreCSSAttributes,
           plugins:
@@ -1287,6 +1301,7 @@ function record<T = eventWithTime>(
       );
     }
     return () => {
+      blockedSizes.disconnect();
       stopping = true; // no checkout from here on, not even one asked for while the pass below is delivered
       mutationStormManager.stopping = true; // so no batch is dropped for one (P17)
       try {

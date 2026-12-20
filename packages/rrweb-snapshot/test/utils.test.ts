@@ -303,6 +303,86 @@ describe('utils', () => {
       expect(stringifyStylesheet(mockSheet)).toBe('div { margin: 0; }');
     });
 
+    it('keeps an @import whose styleSheet is null (not loaded), relative to its own sheet', () => {
+      const importRule = {
+        cssText: '@import url(a.css);',
+        styleSheet: null,
+        href: 'a.css',
+        media: { length: 0 },
+      } as unknown as CSSRule;
+      const styleRule = { cssText: 'p { color: red; }' } as CSSRule;
+      const mockSheet = {
+        cssRules: [importRule, styleRule],
+        href: 'https://example.com/css/main.css',
+      } as unknown as CSSStyleSheet;
+      expect(stringifyStylesheet(mockSheet)).toBe(
+        '@import url(https://example.com/css/a.css);p { color: red; }',
+      );
+    });
+
+    it('serializes a rule with `all` from its declarations, not from the expansion in cssText', () => {
+      const declarations = [
+        ['all', 'unset', 'important'],
+        ['padding-top', '1px', ''],
+      ];
+      const style = Object.assign(
+        declarations.map(([p]) => p),
+        {
+          getPropertyValue: (p: string) =>
+            declarations.find(([n]) => n === p)![1],
+          getPropertyPriority: (p: string) =>
+            declarations.find(([n]) => n === p)![2],
+        },
+      );
+      const rule = {
+        selectorText: '.b',
+        cssText: '.b { color: unset !important; font: unset !important; }',
+        cssRules: [],
+        style,
+      } as unknown as CSSRule;
+      const sheet = {
+        cssRules: [rule],
+        href: null,
+      } as unknown as CSSStyleSheet;
+      expect(stringifyStylesheet(sheet)).toBe(
+        '.b { all:unset !important;padding-top:1px; }',
+      );
+    });
+
+    it('keeps cssText when `all` is unreadable and -webkit-locale holds a value of the author', () => {
+      const declarations = [
+        ['all', '', ''],
+        ['-webkit-locale', '"tr"', ''],
+      ];
+      const style = Object.assign(
+        declarations.map(([p]) => p),
+        {
+          getPropertyValue: (p: string) =>
+            declarations.find(([n]) => n === p)![1],
+          getPropertyPriority: () => '',
+        },
+      );
+      const rule = {
+        selectorText: '.e',
+        cssText: '.e { color: unset; }',
+        cssRules: [],
+        style,
+      } as unknown as CSSRule;
+      expect(
+        stringifyStylesheet({
+          cssRules: [rule],
+          href: null,
+        } as unknown as CSSStyleSheet),
+      ).toBe('.e { color: unset; }');
+      declarations[1][1] = 'unset';
+      expect(
+        stringifyStylesheet({
+          cssRules: [rule],
+          href: null,
+        } as unknown as CSSStyleSheet),
+      ).toBe('.e { all:unset;-webkit-locale:unset; }');
+    });
+
     it('uses ownerNode.baseURI for inline styles', () => {
       const mockFontFaceRule = {
         cssText: `

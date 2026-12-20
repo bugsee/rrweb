@@ -1180,3 +1180,45 @@ describe('file inputs are masked by maskAllInputs (P18)', () => {
     ).toBe('*'.repeat('C:\\fakepath\\SECRETFILE.pdf'.length));
   });
 });
+
+describe('absolutifyURLs (P23)', () => {
+  it('ignores a / in the query of the base', () => {
+    expect(
+      absolutifyURLs(
+        'url(hero.png)',
+        'https://example.com/login?redirect=/dashboard',
+      ),
+    ).toEqual('url(https://example.com/hero.png)');
+    expect(
+      absolutifyURLs('url("../a.jpg")', 'http://localhost/css/s.css?v=1/2#e/f'),
+    ).toEqual('url("http://localhost/a.jpg")');
+  });
+  it('keeps the host when .. goes above the root', () => {
+    expect(
+      absolutifyURLs('url(../a.woff2)', 'https://example.com/style.css'),
+    ).toEqual('url(https://example.com/a.woff2)');
+    expect(
+      absolutifyURLs('url(../../../i.png)', 'https://example.com/css/s.css'),
+    ).toEqual('url(https://example.com/i.png)');
+    expect(absolutifyURLs('url(a.jpg)', 'http://localhost')).toEqual(
+      'url(http://localhost/a.jpg)',
+    );
+  });
+  it('reads spaces and quotes inside url( ... )', () => {
+    expect(
+      absolutifyURLs("url( 'a.jpg' )", 'http://localhost/css/s.css'),
+    ).toEqual("url('http://localhost/css/a.jpg')");
+    expect(
+      absolutifyURLs('url(  "/a.jpg"  )', 'http://localhost/css/s.css'),
+    ).toEqual('url("http://localhost/a.jpg")');
+    expect(
+      absolutifyURLs('url( a.jpg )', 'http://localhost/css/s.css'),
+    ).toEqual('url(http://localhost/css/a.jpg)');
+    expect(absolutifyURLs('url( )', 'http://localhost/')).toEqual('url( )');
+  });
+  it('leaves a url with a - in the scheme alone', () => {
+    expect(
+      absolutifyURLs('url(chrome-extension://abc/f.woff)', 'http://localhost/'),
+    ).toEqual('url(chrome-extension://abc/f.woff)');
+  });
+});
