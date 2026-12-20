@@ -69,22 +69,22 @@ export default function initCanvas2DMutationObserver(
       );
       handlers.push(restoreHandler);
     } catch {
+      // blocked when set (P27) and when recorded
+      const blocked = (ctx: CanvasRenderingContext2D) =>
+        isBlockedForRecord(
+          ctx.canvas,
+          blockClass,
+          blockSelector,
+          unblockSelector,
+          true,
+        );
       const hookHandler = hookSetter<CanvasRenderingContext2D>(
         win.CanvasRenderingContext2D.prototype,
         prop,
         {
+          skip: blocked,
           set(this: CanvasRenderingContext2D, v) {
-            // A blocked canvas records nothing, property setters included (same check as the method wrapper).
-            if (
-              isBlockedForRecord(
-                this.canvas,
-                blockClass,
-                blockSelector,
-                unblockSelector,
-                true,
-              )
-            )
-              return;
+            if (blocked(this)) return;
             // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-member-access
             cb(this.canvas, {
               type: CanvasContext['2D'],

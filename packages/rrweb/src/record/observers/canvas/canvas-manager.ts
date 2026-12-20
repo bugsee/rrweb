@@ -40,6 +40,7 @@ export class CanvasManager {
   private pendingCanvasMutations: pendingCanvasMutationsMap = new Map();
   private rafStamps: RafStamps = { latestId: 0, invokeId: null };
   private mirror: Mirror;
+  private isBlocked: (canvas: HTMLCanvasElement) => boolean;
 
   private mutationCb: canvasMutationCallback;
   private resetObservers?: listenerHandler;
@@ -109,6 +110,14 @@ export class CanvasManager {
     } = options;
     this.mutationCb = options.mutationCb;
     this.mirror = options.mirror;
+    this.isBlocked = (canvas) =>
+      isBlockedForRecord(
+        canvas,
+        blockClass,
+        blockSelector,
+        unblockSelector,
+        true,
+      );
 
     if (recordCanvas && sampling === 'all')
       this.initCanvasMutationObserver(
@@ -413,11 +422,31 @@ export class CanvasManager {
       return;
     }
     this.offPageSince.delete(canvas);
-    const values = valuesWithType.map((value) => {
+    // P27: commands queued while the canvas was visible are dropped if it is blocked by now (once per canvas per frame)
+    let blockedNow = true;
+    try {
+      blockedNow = this.isBlocked(canvas);
+    } catch {
+      // an invalid selector: fail closed
+    }
+    const { type } = valuesWithType[0];
+    let queued = valuesWithType;
+    if (blockedNow) {
+      // WebGL commands that make objects (their indices are the recorder's, the replay numbers what it creates) carry
+      // no drawing: kept, so the objects of the commands after keep their identity
+      queued =
+        type === CanvasContext['2D']
+          ? []
+          : valuesWithType.filter((v) => /^(create|get)/.test(v.property));
+      if (!queued.length) {
+        this.pendingCanvasMutations.delete(canvas);
+        return;
+      }
+    }
+    const values = queued.map((value) => {
       const { type, ...rest } = value;
       return rest;
     });
-    const { type } = valuesWithType[0];
 
     this.mutationCb({ id, type, commands: values });
 

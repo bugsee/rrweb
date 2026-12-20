@@ -238,6 +238,39 @@ describe('sliced full snapshot (real browser)', function () {
     await page.close();
   });
 
+  it('emits the fixed token for a select an iframe attach captured in the clear (P27)', async () => {
+    const { page, events, finish, settle } = await open(
+      `<iframe id="fr" srcdoc="<select id='s' class='open'><option value='public' selected>public</option><option value='no'>no</option></select>"></iframe>${rows(
+        400,
+      )}`,
+      { maskInputOptions: { select: true }, unmaskInputSelector: '.open' },
+    );
+    await page.waitForFunction(
+      () =>
+        (document.getElementById('fr') as HTMLIFrameElement).contentDocument
+          ?.readyState === 'complete',
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    expect(
+      events.filter((e) => e.type === EventType.FullSnapshot),
+    ).toHaveLength(0);
+    await page.evaluate(() => {
+      const sel = (
+        document.getElementById('fr') as HTMLIFrameElement
+      ).contentDocument!.getElementById('s') as HTMLSelectElement;
+      sel.classList.remove('open');
+      sel.value = 'no';
+    });
+    await settle();
+    await finish();
+    const text = JSON.stringify(events);
+    expect(text).not.toContain('srcdoc'); // P27
+    // the choice's length is not in the select's value: `**` is "no" among public/no
+    expect(text).not.toMatch(/"value":"\*\*"/);
+    expect(text).toContain('"value":"***"');
+    await page.close();
+  });
+
   it('keeps an edit to a stylesheet that is not inlined', async () => {
     const { page, events, finish, settle } = await open(rows(400), {
       inlineStylesheet: false,

@@ -286,8 +286,11 @@ export function ignoreAttribute(
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   _value: unknown,
 ): boolean {
+  const lower = toLowerCase(name);
   return (
-    ['video', 'audio'].includes(tagName) && toLowerCase(name) === 'autoplay'
+    (['video', 'audio'].includes(tagName) && lower === 'autoplay') ||
+    // P27: `srcdoc` is a whole document, never recorded (the iframe's own is serialized and masked)
+    (tagName === 'iframe' && lower === 'srcdoc')
   );
 }
 
@@ -2174,6 +2177,8 @@ export function revalidateSerialized(
             ? ofLive
             : ofLive === live && ask(stored) === stored
             ? stored
+            : tagName === 'select'
+            ? MASKED_CHOICE
             : live.replace(/[\S]/g, '*');
         if (next !== stored) meta.attributes.value = next;
       }
