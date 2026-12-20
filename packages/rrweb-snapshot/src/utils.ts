@@ -363,23 +363,46 @@ export function maskInputValue({
   return text;
 }
 
-/** Whether an option's `selected` must not be recorded: the choice of a masked (or region) select is its value. */
+/**
+ * Whether an option's `selected` and `value` must not be recorded: the choice of a masked (or region) select is its
+ * value. A select that `unmaskInputSelector` opens (never a sensitive one) keeps its options, as it keeps its own
+ * value. An option with no `<select>` (a `<datalist>` suggestion) is author data: only a region masks it.
+ */
 export function shouldMaskOptionSelection({
   option,
   maskInputOptions,
   inMaskRegion,
+  unmaskInputSelector,
 }: {
   option: HTMLElement;
   maskInputOptions: MaskInputOptions;
   inMaskRegion?: () => boolean;
+  unmaskInputSelector?: string | null;
 }): boolean {
+  const select = option.closest('select');
+  if (
+    select &&
+    unmaskInputSelector &&
+    !isSensitiveInput(select, null) &&
+    // (a selector that throws is no match: masked)
+    (() => {
+      try {
+        return select.matches(unmaskInputSelector);
+      } catch {
+        return false;
+      }
+    })()
+  )
+    return false;
   return (
-    shouldMaskInput({
-      maskInputOptions,
-      tagName: 'SELECT',
-      type: null,
-      element: option.closest('select') || option,
-    }) || !!inMaskRegion?.()
+    (!!select &&
+      shouldMaskInput({
+        maskInputOptions,
+        tagName: 'SELECT',
+        type: null,
+        element: select,
+      })) ||
+    !!inMaskRegion?.()
   );
 }
 

@@ -439,6 +439,50 @@ describe('P18: a masked select does not say its choice by length', () => {
   });
 });
 
+describe('P18: options outside the masked-select rule', () => {
+  it('keeps datalist suggestions open under maskAllInputs, and masks them in a region', async () => {
+    document.body.innerHTML = `
+      <input list="l"><datalist id="l"><option value="Paris"></option></datalist>
+      <div class="rr-mask"><datalist id="m"><option value="SECRETCITY"></option></datalist></div>`;
+    start({ maskAllInputs: true });
+    await tick();
+    expect(everything()).toContain('Paris');
+    expectNoSecret('SECRETCITY');
+  });
+
+  it('keeps the options of a select that unmaskInputSelector opens, consistently with its value', async () => {
+    document.body.innerHTML = `
+      <select id="s" class="pub"><option value="a">A</option><option value="b" selected>B</option></select>`;
+    start({ maskAllInputs: true, unmaskInputSelector: '.pub' });
+    $('s').dispatchEvent(new Event('change', { bubbles: true }));
+    $('s').querySelector('option')!.setAttribute('selected', '');
+    await tick();
+    const all = everything();
+    expect(all).toContain('"value":"b"');
+    expect(all).not.toContain('"***"');
+    expect(inputEvents().map((e) => e.text)).toEqual(['b']);
+    expect(all).toContain('"selected"');
+  });
+
+  it('does not count the select itself as its region (a mask selector meant for option text)', async () => {
+    document.body.innerHTML =
+      '<select id="s"><option value="a">A</option><option value="b" selected>B</option></select>';
+    start({ maskInputOptions: {}, maskTextSelector: 'select' });
+    await tick();
+    expect(everything()).toContain('"value":"a"'); // an option's
+  });
+
+  it('records a changed `value` of a non-field in a mask region as it is', async () => {
+    document.body.innerHTML =
+      '<div class="rr-mask"><progress id="p" value="40" max="100"></progress></div>';
+    start({ maskInputOptions: {} });
+    await tick();
+    $('p').setAttribute('value', '70');
+    await tick();
+    expect(everything()).toContain('"value":"70"');
+  });
+});
+
 describe('P18: radio groups are per form, and cheap', () => {
   it('sends no event for a same-named radio of another form', async () => {
     document.body.innerHTML = `

@@ -553,7 +553,9 @@ export function needMaskingRegion(
   unmaskTextSelector: string | null,
   cache?: MaskCache,
 ): boolean {
-  let parent = dom.parentNode(el);
+  // an option's region is its select's (the select's own match is left out too)
+  const select = el.nodeName === 'OPTION' && (el as Element).closest('select');
+  let parent = dom.parentNode(select || el);
   if (parent && isShadowRoot(parent)) parent = dom.host(parent);
   if (!parent || parent.nodeType !== parent.ELEMENT_NODE) return false;
   // A selector that throws makes the match predicates answer "no mark" (right for text, whose fallback is the
@@ -1066,6 +1068,7 @@ function serializeElementNode(
       shouldMaskOptionSelection({
         option: n,
         maskInputOptions,
+        unmaskInputSelector,
         inMaskRegion: () => inMaskRegion,
       })
     )
@@ -1075,6 +1078,7 @@ function serializeElementNode(
       !shouldMaskOptionSelection({
         option: n,
         maskInputOptions,
+        unmaskInputSelector,
         inMaskRegion: () => inMaskRegion,
       })
     ) {
@@ -1941,6 +1945,7 @@ export function revalidateSerialized(
         shouldMaskOptionSelection({
           option: el,
           maskInputOptions,
+          unmaskInputSelector,
           inMaskRegion: inRegion,
         })
       )
@@ -1953,6 +1958,7 @@ export function revalidateSerialized(
       shouldMaskOptionSelection({
         option: el,
         maskInputOptions,
+        unmaskInputSelector,
         inMaskRegion: inRegion,
       })
     )

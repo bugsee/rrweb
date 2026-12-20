@@ -90,6 +90,8 @@ function tighten(
 /**
  * controls behaviour of a MutationObserver
  */
+const FIELD_TAGS = new Set(['input', 'textarea', 'select', 'option']);
+
 export default class MutationBuffer {
   private frozen = false;
   private locked = false;
@@ -1619,6 +1621,7 @@ export default class MutationBuffer {
     return shouldMaskOptionSelection({
       option,
       maskInputOptions: this.maskInputOptions,
+      unmaskInputSelector: this.unmaskInputSelector,
       inMaskRegion: () => this.inMaskRegion(option),
     });
   }
@@ -1714,7 +1717,10 @@ export default class MutationBuffer {
             value,
             maskInputFn: this.maskInputFn,
             unmaskInputSelector: this.unmaskInputSelector,
-            inMaskRegion: () => this.inMaskRegion(target),
+            // only a field has a region (a `<progress value>` in a mask region is not a secret)
+            inMaskRegion: FIELD_TAGS.has(tagNameLower)
+              ? () => this.inMaskRegion(target)
+              : undefined,
           });
         }
         if (
