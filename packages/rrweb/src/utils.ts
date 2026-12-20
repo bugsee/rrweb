@@ -122,7 +122,8 @@ export function throttle<T>(
 export function hookSetter<T>(
   target: T,
   key: string | number | symbol,
-  d: PropertyDescriptor,
+  // P27 `skip`: asked when set, before the deferral
+  d: PropertyDescriptor & { skip?: (self: T) => boolean },
   isRevoked?: boolean,
   win = window,
 ): hookResetter {
@@ -148,7 +149,13 @@ export function hookSetter<T>(
     get: inherited?.get,
     set(value) {
       // put hooked setter into event loop to avoid of set latency
-      if (active)
+      let skip = false;
+      try {
+        skip = !!d.skip?.(this as T);
+      } catch {
+        skip = true; // fail closed; the page's own write below always happens
+      }
+      if (active && !skip)
         untaintedSetTimeout(() => {
           d.set!.call(this, value);
         }, 0);
