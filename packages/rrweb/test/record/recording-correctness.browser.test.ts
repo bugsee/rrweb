@@ -279,6 +279,45 @@ describe('P23 recording correctness (real browser)', function () {
       await page.close();
     });
 
+    it('a style the maskAttributeFn changes is never sent as the coalesced diff (P19 wins)', async () => {
+      const p2 = await browser.newPage();
+      await p2.goto('about:blank');
+      await p2.setContent(
+        '<!DOCTYPE html><html><body><div id="d" style="font-family: Georgia, Times, serif; margin: 1px 2px 3px 4px; padding: 2px 3px 4px 5px; border: 1px solid blue; outline: 1px solid red; background: linear-gradient(to right, red, blue 20%, green 80%)"></div></body></html>',
+      );
+      await p2.evaluate(code);
+      const evs: eventWithTime[] = [];
+      await p2.exposeFunction('emit', (e: eventWithTime) => {
+        evs.push(e);
+      });
+      await p2.evaluate(() => {
+        const w = window as any;
+        w.rrweb.record({
+          emit: (e: any) => w.emit(e),
+          maskAttributeFn: (name: string, v: string) =>
+            name === 'style' ? v.replace(/SECRET[A-Za-z0-9]*/g, '***') : v,
+        });
+      });
+      await sleep(100);
+      await p2.evaluate(() => {
+        const d = document.getElementById('d')!;
+        d.style.setProperty('--token', 'SECRETabc123');
+        for (let i = 0; i < 3; i++) d.style.setProperty(`--v${i}`, `${i}`);
+        d.style.backgroundImage = 'url(SECRETimg.png)';
+        d.style.color = 'blue';
+      });
+      await sleep(250);
+      const all = JSON.stringify(evs);
+      expect(all).not.toContain('SECRET');
+      const attrs = incremental(evs, IncrementalSource.Mutation).flatMap(
+        (m) => m.attributes,
+      );
+      // the masked string was sent, not a diff object
+      expect(typeof attrs[0].attributes.style).toBe('string');
+      expect(attrs[0].attributes.style).toContain('***');
+      await p2.close();
+    });
+
     it('records a reverted property as unchanged', async () => {
       const { page, events } = await open(
         '<div id="d" style="color: red; margin: 1px; padding: 2px"></div>',
