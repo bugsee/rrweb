@@ -1952,6 +1952,7 @@ export function revalidateSerialized(
     maskAttributeFn,
   } = options;
   const maskCache = createMaskCache(); // the decisions of the pass are stale: that is the point
+  const rechecked = new Set<Node>(); // an element that is an attribute root and in a walked subtree is checked once
   const maskText = (n: Node, serialized: serializedNodeWithId) => {
     const text = dom.textContent(n) || '';
     (serialized as { textContent: string }).textContent = maskTextFn
@@ -2021,6 +2022,9 @@ export function revalidateSerialized(
     el: HTMLElement,
     meta: serializedElementNodeWithId,
   ) => {
+    // (the rule is composed with what is held: applied twice to its own output, a transforming mask would undo itself)
+    if (rechecked.has(el)) return;
+    rechecked.add(el);
     const tagName = getValidTagName(el);
     const isField = ['input', 'textarea', 'select'].includes(tagName);
     if (maskAttributeFn) {
@@ -2068,12 +2072,17 @@ export function revalidateSerialized(
         // rule of now allows of it. A scope that does not record redactions treats any value that is not the live one
         // as one.
         const prior = meta.attributes[key];
-        meta.attributes[key] =
+        let next = masked;
+        if (
           typeof prior === 'string' &&
           prior !== plain &&
           (slice.maskedAttributes?.get(el)?.has(key) ?? !slice.maskedAttributes)
-            ? maskTransformed(maskAttributeFn, name, prior, el)
-            : masked;
+        ) {
+          next = maskTransformed(maskAttributeFn, name, prior, el);
+          // a mask that undoes itself (applied to its own output, an involution) must not give the raw value back
+          if (next === plain) next = prior;
+        }
+        meta.attributes[key] = next;
         // P17: kept as a redaction made when serializing is (see the `else` branch): a later revalidation must not
         // apply an element-aware rule to it again
         if (slice.maskedAttributes) {
@@ -2144,7 +2153,8 @@ export function revalidateSerialized(
       // something weaker, and a live value that masks to itself (`*`) says nothing of what was captured. An emptied
       // field has no value, as the serializer gives it.
       const stored = meta.attributes.value;
-      if (!(el as HTMLInputElement).value) delete meta.attributes.value;
+      const live = (el as HTMLInputElement).value;
+      if (!live) delete meta.attributes.value;
       else {
         const next = resolveInputValue({
           element: el,
@@ -2158,7 +2168,9 @@ export function revalidateSerialized(
           // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
           maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
         });
-        if (next !== stored) meta.attributes.value = next;
+        // (and not the live value, which the rule of an earlier pass may have been undone to: see the attributes)
+        if (next !== stored && (next !== live || stored === live))
+          meta.attributes.value = next;
       }
     }
   };

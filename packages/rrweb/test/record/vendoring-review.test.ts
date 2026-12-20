@@ -400,6 +400,66 @@ describe('P25: sliced revalidation gaps', () => {
     }
   });
 
+  describe('a transforming mask is applied once to a clear value', () => {
+    const reverse = (v: string) => v.split('').reverse().join('');
+    const attrFn = (name: string, v: string, el: HTMLElement) =>
+      name === 'title' && v && el.classList.contains('rev') ? reverse(v) : v;
+    const inputFn = (text: string, el: HTMLElement) =>
+      el.classList.contains('rev') ? reverse(text) : text;
+
+    it('attribute: the element is an attribute root and in a walked subtree (one pass)', async () => {
+      document.body.innerHTML = `<section id="s0"><a id="l" title="secretvalue">l</a>${rows()}</section>`;
+      start({ sliceSnapshot: { budgetMs: 0 }, maskAttributeFn: attrFn });
+      const link = document.getElementById('l')!;
+      await waitFor(link);
+      link.classList.add('rev');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('secretvalue');
+      expect(all()).toContain('eulavterces');
+    });
+
+    it('attribute: a second revalidation (after the Meta)', async () => {
+      document.body.innerHTML = `<section id="s0"><a id="l" title="secretvalue">l</a>${rows()}</section>`;
+      const link = document.getElementById('l')!;
+      events = [];
+      stop = record({
+        emit: (e) => {
+          events.push(e);
+          if (e.type === EventType.Meta) link.setAttribute('data-m', '1'); // the sink changes the page
+        },
+        sliceSnapshot: { budgetMs: 0 },
+        maskAttributeFn: attrFn,
+      });
+      await waitFor(link);
+      link.classList.add('rev');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('secretvalue');
+    });
+
+    it('input value: one pass, and a second revalidation (after the Meta)', async () => {
+      document.body.innerHTML = `<section id="s0"><input id="i" type="text">${rows()}</section>`;
+      const input = document.getElementById('i') as HTMLInputElement;
+      input.value = 'secretvalue';
+      events = [];
+      stop = record({
+        emit: (e) => {
+          events.push(e);
+          if (e.type === EventType.Meta) input.setAttribute('data-m', '1');
+        },
+        sliceSnapshot: { budgetMs: 0 },
+        maskInputOptions: { text: true },
+        maskInputFn: inputFn,
+      });
+      await waitFor(input);
+      input.classList.add('rev');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('secretvalue');
+    });
+  });
+
   it('runs the input rule once for a field it revalidates', async () => {
     document.body.innerHTML = `<section id="s0"><input id="c" type="checkbox" value="v">${rows()}</section>`;
     let valueCalls = 0;
@@ -416,7 +476,7 @@ describe('P25: sliced revalidation gaps', () => {
     box.setAttribute('data-x', '1'); // the field is revalidated by the pass
     await settle();
     expect(full()).toHaveLength(1);
-    // the pass checks the field twice (as an ancestor's attribute root, and in the walk): once each, not twice each
-    expect(valueCalls).toBe(2);
+    // the pass reaches the field as an ancestor's attribute root and in the walk: checked once
+    expect(valueCalls).toBe(1);
   });
 });
