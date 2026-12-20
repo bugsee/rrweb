@@ -11,11 +11,14 @@ import { record } from '../../src';
 
 const STEP = 5;
 const GAP = 100_000;
+const ROWS = 300;
+const META = 7; // the sink's own time on a Meta
 let now = 0;
 let events: eventWithTime[] = [];
 // what `record.lastSnapshotCost()` answered when each FullSnapshot reached the sink
 let seen: Array<number | undefined> = [];
 let stop: (() => void) | undefined;
+let onMeta: (() => void) | undefined;
 
 const g = globalThis as unknown as { scheduler?: unknown };
 let resolvers: Array<() => void> = [];
@@ -32,14 +35,16 @@ beforeEach(() => {
   now = 0;
   events = [];
   seen = [];
+  onMeta = undefined;
   resolvers = [];
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   g.scheduler = {
     yield: () => new Promise<void>((resolve) => resolvers.push(resolve)),
   };
-  document.body.innerHTML =
-    '<p class="mk">secret</p>' +
-    Array.from({ length: 300 }, (_, i) => `<p>row ${i}</p>`).join('');
+  document.body.innerHTML = Array.from(
+    { length: ROWS },
+    (_, i) => `<p class="mk">row ${i}</p>`,
+  ).join('');
 });
 afterEach(() => {
   stop?.();
@@ -54,6 +59,10 @@ function start(options: Record<string, unknown> = {}) {
   stop = record({
     emit: (e) => {
       events.push(e);
+      if (e.type === EventType.Meta) {
+        now += META;
+        onMeta?.();
+      }
       if (e.type === EventType.FullSnapshot)
         seen.push(record.lastSnapshotCost());
     },
@@ -114,11 +123,11 @@ describe('record.lastSnapshotCost', () => {
     start();
     const light = seen[0] as number;
     document.body.innerHTML = Array.from(
-      { length: 20 },
+      { length: ROWS * 2 },
       () => '<p class="mk">secret</p>',
     ).join('');
     record.takeFullSnapshot(true);
-    expect(seen[1]).toBeGreaterThanOrEqual(light + 19 * STEP);
+    expect(seen[1]).toBe(light + ROWS * STEP);
   });
 
   it.each([
@@ -179,24 +188,30 @@ describe('record.lastSnapshotCost', () => {
     expect(seen[0]).toBeGreaterThanOrEqual(STEP);
   });
 
-  it('a failed sliced checkout does not leave the previous value', async () => {
-    let fail = false;
-    start({
-      ...sliced,
-      errorHandler: () => true,
-      maskTextFn: (t: string) => {
-        if (fail) throw new Error('mask failed');
-        return t.replace(/\S/g, '*');
-      },
-    });
-    await drain();
-    expect(record.lastSnapshotCost()).toBeDefined();
-    fail = true;
-    record.takeFullSnapshot(true);
-    await drain();
-    expect(seen).toHaveLength(1);
-    expect(record.lastSnapshotCost()).toBeUndefined();
-  });
+  it.each([
+    ['not sliced', {}],
+    ['sliced', sliced],
+  ])(
+    'a failed checkout does not leave the previous value (%s)',
+    async (_n, opts) => {
+      let fail = false;
+      start({
+        ...opts,
+        errorHandler: () => true,
+        maskTextFn: (t: string) => {
+          if (fail) throw new Error('mask failed');
+          return t.replace(/\S/g, '*');
+        },
+      });
+      await drain();
+      expect(record.lastSnapshotCost()).toBeDefined();
+      fail = true;
+      record.takeFullSnapshot(true);
+      await drain();
+      expect(seen).toHaveLength(1);
+      expect(record.lastSnapshotCost()).toBeUndefined();
+    },
+  );
 
   it('stopping mid-pass completes it with its cost, then clears it', async () => {
     start(sliced);
@@ -219,4 +234,82 @@ describe('record.lastSnapshotCost', () => {
     await drain();
     expect(record.lastSnapshotCost()).toBeDefined();
   });
+});
+
+describe('what the value counts', () => {
+  it.each([
+    ['not sliced', {}],
+    ['sliced', sliced],
+  ])(
+    'is every masked text and the Meta, nothing else (%s)',
+    async (_n, opts) => {
+      start(opts);
+      await drain();
+      expect(seen).toEqual([ROWS * STEP + META]);
+    },
+  );
+
+  it('counts the revalidation of the finishing task (sliced)', async () => {
+    start(sliced);
+    await tick();
+    await tick();
+    // a masked text changed after its slice: the finishing task masks it again
+    document.body.firstElementChild!.firstChild!.textContent = 'changed';
+    await drain();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeGreaterThan(ROWS * STEP + META);
+    expect(seen[0]).toBeLessThan(ROWS * STEP + META + 10 * STEP);
+  });
+
+  it('counts the sink on the Meta of a sliced pass, which is after the last slice', async () => {
+    start(sliced);
+    await drain();
+    expect(seen[0]).toBe(ROWS * STEP + META);
+    seen = [];
+    onMeta = () => (now += 1000);
+    record.takeFullSnapshot(true);
+    await drain();
+    expect(seen).toEqual([ROWS * STEP + META + 1000]);
+  });
+
+  it('a sink that stops the recording on the Meta gets no value afterwards', async () => {
+    for (const opts of [{}, sliced]) {
+      seen = [];
+      start(opts);
+      await drain();
+      onMeta = () => {
+        stop?.();
+        stop = undefined;
+      };
+      record.takeFullSnapshot(true);
+      await drain();
+      expect(record.lastSnapshotCost()).toBeUndefined();
+      onMeta = undefined;
+    }
+  });
+
+  it.each([
+    ['not sliced', {}],
+    ['sliced', sliced],
+  ])(
+    'a sink that throws on the FullSnapshot leaves none (%s)',
+    async (_n, opts) => {
+      let refuse = false;
+      stop = record({
+        emit: (e) => {
+          if (refuse && e.type === EventType.FullSnapshot)
+            throw new Error('no');
+        },
+        errorHandler: () => true,
+        maskTextClass: 'mk',
+        ...opts,
+      });
+      await drain();
+      expect(record.lastSnapshotCost()).toBeDefined();
+      refuse = true;
+      record.takeFullSnapshot(true);
+      await drain();
+      expect(record.lastSnapshotCost()).toBeUndefined();
+    },
+  );
 });

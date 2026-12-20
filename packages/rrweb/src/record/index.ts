@@ -700,7 +700,7 @@ function record<T = eventWithTime>(
         return;
       }
       let publishFailure: unknown = null;
-      lastSnapshotCost = clock() - entered;
+      if (!stopped) lastSnapshotCost = clock() - entered;
       try {
         wrappedEmit(
           {
@@ -716,6 +716,7 @@ function record<T = eventWithTime>(
         // the sink (or a plugin, or the packer) refused the FullSnapshot: no baseline, as for a failed capture
         // (`wrappedEmit` cleared the gate before the sink was called)
         publishFailure = e ?? new Error('Failed to emit the FullSnapshot');
+        lastSnapshotCost = undefined;
         awaitingBaseline = true;
         mutationBuffers.forEach((buf) => {
           try {
@@ -775,7 +776,7 @@ function record<T = eventWithTime>(
     );
     let published = false;
     let finishing = false;
-    // P26: time spent in finished tasks of the pass, and the start of the one running (yields are not counted)
+    // P26: time in finished tasks, start of the running one
     let spent = 0;
     let taskStart = 0;
     let node: ReturnType<typeof snapshot> = null;
@@ -841,6 +842,7 @@ function record<T = eventWithTime>(
         return false;
       } catch (e) {
         if (!published) {
+          lastSnapshotCost = undefined;
           state.held = [];
           mutationBuffers.forEach((buf) => buf.discardPending());
           awaitingBaseline = true;
@@ -913,7 +915,7 @@ function record<T = eventWithTime>(
       let changedByMeta = 0;
       mutationBuffers.forEach((buf) => (changedByMeta += buf.drainRecords()));
       if (changedByMeta) revalidate();
-      lastSnapshotCost = spent + clock() - taskStart;
+      if (!stopped) lastSnapshotCost = spent + clock() - taskStart;
       state.own = {
         type: EventType.FullSnapshot,
         data: {
@@ -1537,10 +1539,9 @@ record.flush = () => {
 };
 
 /**
- * Bugsee P26: the main-thread time (ms) the recorder spent in the last full snapshot: every slice of a sliced pass, its
- * Meta and the emit preparation, without the time yielded between slices; the Meta's own emit (the sink) is inside it.
- * Already set when the FullSnapshot reaches `emit`. `undefined` before the first one, after a pass that was abandoned
- * or failed, and after the recording stopped.
+ * Bugsee P26: ms the recorder spent in the last full snapshot (slices, Meta incl. the sink's handling of it, no yields),
+ * set before its FullSnapshot reaches `emit`. Not counted: plugin/`packFn` time, the setup before the first slice.
+ * `undefined` before the first one, after a failed pass, and after stop.
  */
 record.lastSnapshotCost = (): number | undefined => lastSnapshotCost;
 
