@@ -524,6 +524,103 @@ describe('P25: sliced revalidation gaps', () => {
     });
   });
 
+  describe('what is held and is not what the rule of now makes of the live value is starred', () => {
+    it('attribute: a held partial redaction the stricter rule does not recognise', async () => {
+      // `lax` keeps the first and last group of a card number, `strict` redacts a whole number it recognises
+      document.body.innerHTML = `<section id="s0"><a id="l" class="lax" title="4111 1111 1111 1111">l</a>${rows()}</section>`;
+      start({
+        sliceSnapshot: { budgetMs: 0 },
+        maskAttributeFn: (name: string, v: string, el: HTMLElement) =>
+          name !== 'title'
+            ? v
+            : el.classList.contains('lax')
+            ? v.replace(/ \d{4} \d{4} /, ' **** **** ')
+            : /^\d{4} \d{4} \d{4} \d{4}$/.test(v)
+            ? '****'
+            : v,
+      });
+      const link = document.getElementById('l')!;
+      await waitFor(link);
+      link.className = 'strict';
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('4111');
+      expect(all()).not.toContain('1111');
+    });
+
+    it('attribute: a length mask and a raw value changed since capture', async () => {
+      document.body.innerHTML = `<section id="s0"><a id="l" title="secret">l</a>${rows()}</section>`;
+      start({
+        sliceSnapshot: { budgetMs: 0 },
+        maskAttributeFn: (name: string, v: string) =>
+          name === 'title' && v ? `[${v.length}]` : v,
+      });
+      const link = document.getElementById('l')!;
+      await waitFor(link);
+      link.setAttribute('title', 'secrets!!');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('secret');
+      expect(all()).not.toContain('[3]'); // the rule applied to its own output
+    });
+
+    it('input value: a length mask and a value typed since capture', async () => {
+      document.body.innerHTML = `<section id="s0"><input id="i" type="text">${rows()}</section>`;
+      const input = document.getElementById('i') as HTMLInputElement;
+      input.value = 'secret';
+      start({
+        sliceSnapshot: { budgetMs: 0 },
+        maskInputOptions: { text: true },
+        maskInputFn: (text: string) => `[${text.length}]`,
+      });
+      await waitFor(input);
+      input.value = 'secrets!!';
+      input.setAttribute('data-x', '1');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(JSON.stringify(full())).not.toContain('secret');
+      expect(JSON.stringify(full())).not.toContain('[3]');
+    });
+
+    it('input value: a rule that reads the element, and a value typed since the redaction', async () => {
+      document.body.innerHTML = `<section id="s0"><input id="i" class="private" type="text">${rows()}</section>`;
+      const input = document.getElementById('i') as HTMLInputElement;
+      input.value = 'SECRET';
+      start({
+        sliceSnapshot: { budgetMs: 0 },
+        maskInputOptions: { text: true },
+        maskInputFn: (text: string, el: HTMLElement) =>
+          el.classList.contains('private')
+            ? '***'
+            : (el as HTMLInputElement).value.slice(0, -1),
+      });
+      await waitFor(input);
+      input.classList.remove('private');
+      input.value = 'SECRET!';
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(JSON.stringify(full())).not.toContain('SECRET');
+    });
+
+    it('input value: a clear value captured earlier when the live one is what a constant mask makes of every value', async () => {
+      document.body.innerHTML = `<section id="s0"><input id="i" class="open" type="text">${rows()}</section>`;
+      const input = document.getElementById('i') as HTMLInputElement;
+      input.value = 'SECRET';
+      start({
+        sliceSnapshot: { budgetMs: 0 },
+        maskInputOptions: { text: true },
+        unmaskInputSelector: '.open',
+        maskInputFn: () => '***',
+      });
+      await waitFor(input);
+      input.classList.remove('open');
+      input.value = '***';
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('SECRET');
+    });
+  });
+
   it('runs the input rule once for a field it revalidates', async () => {
     document.body.innerHTML = `<section id="s0"><input id="c" type="checkbox" value="v">${rows()}</section>`;
     let valueCalls = 0;

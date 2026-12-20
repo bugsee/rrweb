@@ -2067,22 +2067,19 @@ export function revalidateSerialized(
       const plain = transformAttributePlain(doc, tagName, name, attr.value);
       const masked = maskTransformed(maskAttributeFn, name, plain, el);
       if (masked !== plain) {
-        // Never weaker than a redaction made before: the rule of now is composed with it (applied to the redaction held,
-        // not to the raw value), so what is emitted shows no more than the earlier redaction did, and no more than the
-        // rule of now allows of it. A scope that does not record redactions treats any value that is not the live one
-        // as one.
+        // Never weaker than a redaction made before. What the rule makes of the raw value now is emitted when that is
+        // what is held (an unchanged rule and value: asked again, a non-idempotent mask would change it). If a redaction
+        // is held that the rule of now does not make of it, which of the two shows less cannot be told for a callback
+        // that is not known, so neither is trusted: every character is starred (as for text), which shows no more than
+        // either. A scope that does not record redactions treats any value that is not the live one as one.
         const prior = meta.attributes[key];
-        let next = masked;
-        if (
+        const next =
           typeof prior === 'string' &&
           prior !== plain &&
-          prior !== masked && // already what the rule makes of the raw value: asked again, a mask would change it
+          prior !== masked &&
           (slice.maskedAttributes?.get(el)?.has(key) ?? !slice.maskedAttributes)
-        ) {
-          next = maskTransformed(maskAttributeFn, name, prior, el);
-          // a mask that undoes itself (applied to its own output, an involution) must not give the raw value back
-          if (next === plain) next = prior;
-        }
+            ? (plain ?? '').replace(/[\S]/g, '*')
+            : masked;
         meta.attributes[key] = next;
         // P17: kept as a redaction made when serializing is (see the `else` branch): a later revalidation must not
         // apply an element-aware rule to it again
@@ -2149,18 +2146,19 @@ export function revalidateSerialized(
     )
       meta.attributes.value = MASKED_CHOICE;
     if (isField && typeof meta.attributes.value === 'string') {
-      // Composed, as for attributes: the rule of now is applied to the value held (the live one, a redaction made when
-      // serializing, or a clear value captured earlier), never to the live value alone. It cannot be replaced by
-      // something weaker, and a live value that masks to itself (`*`) says nothing of what was captured. An emptied
-      // field has no value, as the serializer gives it.
+      // As for attributes: what the rule makes of the live value is what is emitted, or what is held when it is that.
+      // Anything else held (a redaction made before, a clear value captured before, a value typed since) is not
+      // trusted, as which shows less cannot be told for an unknown rule: every character of the live value is
+      // starred. An emptied field has no value, as the serializer gives it.
       const stored = meta.attributes.value;
       const live = (el as HTMLInputElement).value;
-      const ask = (value: string) =>
-        resolveInputValue({
+      if (!live) delete meta.attributes.value;
+      else {
+        const ofLive = resolveInputValue({
           element: el,
           type: getInputType(el),
           tagName,
-          value,
+          value: live,
           maskInputOptions,
           maskInputFn,
           unmaskInputSelector,
@@ -2168,18 +2166,11 @@ export function revalidateSerialized(
           // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
           maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
         });
-      if (!live) delete meta.attributes.value;
-      else if (stored === live) {
-        const next = ask(live);
-        if (next !== live) meta.attributes.value = next;
-      } else {
-        const ofLive = ask(live);
-        // what the rule makes of the live value is what is held: left as it is (asked again, a mask would change it)
-        if (ofLive !== stored) {
-          const next = ask(stored);
-          // not the live value back (a mask that undoes itself, or that reads the element: it only tightens)
-          if (next !== stored && next !== live) meta.attributes.value = next;
-        }
+        const next =
+          stored === live || stored === ofLive
+            ? ofLive
+            : live.replace(/[\S]/g, '*');
+        if (next !== stored) meta.attributes.value = next;
       }
     }
   };
