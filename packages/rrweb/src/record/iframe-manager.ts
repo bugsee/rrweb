@@ -3,7 +3,7 @@ import {
   untaintedRemoveEventListener,
 } from '@rrweb/utils';
 import type { Mirror } from 'rrweb-snapshot';
-import { genId } from 'rrweb-snapshot';
+import { genId, contentDocumentOf, contentWindowOf } from 'rrweb-snapshot';
 import type { CrossOriginIframeMessageEvent } from '../types';
 import CrossOriginIframeMirror from './cross-origin-iframe-mirror';
 import { EventType, NodeType, IncrementalSource } from '@rrweb/types';
@@ -191,13 +191,8 @@ export class IframeManager {
   /** Stops recording an attached iframe (observers, shadow roots, window listeners, message routing). */
   public detachIframe(iframeEl: HTMLIFrameElement) {
     this.attachedIframes.delete(iframeEl);
-    const win = iframeEl.contentWindow;
-    let doc: Document | null = null;
-    try {
-      doc = iframeEl.contentDocument;
-    } catch {
-      // navigated to a cross-origin page
-    }
+    const win = contentWindowOf(iframeEl);
+    const doc = contentDocumentOf(iframeEl); // null: navigated to a cross-origin page
     if (win) {
       this.crossOriginIframeMap.delete(win);
       const stop = this.attachedWindows.get(win);
@@ -212,8 +207,8 @@ export class IframeManager {
   public addIframe(iframeEl: HTMLIFrameElement) {
     if (this.isBlocked(iframeEl)) return;
     this.iframes.set(iframeEl, true);
-    if (iframeEl.contentWindow)
-      this.crossOriginIframeMap.set(iframeEl.contentWindow, iframeEl);
+    const win = contentWindowOf(iframeEl);
+    if (win) this.crossOriginIframeMap.set(win, iframeEl);
   }
 
   public addLoadListener(cb: (iframeEl: HTMLIFrameElement) => unknown) {
@@ -241,9 +236,10 @@ export class IframeManager {
     // checks above, ever sends it, so it is the recorder's word that it serializes this iframe again.
     const unblocked = this.announcedReleases.delete(iframeEl);
     this.attachedIframes.add(iframeEl);
-    if (iframeEl.contentDocument) {
-      this.docOwners.set(iframeEl.contentDocument, iframeEl);
-      this.releasedDocs.delete(iframeEl.contentDocument);
+    const attachedDoc = contentDocumentOf(iframeEl);
+    if (attachedDoc) {
+      this.docOwners.set(attachedDoc, iframeEl);
+      this.releasedDocs.delete(attachedDoc);
     }
     this.mutationCb({
       adds: [
@@ -270,14 +266,11 @@ export class IframeManager {
 
     this.loadListener?.(iframeEl);
 
-    if (
-      iframeEl.contentDocument &&
-      iframeEl.contentDocument.adoptedStyleSheets &&
-      iframeEl.contentDocument.adoptedStyleSheets.length > 0
-    )
+    const doc = contentDocumentOf(iframeEl);
+    if (doc && doc.adoptedStyleSheets && doc.adoptedStyleSheets.length > 0)
       this.stylesheetManager.adoptStyleSheets(
-        iframeEl.contentDocument.adoptedStyleSheets,
-        this.mirror.getId(iframeEl.contentDocument),
+        doc.adoptedStyleSheets,
+        this.mirror.getId(doc),
       );
     return true;
   }
@@ -288,7 +281,7 @@ export class IframeManager {
   }
 
   private watchIframeWindow(iframeEl: HTMLIFrameElement) {
-    const win = iframeEl.contentWindow as IWindow | null;
+    const win = contentWindowOf(iframeEl) as IWindow | null;
     if (!win || this.attachedWindows.has(win)) return;
     const handlers: listenerHandler[] = [];
     const stop = () => {

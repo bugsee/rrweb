@@ -1162,7 +1162,11 @@ describe('sliced full snapshot: third review round (PR #11)', () => {
       sliceSnapshot: { budgetMs: 1000 },
     });
     expect(typeof stop).toBe('function');
-    for (let i = 0; i < 200 && full().length === 0; i++) await tick();
+    // the retry comes on a timer (P20)
+    for (let i = 0; i < 300 && full().length === 0; i++) {
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(full()).toHaveLength(1);
     document.body.insertAdjacentHTML('beforeend', '<p id="later">observed</p>');
     for (let i = 0; i < 5; i++) await tick();

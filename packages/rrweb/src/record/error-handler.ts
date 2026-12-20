@@ -34,3 +34,23 @@ export const callbackWrapper = <T extends Callback>(cb: T): T => {
 
   return rrwebWrapped;
 };
+
+/**
+ * Report a failure the recorder recovers from (so nothing is thrown into the page): to the configured `errorHandler`
+ * if any, else to the console. A handler that throws is ignored.
+ */
+export const reportError = (error: unknown) => {
+  try {
+    if (errorHandler) {
+      errorHandler(error);
+      return;
+    }
+  } catch {
+    // fall through to the console
+  }
+  try {
+    console.warn(error);
+  } catch {
+    // nothing left to tell
+  }
+};

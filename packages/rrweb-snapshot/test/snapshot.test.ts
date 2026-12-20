@@ -1222,3 +1222,68 @@ describe('absolutifyURLs (P23)', () => {
     ).toEqual('url(chrome-extension://abc/f.woff)');
   });
 });
+
+describe('P20: a canvas that cannot be read does not abort the snapshot', () => {
+  const page = () => {
+    document.write(
+      '<!DOCTYPE html><body><p id="t">kept</p><canvas id="c" width="10" height="10"></canvas><canvas id="b" class="blk" width="10" height="10"></canvas></body>',
+    );
+    return document;
+  };
+  const taint = (el: HTMLElement) => {
+    (el as HTMLCanvasElement).toDataURL = vi.fn(() => {
+      throw new DOMException(
+        'Tainted canvases may not be exported.',
+        'SecurityError',
+      );
+    });
+    return (el as HTMLCanvasElement).toDataURL as ReturnType<typeof vi.fn>;
+  };
+  const find = (
+    sn: serializedNodeWithId,
+    tag: string,
+  ): serializedElementNodeWithId[] => {
+    const out: serializedElementNodeWithId[] = [];
+    const walk = (n: serializedNodeWithId) => {
+      if (n.type === 2 && (n as serializedElementNodeWithId).tagName === tag)
+        out.push(n as serializedElementNodeWithId);
+      ('childNodes' in n ? n.childNodes : []).forEach((c) => walk(c));
+    };
+    walk(sn);
+    return out;
+  };
+
+  it('records the page without the pixels of a tainted canvas (unknown context)', () => {
+    const doc = page();
+    taint(doc.getElementById('c')!);
+    const sn = snapshot(doc, { recordCanvas: true, blockClass: 'blk' });
+    expect(sn).not.toBeNull();
+    const canvases = find(sn!, 'canvas');
+    expect(canvases).toHaveLength(2);
+    expect(canvases[0].attributes.rr_dataURL).toBeUndefined();
+    expect(JSON.stringify(sn)).toContain('kept');
+  });
+
+  it('records the page without the pixels of a tainted 2d canvas (getImageData throws)', () => {
+    const doc = page();
+    const c = doc.getElementById('c') as HTMLCanvasElement & {
+      __context?: string;
+    };
+    c.__context = '2d';
+    c.getContext = (() => ({
+      getImageData: () => {
+        throw new DOMException('tainted', 'SecurityError');
+      },
+    })) as never;
+    const sn = snapshot(doc, { recordCanvas: true, blockClass: 'blk' });
+    expect(sn).not.toBeNull();
+    expect(find(sn!, 'canvas')[0].attributes.rr_dataURL).toBeUndefined();
+  });
+
+  it('does not read a blocked canvas at all', () => {
+    const doc = page();
+    const read = taint(doc.getElementById('b')!);
+    snapshot(doc, { recordCanvas: true, blockClass: 'blk' });
+    expect(read).not.toHaveBeenCalled();
+  });
+});

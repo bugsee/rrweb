@@ -48,6 +48,18 @@ const worker: ImageBitmapDataURLResponseWorker = self;
 
 // eslint-disable-next-line @typescript-eslint/no-misused-promises
 worker.onmessage = async function (e) {
+  try {
+    await handle(e);
+  } catch (err) {
+    // P20: a canvas that cannot be read (tainted) fails here rather than at `createImageBitmap`; any other failure
+    // only ends the sample (the canvas is sampled again)
+    const { id, width, height } = e.data;
+    if ((err as { name?: string } | null)?.name === 'SecurityError')
+      worker.postMessage({ id, failed: true, width, height });
+    else worker.postMessage({ id });
+  }
+};
+async function handle(e: MessageEvent<ImageBitmapDataURLWorkerParams>) {
   if ('OffscreenCanvas' in globalThis) {
     const { id, bitmap, width, height, dataURLOptions } = e.data;
 
@@ -86,4 +98,4 @@ worker.onmessage = async function (e) {
   } else {
     return worker.postMessage({ id: e.data.id });
   }
-};
+}

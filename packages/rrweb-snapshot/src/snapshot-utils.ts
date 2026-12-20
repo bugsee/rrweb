@@ -22,4 +22,6 @@ export {
   extractFileExtension,
   absolutifyURLs,
   markCssSplits,
+  contentDocumentOf,
+  contentWindowOf,
 } from './utils';

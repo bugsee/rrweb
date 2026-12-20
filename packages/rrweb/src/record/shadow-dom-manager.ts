@@ -140,16 +140,18 @@ export class ShadowDomManager {
    * Monkey patch 'attachShadow' of an IFrameElement to observe newly added shadow doms.
    */
   public observeAttachShadow(iframeElement: HTMLIFrameElement) {
-    if (!iframeElement.contentWindow || !iframeElement.contentDocument) return;
-
-    this.patchAttachShadow(
-      (
-        iframeElement.contentWindow as Window & {
-          Element: { prototype: Element };
-        }
-      ).Element,
-      iframeElement.contentDocument,
-    );
+    // P20: read in a `load` handler and during snapshots; the reads can throw (iOS WKWebView, cross-origin navigation)
+    try {
+      const win = iframeElement.contentWindow;
+      const doc = iframeElement.contentDocument;
+      if (!win || !doc) return;
+      this.patchAttachShadow(
+        (win as Window & { Element: { prototype: Element } }).Element,
+        doc,
+      );
+    } catch {
+      // not observable
+    }
   }
 
   /**

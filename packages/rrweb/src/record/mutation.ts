@@ -20,6 +20,7 @@ import {
   ruleReferences,
   ruleReadsChange,
   type RuleReferences,
+  contentDocumentOf,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
 import { NodeType } from '@rrweb/types';
@@ -1859,7 +1860,7 @@ export default class MutationBuffer {
             ) as string,
           )
         ) {
-          if (!(target as HTMLIFrameElement).contentDocument) {
+          if (!contentDocumentOf(target as HTMLIFrameElement)) {
             // we can't record it directly as we can't see into it
             // preserve the src attribute so a decision can be taken at replay time
             attributeName = 'rr_src';
