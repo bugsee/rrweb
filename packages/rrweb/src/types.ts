@@ -132,6 +132,7 @@ export type recordOptions<T> = {
   maskInputOptions?: MaskInputOptions;
   maskInputFn?: MaskInputFn;
   maskTextFn?: MaskTextFn;
+  /** Redacts attribute values, URL attributes included; receives the absolute (transformed) value: see {@link MaskAttributeFn}. */
   maskAttributeFn?: MaskAttributeFn;
   slimDOMOptions?: SlimDOMOptions | 'all' | true;
   ignoreCSSAttributes?: Set<string>;
@@ -185,6 +186,7 @@ export type observerParam = {
   maskInputOptions: MaskInputOptions;
   maskInputFn?: MaskInputFn;
   maskTextFn?: MaskTextFn;
+  /** Redacts attribute values, URL attributes included; receives the absolute (transformed) value: see {@link MaskAttributeFn}. */
   maskAttributeFn?: MaskAttributeFn;
   keepIframeSrcFn: KeepIframeSrcFn;
   inlineStylesheet: boolean;

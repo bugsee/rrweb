@@ -17,6 +17,7 @@ import {
   classMatchesRegex,
   _isBlockedInContext,
   _isBlockedElement,
+  parentElementOrHost,
 } from 'rrweb-snapshot';
 import type { RRNode, RRIFrameElement } from 'rrdom';
 import dom from '@rrweb/utils';
@@ -179,14 +180,8 @@ export function getWindowWidth(): number {
  */
 
 export function closestElementOfNode(node: Node | null): HTMLElement | null {
-  if (!node) {
-    return null;
-  }
-  const el: HTMLElement | null =
-    node.nodeType === node.ELEMENT_NODE
-      ? (node as HTMLElement)
-      : dom.parentElement(node);
-  return el;
+  // Bugsee (P19): a node directly under a shadow root (and the root itself) belongs to the shadow host
+  return parentElementOrHost(node);
 }
 
 /**
@@ -215,7 +210,8 @@ export function isBlocked(
   try {
     if (typeof blockClass === 'string') {
       if (el.classList.contains(blockClass)) return true;
-      if (checkAncestors && el.closest('.' + blockClass) !== null) return true;
+      if (checkAncestors && closestAcrossShadow(el, '.' + blockClass))
+        return true;
     } else {
       if (classMatchesRegex(el, blockClass, checkAncestors)) return true;
     }
@@ -223,8 +219,28 @@ export function isBlocked(
     // e
   }
   if (blockSelector) {
+    // an invalid selector throws, as before (swallowing it would fail open)
     if (el.matches(blockSelector)) return true;
-    if (checkAncestors && el.closest(blockSelector) !== null) return true;
+    if (checkAncestors && closestAcrossShadow(el, blockSelector)) return true;
+  }
+  return false;
+}
+
+/**
+ * Bugsee (P19): `el.closest(selector)` that continues from each shadow host outwards (`closest` stops at the shadow
+ * boundary, so a block mark on a host's ancestor did not reach a node inside its shadow tree). A selector that
+ * throws throws, as `closest` does.
+ */
+function closestAcrossShadow(el: Element, selector: string): boolean {
+  let cur: Element | null = el;
+  while (cur) {
+    if (cur.closest(selector) !== null) return true;
+    const root: Node = dom.getRootNode(cur);
+    // a document root (the common case) ends the walk without the shadow-root checks
+    cur =
+      root.nodeType === root.DOCUMENT_FRAGMENT_NODE && isShadowRoot(root)
+        ? dom.host(root)
+        : null;
   }
   return false;
 }

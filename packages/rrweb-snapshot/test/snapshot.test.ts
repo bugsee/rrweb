@@ -618,12 +618,35 @@ describe('attribute-value masking', () => {
       expect(seen).toEqual([['title', 'secret', el]]);
     });
 
-    it('does NOT mask URL/style attributes — the special-cases take precedence', () => {
+    it('hands URL/style attributes to maskAttributeFn after their URL transform (P19)', () => {
       const el = document.createElement('img');
-      // src is absolutified, never handed to maskAttributeFn
+      const seen: string[] = [];
+      const spy = (name: string, v: string) => {
+        seen.push(name + '=' + v);
+        return '*';
+      };
       expect(
-        transformAttribute(document, 'img', 'src', '/a/b.png', el, asterisk),
-      ).not.toContain('*');
+        transformAttribute(document, 'img', 'src', '/a/b.png', el, spy),
+      ).toBe('*');
+      expect(
+        transformAttribute(
+          document,
+          'div',
+          'style',
+          'background: url(/x.png)',
+          el,
+          spy,
+        ),
+      ).toBe('*');
+      // the function sees the absolute URL, not the raw attribute
+      expect(seen[0]).toMatch(/^src=https?:\/\/[^/]+\/a\/b\.png$/);
+      expect(seen[1]).toMatch(
+        /^style=background: url\(https?:\/\/[^/]+\/x\.png\)$/,
+      );
+      // without a function the URL is absolutified as before
+      expect(
+        transformAttribute(document, 'img', 'src', '/a/b.png', el, undefined),
+      ).toMatch(/^https?:\/\/[^/]+\/a\/b\.png$/);
     });
 
     it('leaves the value unchanged when no maskAttributeFn is given (regression)', () => {
