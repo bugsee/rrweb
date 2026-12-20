@@ -26,6 +26,8 @@ export type PlayerEvent =
       type: 'PLAY';
       payload: {
         timeOffset: number;
+        // a seek: the replayer will pause at timeOffset right away
+        seek?: boolean;
       };
     }
   | {
@@ -243,7 +245,7 @@ export function createPlayerService(
             baselineTime: ctx.events[0].timestamp + timeOffset,
           };
         }),
-        play(ctx) {
+        play(ctx, event) {
           // We do not have the ability to undo events i.e. apply backwards.
           // To play at a given target timeOffset (baselineTime) we
           // gather all events from most recent prior fullFullSnapshot forwards,
@@ -297,8 +299,26 @@ export function createPlayerService(
               break;
             }
           }
+          let toSchedule = neededEvents.slice(scheduleStart);
+          if (event.type === 'PLAY' && event.payload.seek) {
+            // A paused seek that lands exactly on a FullSnapshot's time must
+            // show that page: events at the playhead are scheduled, and the
+            // pause that follows clears the timer, so the page would stay
+            // stale (or blank). Only the snapshots are applied now; whatever
+            // else shares the time stays scheduled, as in normal playback.
+            const snapshots = toSchedule.filter(
+              (e) =>
+                e.type === EventType.FullSnapshot &&
+                e.timestamp === baselineTime &&
+                e !== lastPlayedEvent,
+            );
+            if (snapshots.length) {
+              syncEvents.push(...snapshots);
+              toSchedule = toSchedule.filter((e) => !snapshots.includes(e));
+            }
+          }
           applyEventsSynchronously(syncEvents);
-          scheduleEvents(ctx, neededEvents.slice(scheduleStart));
+          scheduleEvents(ctx, toSchedule);
           emitter.emit(ReplayerEvents.Flush);
           timer.start();
           return;

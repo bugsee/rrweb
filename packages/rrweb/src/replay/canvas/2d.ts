@@ -8,12 +8,15 @@ export default async function canvasMutation({
   target,
   imageMap,
   errorHandler,
+  isStale,
 }: {
   event: Parameters<Replayer['applyIncremental']>[0];
   mutations: canvasMutationCommand[];
   target: HTMLCanvasElement;
   imageMap: Replayer['imageMap'];
   errorHandler: Replayer['warnCanvasMutationFailed'];
+  // true once the canvas was resized (which clears it) after this was started
+  isStale?: () => boolean;
 }): Promise<void> {
   const ctx = target.getContext('2d');
 
@@ -29,6 +32,8 @@ export default async function canvasMutation({
     },
   );
   const args = await Promise.all(mutationArgsPromises);
+  // the canvas was cleared meanwhile: drawing from before must not show
+  if (isStale?.()) return;
   // step 2 apply all mutations
   args.forEach((args, index) => {
     const mutation = mutations[index];

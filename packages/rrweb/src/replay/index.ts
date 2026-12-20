@@ -71,6 +71,7 @@ import type {
   styleSheetRuleData,
   styleDeclarationData,
   adoptedStyleSheetData,
+  styleSheetAddRule,
   serializedElementNodeWithId,
   StallController,
 } from '@rrweb/types';
@@ -89,7 +90,7 @@ import {
 } from '../utils';
 import getInjectStyleRules from './styles/inject-style';
 import './styles/style.css';
-import canvasMutation from './canvas';
+import canvasMutation, { resetCanvasQueue } from './canvas';
 import { deserializeArg } from './canvas/deserialize-args';
 import { MediaManager } from './media';
 import { applyDialogToTopLevel, removeDialogFromTopLevel } from './dialog';
@@ -181,6 +182,18 @@ export class Replayer {
   // Used to track StyleSheetObjects adopted on multiple document hosts.
   private styleSheetMap = new Map<number, CSSStyleSheet>();
 
+  // Adopted stylesheets whose host was missing when they were introduced (e.g.
+  // removed before the deferred virtual DOM flush), keyed by styleId. Their
+  // rules, and the mutations that arrive meanwhile, wait for a host that adopts
+  // them.
+  private pendingAdoptedStyles = new Map<
+    number,
+    {
+      rules: styleSheetAddRule[];
+      mutations: (styleSheetRuleData | styleDeclarationData)[];
+    }
+  >();
+
   // Used to track video & audio elements, and keep them in sync with general playback.
   private mediaManager: MediaManager;
 
@@ -259,6 +272,7 @@ export class Replayer {
       if (this.usingVirtualDom) {
         const replayerHandler: ReplayerHandler = {
           mirror: this.mirror,
+          onCanvasResize: resetCanvasQueue,
           applyCanvas: (
             canvasEvent: canvasEventWithTime,
             canvasMutationData: canvasMutationData,
@@ -328,15 +342,16 @@ export class Replayer {
           }
         }
 
-        this.constructedStyleMutations.forEach((data) => {
-          this.applyStyleSheetMutation(data);
-        });
-        this.constructedStyleMutations = [];
-
+        // Adoptions go first: they create the sheets the mutations target.
         this.adoptedStyleSheets.forEach((data) => {
           this.applyAdoptedStyleSheet(data);
         });
         this.adoptedStyleSheets = [];
+
+        this.constructedStyleMutations.forEach((data) => {
+          this.applyStyleSheetMutation(data);
+        });
+        this.constructedStyleMutations = [];
       }
 
       if (this.mousePos) {
@@ -372,6 +387,7 @@ export class Replayer {
       this.firstFullSnapshot = null;
       this.mirror.reset();
       this.styleSheetMap.clear();
+      this.pendingAdoptedStyles.clear();
       this.mediaManager.reset();
     });
 
@@ -611,13 +627,17 @@ export class Replayer {
    *   event; defaults to 0 or to the current position while stalled
    */
   public play(timeOffset?: number) {
+    this.startPlay(timeOffset, false);
+  }
+
+  private startPlay(timeOffset: number | undefined, seek: boolean) {
     timeOffset = timeOffset ?? (this.isStalled() ? this.getCurrentTime() : 0);
     this.stallTimeOffset = null;
     this.stallResumePlay = true;
     if (this.stallControllers.some((sc) => sc.stallOnPlay(timeOffset))) {
       return;
     }
-    this.service.send({ type: 'PLAY', payload: { timeOffset } });
+    this.service.send({ type: 'PLAY', payload: { timeOffset, seek } });
     this.iframe.contentDocument
       ?.getElementsByTagName('html')[0]
       ?.classList.remove('rrweb-paused');
@@ -650,7 +670,7 @@ export class Replayer {
       this.service.send({ type: 'PAUSE' });
     }
     if (typeof timeOffset === 'number') {
-      this.play(timeOffset);
+      this.startPlay(timeOffset, true);
       this.service.send({ type: 'PAUSE' });
     }
     this.iframe.contentDocument
@@ -676,6 +696,7 @@ export class Replayer {
     cancelAnimationFrame(this.addEventEmitThrottle);
     this.mirror.reset();
     this.styleSheetMap.clear();
+    this.pendingAdoptedStyles.clear();
     this.mediaManager.reset();
     this.config.root.removeChild(this.wrapper);
     this.emitter.emit(ReplayerEvents.Destroy);
@@ -918,18 +939,19 @@ export class Replayer {
         break;
       case EventType.FullSnapshot:
         castFn = () => {
-          if (this.firstFullSnapshot) {
-            if (this.firstFullSnapshot === event) {
-              // we've already built this exact FullSnapshot when the player was mounted, and haven't built any other FullSnapshot since
-              this.firstFullSnapshot = true; // forget as we might need to re-execute this FullSnapshot later e.g. to rebuild after scrubbing
-              return;
-            }
-          } else {
-            // Timer (requestAnimationFrame) can be faster than setTimeout(..., 1)
-            this.firstFullSnapshot = true;
+          if (this.firstFullSnapshot === event) {
+            // we've already built this exact FullSnapshot when the player was mounted, and haven't built any other FullSnapshot since
+            this.firstFullSnapshot = true; // forget as we might need to re-execute this FullSnapshot later e.g. to rebuild after scrubbing
+            return;
           }
+          // Building any other FullSnapshot replaces the poster, so forget it;
+          // otherwise a later seek back to the poster's FullSnapshot that emits
+          // no PlayBack (after the end of the recording) would skip rebuilding it.
+          // Also covers the Timer (requestAnimationFrame) being faster than setTimeout(..., 1)
+          this.firstFullSnapshot = true;
           this.mediaManager.reset();
           this.styleSheetMap.clear();
+          this.pendingAdoptedStyles.clear();
           this.rebuildFullSnapshotSafe(event, isSync);
           this.iframe.contentWindow?.scrollTo(event.data.initialOffset);
         };
@@ -2110,6 +2132,20 @@ export class Replayer {
                   // for safe
                 }
               }
+              if (
+                target.nodeName === 'CANVAS' &&
+                (attributeName === 'width' || attributeName === 'height')
+              ) {
+                // setting the size clears the canvas: drawing still queued
+                // from before it must not appear on the cleared canvas
+                if (this.usingVirtualDom) {
+                  // frames kept for the flush are applied after the size is
+                  // set there, so the ones from before it have to go
+                  (target as RRCanvasElement).canvasMutations = [];
+                } else {
+                  resetCanvasQueue(target as HTMLCanvasElement);
+                }
+              }
               if (attributeName === 'value' && target.nodeName === 'TEXTAREA') {
                 // this may or may not have an effect on the value property (which is what is displayed)
                 // depending on whether the textarea has been modified by the user yet
@@ -2257,7 +2293,12 @@ export class Replayer {
     else if (data.id)
       styleSheet =
         (this.mirror.getNode(data.id) as HTMLStyleElement)?.sheet || null;
-    if (!styleSheet) return;
+    if (!styleSheet) {
+      // the sheet is not created until a host adopts it
+      if (data.styleId)
+        this.pendingAdoptedStyles.get(data.styleId)?.mutations.push(data);
+      return;
+    }
     if (data.source === IncrementalSource.StyleSheetRule)
       this.applyStyleSheetRule(data, styleSheet);
     else if (data.source === IncrementalSource.StyleDeclaration)
@@ -2368,38 +2409,69 @@ export class Replayer {
     }
   }
 
+  private createAdoptedStyleSheet(
+    hostWindow: IWindow,
+    styleId: number,
+    rules: styleSheetAddRule[],
+  ) {
+    try {
+      const newStyleSheet = new hostWindow.CSSStyleSheet();
+      this.styleSheetMap.set(styleId, newStyleSheet);
+      // To reuse the code of applying stylesheet rules
+      this.applyStyleSheetRule(
+        {
+          source: IncrementalSource.StyleSheetRule,
+          adds: rules,
+        },
+        newStyleSheet,
+      );
+    } catch (e) {
+      // In case some browsers don't support constructing StyleSheet.
+    }
+  }
+
   private applyAdoptedStyleSheet(data: adoptedStyleSheetData) {
     const targetHost = this.mirror.getNode(data.id);
-    if (!targetHost) return;
-    // Create StyleSheet objects which will be adopted after.
-    data.styles?.forEach((style) => {
-      let newStyleSheet: CSSStyleSheet | null = null;
-      /**
-       * Constructed StyleSheet can't share across multiple documents.
-       * The replayer has to get the correct host window to recreate a StyleSheetObject.
-       */
-      let hostWindow: IWindow | null = null;
-      if (hasShadowRoot(targetHost))
-        hostWindow = targetHost.ownerDocument?.defaultView || null;
-      else if (targetHost.nodeName === '#document')
-        hostWindow = (targetHost as Document).defaultView;
+    if (!targetHost) {
+      // The host can be gone already (e.g. removed during a virtual DOM seek)
+      // while a later host adopts the same styleIds without their rules. Keep
+      // the rules until then.
+      data.styles?.forEach((style) =>
+        this.pendingAdoptedStyles.set(style.styleId, {
+          rules: style.rules,
+          mutations:
+            this.pendingAdoptedStyles.get(style.styleId)?.mutations ?? [],
+        }),
+      );
+      return;
+    }
+    /**
+     * Constructed StyleSheet can't share across multiple documents.
+     * The replayer has to get the correct host window to recreate a StyleSheetObject.
+     */
+    let hostWindow: IWindow | null = null;
+    if (hasShadowRoot(targetHost))
+      hostWindow = targetHost.ownerDocument?.defaultView || null;
+    else if (targetHost.nodeName === '#document')
+      hostWindow = (targetHost as Document).defaultView;
 
-      if (!hostWindow) return;
-      try {
-        newStyleSheet = new hostWindow.CSSStyleSheet();
-        this.styleSheetMap.set(style.styleId, newStyleSheet);
-        // To reuse the code of applying stylesheet rules
-        this.applyStyleSheetRule(
-          {
-            source: IncrementalSource.StyleSheetRule,
-            adds: style.rules,
-          },
-          newStyleSheet,
-        );
-      } catch (e) {
-        // In case some browsers don't support constructing StyleSheet.
+    if (hostWindow) {
+      // Create StyleSheet objects which will be adopted after.
+      for (const style of data.styles || []) {
+        this.pendingAdoptedStyles.delete(style.styleId);
+        this.createAdoptedStyleSheet(hostWindow, style.styleId, style.rules);
       }
-    });
+      for (const styleId of data.styleIds) {
+        const pending = this.pendingAdoptedStyles.get(styleId);
+        if (!pending) continue;
+        this.pendingAdoptedStyles.delete(styleId);
+        if (!this.styleSheetMap.has(styleId))
+          this.createAdoptedStyleSheet(hostWindow, styleId, pending.rules);
+        pending.mutations.forEach((mutation) =>
+          this.applyStyleSheetMutation(mutation),
+        );
+      }
+    }
 
     const MAX_RETRY_TIME = 10;
     let count = 0;
