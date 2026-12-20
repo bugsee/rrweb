@@ -315,6 +315,292 @@ export function mutationObserverCtor(): [
   ];
 }
 
+/*
+P22: the recorder's own timers, frames, microtasks and message tasks must not go through patched globals. Zone.js
+(Angular) wraps `setTimeout`, `requestAnimationFrame`, `queueMicrotask` and the event target methods, and every
+callback that passes through it ends a "turn" and triggers change detection, so a sliced snapshot or a mutation batch
+(one task per slice) made an Angular page run change detection per slice. Zone keeps the originals on the window
+(`__zone_symbol__setTimeout`, and `Zone.__symbol__` names the prefix). Use them where they exist; otherwise call the
+page's global at call time (never cached, so a later patch or a test's fake timers still apply). Nothing here throws.
+Callbacks that run the PAGE's code (the user's `emit`) are the consumer's concern.
+*/
+type AnyFn = (...args: any[]) => any;
+
+function zoneSymbol(name: string): string {
+  try {
+    const s = (globalThis as WindowWithZone).Zone?.__symbol__?.(name);
+    if (typeof s === 'string' && s) return s;
+  } catch {
+    // fall through to the default prefix
+  }
+  return '__zone_symbol__' + name;
+}
+
+function unpatchedGlobal(name: string): AnyFn | undefined {
+  try {
+    const f = (globalThis as unknown as Record<string, unknown>)[
+      zoneSymbol(name)
+    ];
+    if (typeof f === 'function') return f as AnyFn;
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+export function untaintedSetTimeout(
+  fn: () => void,
+  ms?: number,
+): ReturnType<typeof setTimeout> {
+  const f = unpatchedGlobal('setTimeout');
+  return f
+    ? (f.call(globalThis, fn, ms) as ReturnType<typeof setTimeout>)
+    : setTimeout(fn, ms);
+}
+
+export function untaintedClearTimeout(
+  id: ReturnType<typeof setTimeout> | undefined | null,
+): void {
+  const f = unpatchedGlobal('clearTimeout');
+  if (f) f.call(globalThis, id);
+  else clearTimeout(id as ReturnType<typeof setTimeout>);
+}
+
+export function untaintedRequestAnimationFrame(
+  cb: FrameRequestCallback,
+): number {
+  const f = unpatchedGlobal('requestAnimationFrame');
+  return f ? (f.call(globalThis, cb) as number) : requestAnimationFrame(cb);
+}
+
+export function untaintedCancelAnimationFrame(id: number): void {
+  const f = unpatchedGlobal('cancelAnimationFrame');
+  if (f) f.call(globalThis, id);
+  else cancelAnimationFrame(id);
+}
+
+export function untaintedQueueMicrotask(fn: () => void): void {
+  const f = unpatchedGlobal('queueMicrotask');
+  if (f) f.call(globalThis, fn);
+  else if (typeof queueMicrotask === 'function') queueMicrotask(fn);
+  else void Promise.resolve().then(fn);
+}
+
+/**
+ * The original of an event target method Zone keeps on the prototype chain (`__zone_symbol__addEventListener`), else
+ * undefined (the caller uses the page's).
+ */
+function unpatchedTargetMethod(
+  target: object,
+  name: 'addEventListener' | 'removeEventListener',
+): AnyFn | undefined {
+  try {
+    const key = zoneSymbol(name);
+    for (
+      let o: object | null = target;
+      o;
+      o = Object.getPrototypeOf(o) as object | null
+    ) {
+      const f = (o as Record<string, unknown>)[key];
+      if (typeof f === 'function') return f as AnyFn;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+/**
+ * `target.addEventListener(type, fn, options)` through the original Zone keeps on the prototype chain (zone wraps the
+ * listener, and the `on<event>` properties, of every event target, so each event would run change detection), else
+ * the page's. Returns false if the listener was not added.
+ */
+export function untaintedAddEventListener(
+  target: EventTarget,
+  type: string,
+  fn: EventListenerOrEventListenerObject | ((e: any) => void),
+  options?: boolean | AddEventListenerOptions,
+): boolean {
+  try {
+    const f = unpatchedTargetMethod(target, 'addEventListener');
+    // the arguments as given: no trailing `undefined` (a page's wrapper or a spy may compare them)
+    const args: unknown[] =
+      options === undefined ? [type, fn] : [type, fn, options];
+    if (f) f.apply(target, args);
+    else (target.addEventListener as AnyFn).apply(target, args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The counterpart of `untaintedAddEventListener` (the listener was added by it; same `type`, `fn` and capture). */
+export function untaintedRemoveEventListener(
+  target: EventTarget,
+  type: string,
+  fn: EventListenerOrEventListenerObject | ((e: any) => void),
+  options?: boolean | EventListenerOptions,
+): void {
+  try {
+    const f = unpatchedTargetMethod(target, 'removeEventListener');
+    const args: unknown[] =
+      options === undefined ? [type, fn] : [type, fn, options];
+    if (f) f.apply(target, args);
+    else (target.removeEventListener as AnyFn).apply(target, args);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * `promise.then(onOk, onErr)` through the native `then` Zone keeps (`Promise.prototype.__zone_symbol__then`): zone
+ * patches `then` of native promises too (a `scheduler.yield()` promise), and runs the callback in the zone that called
+ * it, so a chain of slices started inside Angular stayed in it.
+ */
+export function untaintedThen<T>(
+  promise: Promise<T>,
+  onOk: (v: T) => void,
+  onErr?: (e: unknown) => void,
+): void {
+  let then: AnyFn | undefined;
+  try {
+    const f = (promise as unknown as Record<string, unknown>)[
+      zoneSymbol('then')
+    ];
+    if (typeof f === 'function') then = f as AnyFn;
+  } catch {
+    // ignore
+  }
+  if (then) then.call(promise, onOk, onErr);
+  else void promise.then(onOk, onErr);
+}
+
+/**
+ * Run `fn` outside the current Zone (the root zone) when Zone.js is present: whatever the recorder starts in `fn`
+ * (listeners, observers, promise chains) then belongs to no Angular zone.
+ */
+export function runInRootZone<T>(fn: () => T): T {
+  const root = rootZoneToEnter();
+  // only the feature checks are guarded: an error of `fn` itself propagates, and `fn` runs once
+  return root ? (root.run(fn) as T) : fn();
+}
+
+function zoneGlobal() {
+  return (
+    globalThis as unknown as {
+      Zone?: { root?: { run?: AnyFn }; current?: unknown };
+    }
+  ).Zone;
+}
+
+/** The root zone when the code runs in another one and it can be entered (one predicate for both functions). */
+function rootZoneToEnter(): { run: AnyFn } | undefined {
+  try {
+    const Z = zoneGlobal();
+    if (
+      Z &&
+      Z.current &&
+      Z.root &&
+      typeof Z.root.run === 'function' &&
+      Z.current !== Z.root
+    )
+      return Z.root as { run: AnyFn };
+  } catch {
+    // no usable Zone
+  }
+  return undefined;
+}
+
+/** Whether the code runs in a Zone other than the root one, and `runInRootZone` can leave it (e.g. Angular's zone). */
+export function inNonRootZone(): boolean {
+  return rootZoneToEnter() !== undefined;
+}
+
+/**
+ * Run `fn` in a new task through a `MessageChannel` (the listener is added untainted). Returns false when there is
+ * no `MessageChannel` (the caller falls back to a timer).
+ */
+export function untaintedMessageTask(fn: () => void): boolean {
+  if (typeof MessageChannel === 'undefined') return false;
+  const channel = new MessageChannel();
+  const port = channel.port1;
+  const onMessage = () => {
+    port.close();
+    fn();
+  };
+  if (untaintedAddEventListener(port, 'message', onMessage)) port.start();
+  else port.onmessage = onMessage;
+  channel.port2.postMessage(null);
+  return true;
+}
+
+/*
+P22: pages that replace `window.Proxy` (old jsPDF) broke the stylesheet hooks, which used the global. `getUntaintedProxy`
+returns a native `Proxy` (the global, or the one present when this module loaded) if there is one that works, else an
+apply-only wrapper function: `apply` is all the hooks use, so no clean iframe realm is needed (it would add and remove
+an element in the page, fire a load event, and keep a detached window alive; the cost of the wrapper is that the
+wrapped method is no longer native code to `toString`). Nothing is created at import or call time but a closure.
+*/
+type ProxyCtor = ProxyConstructor;
+const loadTimeProxy: unknown = typeof Proxy !== 'undefined' ? Proxy : undefined;
+let nativeProxy: ProxyCtor | undefined;
+
+function isNativeFunction(f: unknown): boolean {
+  try {
+    return (
+      typeof f === 'function' &&
+      Function.prototype.toString.call(f).includes('[native code]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function worksAsProxy(P: unknown): boolean {
+  try {
+    const wrapped = new (P as ProxyCtor)(
+      function (this: unknown) {
+        return 1;
+      },
+      { apply: () => 2 },
+    ) as () => number;
+    return wrapped() === 2;
+  } catch {
+    return false;
+  }
+}
+
+/** A native `Proxy` that works, or undefined (the page replaced it and this module loaded after that). */
+export function getNativeProxy(): ProxyCtor | undefined {
+  if (nativeProxy) return nativeProxy;
+  const current: unknown = typeof Proxy !== 'undefined' ? Proxy : undefined;
+  for (const candidate of [current, loadTimeProxy]) {
+    if (isNativeFunction(candidate) && worksAsProxy(candidate)) {
+      return (nativeProxy = candidate as ProxyCtor);
+    }
+  }
+  return undefined;
+}
+
+function applyOnlyProxy(target: AnyFn, handler: ProxyHandler<AnyFn>): AnyFn {
+  return function (this: unknown, ...args: unknown[]): unknown {
+    return handler.apply
+      ? handler.apply(target, this, args)
+      : target.apply(this, args);
+  };
+}
+
+export function getUntaintedProxy(): ProxyCtor {
+  return (
+    getNativeProxy() ||
+    (function (target: AnyFn, handler: ProxyHandler<AnyFn>) {
+      return typeof target === 'function'
+        ? applyOnlyProxy(target, handler)
+        : target;
+    } as unknown as ProxyCtor)
+  );
+}
+
 // guard against old third party libraries which redefine Date.now
 let nowTimestamp = Date.now;
 

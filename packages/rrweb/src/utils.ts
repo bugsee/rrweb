@@ -20,7 +20,13 @@ import {
   parentElementOrHost,
 } from 'rrweb-snapshot';
 import type { RRNode, RRIFrameElement } from 'rrdom';
-import dom from '@rrweb/utils';
+import dom, {
+  getNativeProxy,
+  untaintedAddEventListener,
+  untaintedRemoveEventListener,
+  untaintedSetTimeout,
+  untaintedClearTimeout,
+} from '@rrweb/utils';
 export { nowTimestamp } from '@rrweb/utils';
 
 export function on(
@@ -29,8 +35,9 @@ export function on(
   target: Document | IWindow = document,
 ): listenerHandler {
   const options = { capture: true, passive: true };
-  target.addEventListener(type, fn, options);
-  return () => target.removeEventListener(type, fn, options);
+  // P22: untainted (Zone.js runs change detection after every event of a listener that went through its wrapper)
+  untaintedAddEventListener(target, type, fn, options);
+  return () => untaintedRemoveEventListener(target, type, fn, options);
 }
 
 // https://github.com/rrweb-io/rrweb/pull/407
@@ -62,8 +69,13 @@ export let _mirror: DeprecatedMirror = {
     console.error(DEPARTED_MIRROR_ACCESS_WARNING);
   },
 };
-if (typeof window !== 'undefined' && window.Proxy && window.Reflect) {
-  _mirror = new Proxy(_mirror, {
+// (only with a native Proxy: no recovery at import time; without one the access warning on `map` is simply lost)
+const NativeProxy =
+  typeof window !== 'undefined' && window.Reflect
+    ? getNativeProxy()
+    : undefined;
+if (NativeProxy) {
+  _mirror = new NativeProxy(_mirror, {
     get(target, prop, receiver) {
       if (prop === 'map') {
         console.error(DEPARTED_MIRROR_ACCESS_WARNING);
@@ -92,13 +104,13 @@ export function throttle<T>(
     const context = this;
     if (remaining <= 0 || remaining > wait) {
       if (timeout) {
-        clearTimeout(timeout);
+        untaintedClearTimeout(timeout);
         timeout = null;
       }
       previous = now;
       func.apply(context, args);
     } else if (!timeout && options.trailing !== false) {
-      timeout = setTimeout(() => {
+      timeout = untaintedSetTimeout(() => {
         previous = options.leading === false ? 0 : Date.now();
         timeout = null;
         func.apply(context, args);
@@ -123,7 +135,7 @@ export function hookSetter<T>(
       : {
           set(value) {
             // put hooked setter into event loop to avoid of set latency
-            setTimeout(() => {
+            untaintedSetTimeout(() => {
               d.set!.call(this, value);
             }, 0);
             if (original && original.set) {
