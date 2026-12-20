@@ -1,6 +1,7 @@
 import {
   untaintedAddEventListener,
   untaintedRemoveEventListener,
+  untaintedSetTimeout,
 } from '@rrweb/utils';
 import type { Mirror } from 'rrweb-snapshot';
 import { genId, contentDocumentOf, contentWindowOf } from 'rrweb-snapshot';
@@ -278,6 +279,7 @@ export class IframeManager {
   public destroy() {
     untaintedRemoveEventListener(window, 'message', this.messageHandler);
     this.attachedWindows.forEach((stop) => stop());
+    this.attachedIframes.clear();
   }
 
   private watchIframeWindow(iframeEl: HTMLIFrameElement) {
@@ -307,6 +309,12 @@ export class IframeManager {
           // A persisted page is kept in the back/forward cache and may be shown again.
           if ((event as PageTransitionEvent).persisted) return;
           const doc = win.document;
+          // P21: a gone iframe is not kept in the set of the iframes being recorded. `pagehide` also fires for a
+          // navigation (and, in Chrome, for a removal while the iframe still seems connected), so it is judged in a later
+          // task: an iframe still on the page stays, it attaches again when its new document loads.
+          untaintedSetTimeout(() => {
+            if (!iframeEl.isConnected) this.attachedIframes.delete(iframeEl);
+          }, 0);
           stop();
           this.unloadListener?.(doc);
         },

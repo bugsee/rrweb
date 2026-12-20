@@ -737,6 +737,49 @@ export function needMaskingText(
   return failure ?? !!maskAllText;
 }
 
+// P21: what waits for an element to load (a `load` listener, a timer), at most one registration per element. A
+// serialization replaces the previous registration of the same element instead of adding to it: after K checkouts one
+// navigation of an iframe is one attach, not K, and nothing piles up on the element.
+const pendingLoads = new WeakMap<Element, () => void>();
+const resolvingLinks = new WeakSet<Element>();
+
+// The elements with a wait, to cancel them all at stop. Elements that left the page are forgotten from time to time (a
+// wait on a removed element holds nothing but the element itself), so a long session does not collect them.
+const waitingElements = new Set<Element>();
+let pruneAt = 64;
+
+function registerPendingLoad(el: Element, cleanup: () => void) {
+  const registered = () => {
+    if (pendingLoads.get(el) === registered) {
+      pendingLoads.delete(el);
+      waitingElements.delete(el);
+    }
+    cleanup();
+  };
+  pendingLoads.set(el, registered);
+  waitingElements.add(el);
+  if (waitingElements.size > pruneAt) {
+    waitingElements.forEach((e) => {
+      if (!e.isConnected) waitingElements.delete(e);
+    });
+    pruneAt = Math.max(64, waitingElements.size * 2);
+  }
+}
+
+/** Stops waiting for an element to load (its listener and timer). */
+export function cancelPendingLoad(el: Element) {
+  try {
+    pendingLoads.get(el)?.();
+  } catch {
+    // nothing left to cancel
+  }
+}
+
+/** Stops every wait of this snapshot module: the recorder does it at stop. */
+export function cancelAllPendingLoads() {
+  [...waitingElements].forEach(cancelPendingLoad);
+}
+
 // https://stackoverflow.com/a/36155560
 function onceIframeLoaded(
   iframeEl: HTMLIFrameElement,
@@ -754,8 +797,10 @@ function onceIframeLoaded(
   try {
     readyState = win.document.readyState;
   } catch (error) {
-    return;
+    return; // (mid-navigation to another origin): the wait that is there stays, for the page it comes back to
   }
+  // from here a new wait takes the place of the one that is there
+  cancelPendingLoad(iframeEl);
   if (readyState !== 'complete') {
     const timer = untaintedSetTimeout(() => {
       if (!fired) {
@@ -763,10 +808,15 @@ function onceIframeLoaded(
         fired = true;
       }
     }, iframeLoadTimeout);
-    untaintedAddEventListener(iframeEl, 'load', () => {
+    const onLoad = () => {
       untaintedClearTimeout(timer);
       fired = true;
       listener();
+    };
+    untaintedAddEventListener(iframeEl, 'load', onLoad);
+    registerPendingLoad(iframeEl, () => {
+      untaintedClearTimeout(timer);
+      untaintedRemoveEventListener(iframeEl, 'load', onLoad);
     });
     return;
   }
@@ -779,21 +829,31 @@ function onceIframeLoaded(
   ) {
     // iframe was already loaded, make sure we wait to trigger the listener
     // till _after_ the mutation that found this iframe has had time to process
-    untaintedSetTimeout(listener, 0);
-
+    const timer = untaintedSetTimeout(listener, 0);
     untaintedAddEventListener(iframeEl, 'load', listener); // keep listing for future loads
+    registerPendingLoad(iframeEl, () => {
+      untaintedClearTimeout(timer);
+      untaintedRemoveEventListener(iframeEl, 'load', listener);
+    });
     return;
   }
   // use default listener
   untaintedAddEventListener(iframeEl, 'load', listener);
+  registerPendingLoad(iframeEl, () =>
+    untaintedRemoveEventListener(iframeEl, 'load', listener),
+  );
 }
 
 function onceStylesheetLoaded(
   link: HTMLLinkElement,
   listener: () => unknown,
   styleSheetLoadTimeout: number,
+  isPreload: boolean,
 ) {
-  let fired = false;
+  // The serialization that follows a timeout reaches this link again: it must not wait again (once per timeout, for
+  // ever, for a sheet that never comes), the wait that is there is what stays.
+  if (resolvingLinks.has(link)) return;
+  cancelPendingLoad(link);
   let styleSheetLoaded: StyleSheet | null;
   try {
     styleSheetLoaded = link.sheet;
@@ -803,17 +863,21 @@ function onceStylesheetLoaded(
 
   if (styleSheetLoaded) return;
 
-  const timer = untaintedSetTimeout(() => {
-    if (!fired) {
-      listener();
-      fired = true;
-    }
-  }, styleSheetLoadTimeout);
-
-  untaintedAddEventListener(link, 'load', () => {
-    untaintedClearTimeout(timer);
-    fired = true;
+  // A preload has no sheet to wait for (and no timeout): it is waited on for a `load` after its `rel` became
+  // `stylesheet` (`onload="this.rel='stylesheet'"`, now or later), and the listener is its only cost.
+  const timer = isPreload
+    ? undefined
+    : untaintedSetTimeout(listener, styleSheetLoadTimeout);
+  // a load is waited for once, even after the timeout: a slow sheet is still captured when it arrives
+  const onLoad = () => {
+    if (isPreload && !link.sheet) return;
+    cancelPendingLoad(link);
     listener();
+  };
+  untaintedAddEventListener(link, 'load', onLoad);
+  registerPendingLoad(link, () => {
+    untaintedClearTimeout(timer);
+    untaintedRemoveEventListener(link, 'load', onLoad);
   });
 }
 
@@ -2513,43 +2577,50 @@ export function serializeNodeWithId(
         typeof serializedNode.attributes.href === 'string' &&
         extractFileExtension(serializedNode.attributes.href) === 'css'))
   ) {
+    const isPreload = serializedNode.attributes.rel === 'preload';
     onceStylesheetLoaded(
       n as HTMLLinkElement,
       () => {
         if (onStylesheetLoad) {
-          const serializedLinkNode = serializeNodeWithId(n, {
-            doc,
-            mirror,
-            blockClass,
-            blockSelector,
-            unblockSelector,
-            unmaskInputSelector,
-            maskTextClass,
-            maskTextSelector,
-            unmaskTextClass,
-            unmaskTextSelector,
-            maskAllText,
-            skipChild: false,
-            inlineStylesheet,
-            maskInputOptions,
-            maskTextFn,
-            maskInputFn,
-            maskAttributeFn,
-            slimDOMOptions,
-            dataURLOptions,
-            inlineImages,
-            recordCanvas,
-            preserveWhiteSpace,
-            onSerialize,
-            onIframeLoad,
-            iframeLoadTimeout,
-            onStylesheetLoad,
-            stylesheetLoadTimeout,
-            keepIframeSrcFn,
-            // a later task than the pass that scheduled it: its own cache and scroll pass
-            maskCache: createMaskCache(),
-            scrollPass: scrollPass?.tracker.pass(),
-          });
+          resolvingLinks.add(n as Element);
+          let serializedLinkNode: ReturnType<typeof serializeNodeWithId>;
+          try {
+            serializedLinkNode = serializeNodeWithId(n, {
+              doc,
+              mirror,
+              blockClass,
+              blockSelector,
+              unblockSelector,
+              unmaskInputSelector,
+              maskTextClass,
+              maskTextSelector,
+              unmaskTextClass,
+              unmaskTextSelector,
+              maskAllText,
+              skipChild: false,
+              inlineStylesheet,
+              maskInputOptions,
+              maskTextFn,
+              maskInputFn,
+              maskAttributeFn,
+              slimDOMOptions,
+              dataURLOptions,
+              inlineImages,
+              recordCanvas,
+              preserveWhiteSpace,
+              onSerialize,
+              onIframeLoad,
+              iframeLoadTimeout,
+              onStylesheetLoad,
+              stylesheetLoadTimeout,
+              keepIframeSrcFn,
+              // a later task than the pass that scheduled it: its own cache and scroll pass
+              maskCache: createMaskCache(),
+              scrollPass: scrollPass?.tracker.pass(),
+            });
+          } finally {
+            resolvingLinks.delete(n as Element);
+          }
 
           if (serializedLinkNode) {
             onStylesheetLoad(
@@ -2560,6 +2631,7 @@ export function serializeNodeWithId(
         }
       },
       stylesheetLoadTimeout,
+      isPreload,
     );
   }
 
