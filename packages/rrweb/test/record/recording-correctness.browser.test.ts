@@ -406,6 +406,92 @@ describe('P23 recording correctness (real browser)', function () {
     });
   });
 
+  describe('P24 review', () => {
+    it('a checkout drops the size queued for a blocked element before it (coalesced batch)', async () => {
+      const page = await browser.newPage();
+      await page.goto('about:blank');
+      await page.setContent(
+        '<!DOCTYPE html><html><body><img id="b" class="rr-block" style="display:block;width:100px;height:50px"><div id="d"></div></body></html>',
+      );
+      await page.evaluate(code);
+      const events: eventWithTime[] = [];
+      await page.exposeFunction('emit', (e: eventWithTime) => {
+        events.push(e);
+      });
+      await page.evaluate(async () => {
+        const w = window as unknown as IWindow & { rrweb: any };
+        const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        w.rrweb.record({
+          emit: (e: eventWithTime) => w.emit(e),
+          blockClass: 'rr-block',
+          mutationStorm: {
+            snapshot: false,
+            coalesce: { nodesPerSecond: 1, windowMs: 1500 },
+          },
+        });
+        const img = document.getElementById('b')!;
+        const d = document.getElementById('d')!;
+        await wait(200);
+        // a burst: the batches after the first are held for the window
+        for (let i = 0; i < 4; i++) {
+          d.appendChild(document.createElement('p'));
+          await wait(30);
+        }
+        img.style.width = '200px';
+        await new Promise((r) =>
+          requestAnimationFrame(() => setTimeout(r, 50)),
+        ); // reported, queued in the held batch
+        img.style.width = '100px'; // back at the size the checkout serializes
+        w.rrweb.record.takeFullSnapshot();
+        await wait(2000);
+      });
+      const lastFull = events
+        .map((e) => e.type)
+        .lastIndexOf(EventType.FullSnapshot);
+      const id = await page.evaluate(() =>
+        (window as any).rrweb.record.mirror.getId(document.getElementById('b')),
+      );
+      const after = incremental(
+        events.slice(lastFull),
+        IncrementalSource.Mutation,
+      )
+        .flatMap((m) => m.attributes)
+        .filter((a: any) => a.id === id && a.attributes.rr_width !== undefined);
+      expect(lastFull).toBeGreaterThan(0);
+      expect(after.map((a: any) => a.attributes.rr_width)).not.toContain(
+        '200px',
+      );
+      await page.close();
+    });
+
+    it('a sliced snapshot with maskAttributeFn survives a form control named tagName', async () => {
+      const page = await browser.newPage();
+      await page.goto('about:blank');
+      await page.setContent(
+        `<!DOCTYPE html><html><body><form><input name="tagName" value="x"></form>${Array.from(
+          { length: 100 },
+          (_, i) => `<p>row ${i}</p>`,
+        ).join('')}</body></html>`,
+      );
+      await page.evaluate(code);
+      const events: eventWithTime[] = [];
+      await page.exposeFunction('emit', (e: eventWithTime) => {
+        events.push(e);
+      });
+      await page.evaluate(() => {
+        const w = window as unknown as IWindow & { rrweb: any };
+        w.rrweb.record({
+          emit: (e: eventWithTime) => w.emit(e),
+          sliceSnapshot: { budgetMs: 0 },
+          maskAttributeFn: (_n: string, v: string) => v,
+        });
+      });
+      await sleep(500);
+      expect(events.some((e) => e.type === EventType.FullSnapshot)).toBe(true);
+      await page.close();
+    });
+  });
+
   describe('blocked placeholders follow the size of their element', () => {
     const resizes = (events: eventWithTime[]) =>
       incremental(events, IncrementalSource.Mutation)
@@ -432,6 +518,66 @@ describe('P23 recording correctness (real browser)', function () {
         ),
       );
       expect(r[0].attributes).toEqual({ rr_width: '200px', rr_height: '50px' });
+      await page.close();
+    });
+    it('a checkout refreshes the size the element is known by (P24)', async () => {
+      const page = await browser.newPage();
+      await page.goto('about:blank');
+      await page.setContent(
+        '<!DOCTYPE html><html><body><img id="b" class="rr-block" style="display:block;width:100px;height:50px"></body></html>',
+      );
+      await page.evaluate(code);
+      const events: eventWithTime[] = [];
+      await page.exposeFunction('emit', (e: eventWithTime) => {
+        events.push(e);
+      });
+      await page.evaluate(async () => {
+        const w = window as unknown as IWindow & { rrweb: any };
+        // recording starts: serialized at 100px, observed, its first notification still pending
+        w.rrweb.record({
+          emit: (e: eventWithTime) => w.emit(e),
+          blockClass: 'rr-block',
+        });
+        const img = document.getElementById('b')!;
+        img.style.width = '200px';
+        w.rrweb.record.takeFullSnapshot(); // a checkout at 200px: the replay holds 200px
+        img.style.width = '100px'; // back to what the first notification reports
+        await new Promise((r) =>
+          requestAnimationFrame(() => setTimeout(r, 50)),
+        );
+      });
+      await sleep(100);
+      const r = resizes(events);
+      expect(r.length).toBeGreaterThan(0);
+      expect(r[r.length - 1].attributes).toEqual({
+        rr_width: '100px',
+        rr_height: '50px',
+      });
+      await page.close();
+    });
+    it('a blocked element resized and moved in place in one task still reports its size (P24)', async () => {
+      const { page, events } = await open(
+        ['a', 'b', 'c']
+          .map(
+            (i) =>
+              `<img id="${i}" class="rr-block" style="display:block;width:100px;height:50px">`,
+          )
+          .join(''),
+        { blockClass: 'rr-block', moveInPlace: true },
+      );
+      await sleep(150);
+      await page.evaluate(() => {
+        const a = document.getElementById('a')!;
+        a.style.width = '200px';
+        document.body.appendChild(a); // a move within its parent, decided before the frame's notification
+      });
+      await sleep(250);
+      const id = await page.evaluate(() =>
+        (window as any).rrweb.record.mirror.getId(document.getElementById('a')),
+      );
+      const r = resizes(events).filter((x) => x.id === id);
+      expect(r.length).toBeGreaterThan(0);
+      expect(r[r.length - 1].attributes.rr_width).toBe('200px');
       await page.close();
     });
     it('the replayer resizes the placeholder (live and fast-forwarded)', async () => {

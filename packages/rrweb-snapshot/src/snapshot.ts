@@ -2388,11 +2388,22 @@ export function serializeNodeWithId(
       slice.maskedText.add(n); // masked (style text is rewritten, not masked)
     else if (serializedNode.type === NodeType.Element && maskAttributeFn) {
       let changed: Set<string> | undefined;
+      const tag = serializedNode.tagName as Lowercase<string>; // validated (a form's `tagName` can be an input)
       for (const name of Object.keys(serializedNode.attributes)) {
         const value = serializedNode.attributes[name];
+        if (typeof value !== 'string') continue;
+        // Compared with what the serializer makes of the live attribute without a callback (an absolute URL, rewritten
+        // style), so only a redaction counts: a normalized value is in the clear and is re-checked. An iframe `src` kept
+        // as `rr_src` is compared as `src`; what the serializer adds itself (`rr_*`, `_cssText`, form state) has no
+        // attribute to compare and counts as changed, as before.
+        const attrName = name === 'rr_src' && tag === 'iframe' ? 'src' : name;
+        const raw = (n as Element).getAttribute(attrName);
+        // (the serializer transforms under the lowercased name: an SVG `HREF` is `href` to it)
         if (
-          typeof value === 'string' &&
-          (n as Element).getAttribute(name) !== value
+          raw === null ||
+          (raw !== value &&
+            transformAttributePlain(doc, tag, toLowerCase(attrName), raw) !==
+              value)
         )
           (changed ??= new Set()).add(name);
       }

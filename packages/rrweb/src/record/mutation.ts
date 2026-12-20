@@ -123,6 +123,12 @@ export default class MutationBuffer {
   >();
   private attributes: attributeCursor[] = [];
   /**
+   * P24: attribute records whose `value` is a textarea's content (`genTextAreaValueMutation`): form state, resolved by
+   * the input rules alone as in the snapshot and the input events. `remaskHeld` does not apply `maskAttributeFn` to it
+   * (an author `value` attribute is not in this set: it gets the attribute rule too).
+   */
+  private formStateValue = new WeakSet<attributeCursor>();
+  /**
    * P19: attribute records whose `style` was redacted by `maskAttributeFn` (or rewritten by it): the compact style diff
    * is built from the live CSSOM values, which the function never saw, so such a record is emitted as the masked
    * string instead.
@@ -336,6 +342,22 @@ export default class MutationBuffer {
     item.attributes.rr_height = height;
     this.resizesQueued = true;
     return true;
+  }
+
+  /**
+   * P24: a checkout serialized a blocked element at a size other than the one the tracker knew: a size queued for it
+   * before (held behind a batch) would be emitted after the FullSnapshot and replace the checkout's.
+   */
+  public dropBlockedSize(el: Element) {
+    if (this.doc !== el.ownerDocument) return;
+    const item = this.attributeMap.get(el);
+    if (!item || !('rr_width' in item.attributes)) return;
+    delete item.attributes.rr_width;
+    delete item.attributes.rr_height;
+    if (!Object.keys(item.attributes).length) {
+      this.attributes = this.attributes.filter((a) => a !== item);
+      this.attributeMap.delete(el);
+    }
   }
 
   /** P23: the sizes queued by `blockedResized` go through the batch logic once (one callback may carry hundreds). */
@@ -748,7 +770,8 @@ export default class MutationBuffer {
               unmaskInputSelector: this.unmaskInputSelector,
               inMaskRegion: () => this.inMaskRegion(el),
             });
-            if (!this.maskAttributeFn) return resolved;
+            if (!this.maskAttributeFn || this.formStateValue.has(a))
+              return resolved;
             const plainResolved = transformAttributePlain(
               this.doc,
               tagName,
@@ -1339,7 +1362,8 @@ export default class MutationBuffer {
       recordCanvas: probe ? false : this.recordCanvas,
       inlineImages: probe ? false : this.inlineImages,
       onSerialize: (currentN) => {
-        this.blockedSizes?.trackSerialized(currentN);
+        // a probe's output is discarded (a kept move sends no `rr_*`): the size it read is not what the replay has
+        if (!probe) this.blockedSizes?.trackSerialized(currentN);
         if (isSerializedIframe(currentN, this.mirror)) {
           this.iframeManager.addIframe(currentN as HTMLIFrameElement);
         }
@@ -1496,6 +1520,23 @@ export default class MutationBuffer {
     for (const name of names) {
       const v = now.attributes[name];
       item.attributes[name] = v === undefined || v === null ? null : String(v);
+      // P24: the `value` of a field the snapshot resolves from the live value (the input rules alone) is form state
+      // (as the snapshot decides it: `isValueField`); a checkable's or button's `value` attribute keeps the attribute rule
+      if (name === 'value') {
+        const type = now.attributes.type;
+        if (
+          (now.tagName === 'textarea' ||
+            now.tagName === 'select' ||
+            (now.tagName === 'input' &&
+              type !== 'radio' &&
+              type !== 'checkbox' &&
+              type !== 'submit' &&
+              type !== 'button')) &&
+          typeof v === 'string'
+        )
+          this.formStateValue.add(item);
+        else this.formStateValue.delete(item);
+      }
     }
   }
 
@@ -1690,6 +1731,7 @@ export default class MutationBuffer {
       unmaskInputSelector: this.unmaskInputSelector,
       inMaskRegion: () => this.inMaskRegion(textarea),
     });
+    this.formStateValue.add(item);
     if (this.mayHold()) this.setRawAttribute(item, 'value', value);
   };
 
@@ -1912,6 +1954,7 @@ export default class MutationBuffer {
             target,
           );
           item.attributes[attributeName] = maskedValue;
+          if (attributeName === 'value') this.formStateValue.delete(item); // an author attribute now
           if (this.mayHold())
             this.setRawAttribute(item, attributeName, rawValue);
           // P19: `maskAttributeFn` saw the style string (URLs absolutified); the compact diff below is built from the

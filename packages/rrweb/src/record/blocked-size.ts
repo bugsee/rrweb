@@ -23,6 +23,8 @@ export class BlockedSizeTracker {
     private mirror: Mirror,
     private report: (el: Element, width: string, height: string) => void,
     private done: () => void = () => undefined,
+    /** a known element serialized again at another size (a checkout): what was queued for it is stale */
+    private refreshed: (el: Element) => void = () => undefined,
   ) {}
 
   /** Called for each node the serializer produced: starts watching it when it was serialized as a blocked placeholder. */
@@ -46,7 +48,12 @@ export class BlockedSizeTracker {
     if (this.stopped) return;
     const win = el.ownerDocument?.defaultView;
     if (!win) return;
-    if (this.sizes.has(el)) return;
+    // a checkout serializes it again, at the size it has now: that is what replay holds
+    const known = this.sizes.has(el);
+    const size = `${String(attributes.rr_width)} ${String(
+      attributes.rr_height,
+    )}`;
+    if (known && this.sizes.get(el) !== size) this.refreshed(el);
     let observer = this.observers.get(win);
     if (observer === undefined) {
       this.sweep();
@@ -54,11 +61,8 @@ export class BlockedSizeTracker {
       this.observers.set(win, observer);
     }
     if (!observer) return;
-    this.sizes.set(
-      el,
-      `${String(attributes.rr_width)} ${String(attributes.rr_height)}`,
-    );
-    observer.observe(el);
+    this.sizes.set(el, size);
+    if (!known) observer.observe(el);
   }
 
   private create(win: Window): ResizeObserver | null {
