@@ -64,7 +64,12 @@ import {
   registerErrorHandler,
   unregisterErrorHandler,
 } from './error-handler';
-import dom from '@rrweb/utils';
+import dom, {
+  untaintedSetTimeout,
+  untaintedClearTimeout,
+  inNonRootZone,
+  runInRootZone,
+} from '@rrweb/utils';
 
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
 
@@ -118,6 +123,12 @@ const mirror = createMirror();
 function record<T = eventWithTime>(
   options: recordOptions<T> = {},
 ): listenerHandler | undefined {
+  // P22: started inside a Zone (Angular's), everything the setup creates (about 22 capture listeners, observers,
+  // the first slices) would belong to it and run change detection per event: start it in the root zone.
+  // Consequence: `emit`, `hooks` and plugin callbacks also run in the root zone (not in the caller's): a consumer whose
+  // `emit` must update Angular state wraps it in `ngZone.run` (running `emit` in the caller's zone would run change
+  // detection per recorded event, which is what this avoids).
+  if (inNonRootZone()) return runInRootZone(() => record(options));
   const {
     emit,
     checkoutEveryNms,
@@ -326,9 +337,9 @@ function record<T = eventWithTime>(
     return false;
   };
   const armAwaitTimer = () => {
-    if (awaitTimer !== null) clearTimeout(awaitTimer);
+    if (awaitTimer !== null) untaintedClearTimeout(awaitTimer);
     awaitTimer = awaiting.length
-      ? setTimeout(
+      ? untaintedSetTimeout(
           () => flushAwaiting(false),
           Math.max(0, awaiting[0].due - Date.now()),
         )
@@ -734,7 +745,7 @@ function record<T = eventWithTime>(
           awaitingBaseline = true;
           if (++failedPasses === 1 && !stopping) {
             retrying = true;
-            setTimeout(
+            untaintedSetTimeout(
               callbackWrapper(() => takeFullSnapshot(true)),
               0,
             );

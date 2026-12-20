@@ -43,7 +43,7 @@ import {
   getShadowHost,
   closestElementOfNode,
 } from '../utils';
-import dom from '@rrweb/utils';
+import dom, { untaintedSetTimeout, untaintedClearTimeout } from '@rrweb/utils';
 import { AddRate, MutationStormManager } from './mutation-storm';
 import { callbackWrapper } from './error-handler';
 import { yieldToPage, afterFrame } from './yield';
@@ -435,7 +435,7 @@ export default class MutationBuffer {
       this.addRate.add(now, this.callbackAdds);
       if (storming) {
         if (this.coalesceTimer === null) {
-          this.coalesceTimer = setTimeout(
+          this.coalesceTimer = untaintedSetTimeout(
             this.flushDeferred,
             storm.coalesceWindowMs,
           );
@@ -461,7 +461,7 @@ export default class MutationBuffer {
    */
   public flushAll() {
     if (this.coalesceTimer !== null) {
-      clearTimeout(this.coalesceTimer);
+      untaintedClearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
     }
     this.unbudgeted = true;
@@ -485,7 +485,7 @@ export default class MutationBuffer {
     if (this.detached) return true; // stopped: it emitted everything then
     if (this.locked || this.frozen) return false;
     if (this.coalesceTimer !== null) {
-      clearTimeout(this.coalesceTimer);
+      untaintedClearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
     }
     this.unbudgeted = true;
@@ -535,7 +535,7 @@ export default class MutationBuffer {
   /** Emit a batch held back by coalescing now (its window ended, or recording stops). */
   public flushDeferred = () => {
     if (this.coalesceTimer === null) return;
-    clearTimeout(this.coalesceTimer);
+    untaintedClearTimeout(this.coalesceTimer);
     this.coalesceTimer = null;
     this.emit();
   };
@@ -640,7 +640,7 @@ export default class MutationBuffer {
    */
   public discardPending() {
     if (this.coalesceTimer !== null) {
-      clearTimeout(this.coalesceTimer);
+      untaintedClearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
     }
     this.stormed = false;
@@ -837,7 +837,7 @@ export default class MutationBuffer {
       return;
     }
     if (this.coalesceTimer !== null) {
-      clearTimeout(this.coalesceTimer); // emitted now: nothing is left for the window
+      untaintedClearTimeout(this.coalesceTimer); // emitted now: nothing is left for the window
       this.coalesceTimer = null;
     }
     // P12: the budget of this emit (shared with the observer callback that calls it, which walked first)

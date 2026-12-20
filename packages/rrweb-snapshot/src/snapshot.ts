@@ -34,7 +34,12 @@ import {
   absolutifyURLs,
   markCssSplits,
 } from './snapshot-utils';
-import dom from '@rrweb/utils';
+import dom, {
+  untaintedSetTimeout,
+  untaintedClearTimeout,
+  untaintedAddEventListener,
+  untaintedRemoveEventListener,
+} from '@rrweb/utils';
 import type { ScrollPass } from './scroll-tracker';
 
 /** What `maskAllInputs: true` masks; the one list, shared with `record()`. */
@@ -750,14 +755,14 @@ function onceIframeLoaded(
     return;
   }
   if (readyState !== 'complete') {
-    const timer = setTimeout(() => {
+    const timer = untaintedSetTimeout(() => {
       if (!fired) {
         listener();
         fired = true;
       }
     }, iframeLoadTimeout);
-    iframeEl.addEventListener('load', () => {
-      clearTimeout(timer);
+    untaintedAddEventListener(iframeEl, 'load', () => {
+      untaintedClearTimeout(timer);
       fired = true;
       listener();
     });
@@ -772,12 +777,13 @@ function onceIframeLoaded(
   ) {
     // iframe was already loaded, make sure we wait to trigger the listener
     // till _after_ the mutation that found this iframe has had time to process
-    setTimeout(listener, 0);
+    untaintedSetTimeout(listener, 0);
 
-    return iframeEl.addEventListener('load', listener); // keep listing for future loads
+    untaintedAddEventListener(iframeEl, 'load', listener); // keep listing for future loads
+    return;
   }
   // use default listener
-  iframeEl.addEventListener('load', listener);
+  untaintedAddEventListener(iframeEl, 'load', listener);
 }
 
 function onceStylesheetLoaded(
@@ -795,15 +801,15 @@ function onceStylesheetLoaded(
 
   if (styleSheetLoaded) return;
 
-  const timer = setTimeout(() => {
+  const timer = untaintedSetTimeout(() => {
     if (!fired) {
       listener();
       fired = true;
     }
   }, styleSheetLoadTimeout);
 
-  link.addEventListener('load', () => {
-    clearTimeout(timer);
+  untaintedAddEventListener(link, 'load', () => {
+    untaintedClearTimeout(timer);
     fired = true;
     listener();
   });
@@ -1216,7 +1222,7 @@ function serializeElementNode(
       image.currentSrc || image.getAttribute('src') || '<unknown-src>';
     const priorCrossOrigin = image.crossOrigin;
     const recordInlineImage = () => {
-      image.removeEventListener('load', recordInlineImage);
+      untaintedRemoveEventListener(image, 'load', recordInlineImage);
       try {
         canvasService!.width = image.naturalWidth;
         canvasService!.height = image.naturalHeight;
@@ -1230,7 +1236,7 @@ function serializeElementNode(
           image.crossOrigin = 'anonymous';
           if (image.complete && image.naturalWidth !== 0)
             recordInlineImage(); // too early due to image reload
-          else image.addEventListener('load', recordInlineImage);
+          else untaintedAddEventListener(image, 'load', recordInlineImage);
           return;
         } else {
           console.warn(
@@ -1246,7 +1252,7 @@ function serializeElementNode(
     };
     // The image content may not have finished loading yet.
     if (image.complete && image.naturalWidth !== 0) recordInlineImage();
-    else image.addEventListener('load', recordInlineImage);
+    else untaintedAddEventListener(image, 'load', recordInlineImage);
   }
   // media elements
   if (['audio', 'video'].includes(tagName)) {

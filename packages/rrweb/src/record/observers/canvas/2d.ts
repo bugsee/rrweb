@@ -1,3 +1,4 @@
+import { untaintedSetTimeout } from '@rrweb/utils';
 import {
   type blockClass,
   CanvasContext,
@@ -53,7 +54,7 @@ export default function initCanvas2DMutationObserver(
             ) {
               // Using setTimeout as toDataURL can be heavy
               // and we'd rather not block the main thread
-              setTimeout(() => {
+              untaintedSetTimeout(() => {
                 const recordArgs = serializeArgs(args, win, this);
                 cb(this.canvas, {
                   type: CanvasContext['2D'],

@@ -1,3 +1,8 @@
+import {
+  untaintedRequestAnimationFrame,
+  untaintedCancelAnimationFrame,
+  untaintedAddEventListener,
+} from '@rrweb/utils';
 import type { ICanvas, Mirror } from 'rrweb-snapshot';
 import type {
   blockClass,
@@ -136,7 +141,10 @@ export class CanvasManager {
     const snapshotInProgressMap: Map<number, boolean> = new Map();
     const worker =
       new ImageBitmapDataURLWorker() as ImageBitmapDataURLRequestWorker;
-    worker.onmessage = (e) => {
+    // P22: untainted (Zone.js wraps `onmessage` of workers and runs change detection per message)
+    const onWorkerMessage = (
+      e: Parameters<ImageBitmapDataURLRequestWorker['onmessage']>[0],
+    ) => {
       const { id } = e.data;
       snapshotInProgressMap.set(id, false);
 
@@ -171,6 +179,14 @@ export class CanvasManager {
         ],
       });
     };
+    if (
+      !untaintedAddEventListener(
+        worker as unknown as EventTarget,
+        'message',
+        onWorkerMessage,
+      )
+    )
+      worker.onmessage = onWorkerMessage;
 
     const timeBetweenSnapshots = 1000 / fps;
     let lastSnapshotTime = 0;
@@ -199,7 +215,7 @@ export class CanvasManager {
         lastSnapshotTime &&
         timestamp - lastSnapshotTime < timeBetweenSnapshots
       ) {
-        rafId = requestAnimationFrame(takeCanvasSnapshots);
+        rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
         return;
       }
       lastSnapshotTime = timestamp;
@@ -250,14 +266,14 @@ export class CanvasManager {
             [bitmap],
           );
         });
-      rafId = requestAnimationFrame(takeCanvasSnapshots);
+      rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
     };
 
-    rafId = requestAnimationFrame(takeCanvasSnapshots);
+    rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
 
     this.resetObservers = () => {
       canvasContextReset();
-      cancelAnimationFrame(rafId);
+      untaintedCancelAnimationFrame(rafId);
     };
   }
 
@@ -301,15 +317,15 @@ export class CanvasManager {
   }
 
   private startPendingCanvasMutationFlusher() {
-    requestAnimationFrame(() => this.flushPendingCanvasMutations());
+    untaintedRequestAnimationFrame(() => this.flushPendingCanvasMutations());
   }
 
   private startRAFTimestamping() {
     const setLatestRAFTimestamp = (timestamp: DOMHighResTimeStamp) => {
       this.rafStamps.latestId = timestamp;
-      requestAnimationFrame(setLatestRAFTimestamp);
+      untaintedRequestAnimationFrame(setLatestRAFTimestamp);
     };
-    requestAnimationFrame(setLatestRAFTimestamp);
+    untaintedRequestAnimationFrame(setLatestRAFTimestamp);
   }
 
   flushPendingCanvasMutations() {
@@ -319,7 +335,7 @@ export class CanvasManager {
         this.flushPendingCanvasMutationFor(canvas, id);
       },
     );
-    requestAnimationFrame(() => this.flushPendingCanvasMutations());
+    untaintedRequestAnimationFrame(() => this.flushPendingCanvasMutations());
   }
 
   flushPendingCanvasMutationFor(canvas: HTMLCanvasElement, id: number) {

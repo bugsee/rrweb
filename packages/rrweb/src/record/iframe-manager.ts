@@ -1,3 +1,7 @@
+import {
+  untaintedAddEventListener,
+  untaintedRemoveEventListener,
+} from '@rrweb/utils';
 import type { Mirror } from 'rrweb-snapshot';
 import { genId } from 'rrweb-snapshot';
 import type { CrossOriginIframeMessageEvent } from '../types';
@@ -74,7 +78,7 @@ export class IframeManager {
     );
     this.mirror = options.mirror;
     if (this.recordCrossOriginIframes) {
-      window.addEventListener('message', this.messageHandler);
+      untaintedAddEventListener(window, 'message', this.messageHandler);
     }
   }
 
@@ -279,7 +283,7 @@ export class IframeManager {
   }
 
   public destroy() {
-    window.removeEventListener('message', this.messageHandler);
+    untaintedRemoveEventListener(window, 'message', this.messageHandler);
     this.attachedWindows.forEach((stop) => stop());
   }
 

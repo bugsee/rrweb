@@ -1,3 +1,4 @@
+import { untaintedQueueMicrotask } from '@rrweb/utils';
 /**
  * What a recorder knows about the scroll offsets of elements, so that a snapshot reads `scrollLeft` / `scrollTop`
  * (a read forces layout when the DOM was just written) only where an offset can be non-zero.
@@ -68,7 +69,7 @@ export class ScrollTracker {
     // what a slice read is forgotten when its task ends (P17)
     if (pass.doc !== doc) {
       if (pass.doc === undefined)
-        queueMicrotask(() => {
+        untaintedQueueMicrotask(() => {
           pass.doc = undefined;
           pass.hidden = undefined;
         });

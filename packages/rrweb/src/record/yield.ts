@@ -1,3 +1,11 @@
+import {
+  untaintedSetTimeout,
+  untaintedClearTimeout,
+  untaintedRequestAnimationFrame,
+  untaintedMessageTask,
+  untaintedThen,
+} from '@rrweb/utils';
+
 /**
  * P11, P12: run `fn` in a new task, after the page had its turn: `scheduler.yield()` where available (it lets input in
  * first), else a MessageChannel message (not `setTimeout(0)`, which is clamped, nor `requestIdleCallback`, which may not
@@ -10,7 +18,8 @@ export function yieldToPage(fn: () => void) {
   if (scheduler && typeof scheduler.yield === 'function') {
     // `scheduler.yield()` inherits the abort signal of a `postTask` callback the pass started in: if it rejects,
     // continue by the next means (a failure of `fn` itself is not a rejection of the yield, and is not retried)
-    scheduler.yield().then(fn, () => yieldByMessage(fn));
+    // P22: the native `then` (zone.js patches it and would run each slice in the zone that started the chain)
+    untaintedThen(scheduler.yield(), fn, () => yieldByMessage(fn));
     return;
   }
   yieldByMessage(fn);
@@ -22,7 +31,7 @@ export function yieldToPage(fn: () => void) {
  */
 export function afterFrame(fn: () => void) {
   if (
-    typeof requestAnimationFrame !== 'function' ||
+    typeof globalThis.requestAnimationFrame !== 'function' ||
     (typeof document !== 'undefined' && document.hidden)
   )
     return yieldToPage(fn);
@@ -30,22 +39,19 @@ export function afterFrame(fn: () => void) {
   const go = () => {
     if (done) return;
     done = true;
-    clearTimeout(timer);
+    untaintedClearTimeout(timer);
     yieldToPage(fn);
   };
-  const timer = setTimeout(go, 100);
-  requestAnimationFrame(go);
+  const timer = untaintedSetTimeout(go, 100);
+  untaintedRequestAnimationFrame(go);
 }
 
 function yieldByMessage(fn: () => void) {
-  if (typeof MessageChannel !== 'undefined') {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      channel.port1.close();
-      fn();
-    };
-    channel.port2.postMessage(null);
-    return;
+  // P22: untainted (Zone.js would run change detection after every slice)
+  try {
+    if (untaintedMessageTask(fn)) return;
+  } catch {
+    // no usable MessageChannel: a timer
   }
-  setTimeout(fn, 0);
+  untaintedSetTimeout(fn, 0);
 }

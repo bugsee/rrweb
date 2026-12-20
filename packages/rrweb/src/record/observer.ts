@@ -21,7 +21,6 @@ import {
   StyleSheetMirror,
   nowTimestamp,
 } from '../utils';
-import { patch } from '@rrweb/utils';
 import type { observerParam, MutationBufferParam } from '../types';
 import {
   IncrementalSource,
@@ -56,7 +55,12 @@ import type {
 } from '@rrweb/types';
 import MutationBuffer from './mutation';
 import { callbackWrapper } from './error-handler';
-import dom, { mutationObserverCtor } from '@rrweb/utils';
+import dom, {
+  patch,
+  mutationObserverCtor,
+  getUntaintedProxy,
+  untaintedSetTimeout,
+} from '@rrweb/utils';
 
 // one principal mutation buffer, but also one per shadowRoot/iframe on the page
 export const mutationBuffers = new Set<MutationBuffer>();
@@ -785,6 +789,9 @@ function initStyleSheetObserver(
     };
   }
 
+  // P22: a page may have replaced `window.Proxy`
+  const Proxy = getUntaintedProxy();
+
   // eslint-disable-next-line @typescript-eslint/unbound-method
   const insertRule = win.CSSStyleSheet.prototype.insertRule;
   win.CSSStyleSheet.prototype.insertRule = new Proxy(insertRule, {
@@ -1124,6 +1131,8 @@ function initStyleDeclarationObserver(
   }: observerParam,
   { win }: { win: IWindow },
 ): listenerHandler {
+  const Proxy = getUntaintedProxy(); // P22
+
   // eslint-disable-next-line @typescript-eslint/unbound-method
   const setProperty = win.CSSStyleDeclaration.prototype.setProperty;
   win.CSSStyleDeclaration.prototype.setProperty = new Proxy(setProperty, {
@@ -1301,7 +1310,7 @@ function initFontObserver({ fontCb, doc }: observerParam): listenerHandler {
     'add',
     function (original: (font: FontFace) => void) {
       return function (this: FontFaceSet, fontFace: FontFace) {
-        setTimeout(
+        untaintedSetTimeout(
           callbackWrapper(() => {
             const p = fontMap.get(fontFace);
             if (p) {

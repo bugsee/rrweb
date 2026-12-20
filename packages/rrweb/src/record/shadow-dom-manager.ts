@@ -1,3 +1,4 @@
+import { untaintedSetTimeout } from '@rrweb/utils';
 import type { MutationBufferParam } from '../types';
 import type {
   listenerHandler,
@@ -93,7 +94,7 @@ export class ShadowDomManager {
       }),
     );
     // Defer this to avoid adoptedStyleSheet events being created before the full snapshot is created or attachShadow action is recorded.
-    setTimeout(() => {
+    untaintedSetTimeout(() => {
       // The shadow root was released, or the manager reset, in the meantime.
       if (this.shadowDoms.get(shadowRoot) !== handlers) return;
       if (this.isDocBlocked(ownerDoc)) return;
