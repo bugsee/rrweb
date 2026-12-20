@@ -227,6 +227,13 @@ export default class MutationBuffer {
   private inPlaceRemoved = new Map<Node, InPlaceMove>();
   /** Moved within their parent: one add for the node, its subtree kept (decided when the batch is emitted). */
   private inPlaceMoves = new Map<Node, InPlaceMove>();
+  /**
+   * P17: the decisions of `decideInPlace`, kept for the later parts of a sliced emit until a record comes in. A decision
+   * reads only the DOM, every change of which reaches this buffer as a record before the next part (a part runs in a
+   * task of its own); and emitting a part only ever makes a decision more permissive (an ancestor that was a pending
+   * add is sent), so a kept one stays right. Without it every part probed every move left: quadratic in the moves.
+   */
+  private inPlaceDecided: Map<Node, serializedNodeWithId> | null = null;
   /** A part of this batch was emitted (P12): no new move in place is taken. */
   private partEmitted = false;
   /** The block and mask selectors depend on position or on other elements (null: not computed yet). */
@@ -324,6 +331,7 @@ export default class MutationBuffer {
   }
 
   public processMutations = (mutations: mutationRecord[]) => {
+    if (mutations.length) this.inPlaceDecided = null; // the DOM changed: the moves in place are decided again
     this.callbackAdds = 0;
     const budgetMs = this.mutationStormManager.emitBudgetMs;
     if (budgetMs !== null && !this.unbudgeted)
@@ -401,6 +409,29 @@ export default class MutationBuffer {
       this.unbudgeted = false;
       this.detached = true;
     }
+  }
+
+  /**
+   * P17, `record.flush()`: whatever is pending (records not delivered yet, a batch held back by coalescing or for the
+   * next frame, the rest of a sliced emit) is emitted now, in full, and recording goes on. Not while a sliced snapshot
+   * holds the buffer (what it holds goes out after its FullSnapshot), nor while frozen; no storm is declared. Returns
+   * whether nothing is held any more (false when it skipped: locked or frozen).
+   */
+  public flushNow(): boolean {
+    if (this.detached) return true; // stopped: it emitted everything then
+    if (this.locked || this.frozen) return false;
+    if (this.coalesceTimer !== null) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+    this.unbudgeted = true;
+    try {
+      this.drainRecords();
+      this.emit();
+    } finally {
+      this.unbudgeted = false;
+    }
+    return true;
   }
 
   /** P12: a sliced batch is in progress (its walk or its emit continues in a later task). */
@@ -532,9 +563,11 @@ export default class MutationBuffer {
    * P11: process now the records the observer has not delivered yet (a change made in the same task as a forced
    * completion, e.g. right before stop), so the snapshot's final re-check sees them.
    */
-  public drainRecords() {
+  /** Deliver the records the observer has not delivered yet; returns how many there were. */
+  public drainRecords(): number {
     const records = this.takeRecords();
     if (records.length) this.processMutations(records);
+    return records.length;
   }
 
   /**
@@ -703,6 +736,7 @@ export default class MutationBuffer {
     this.addedScrolled = [];
     this.inPlaceRemoved = new Map();
     this.inPlaceMoves = new Map();
+    this.inPlaceDecided = null;
     this.partEmitted = false;
   }
 
@@ -723,7 +757,9 @@ export default class MutationBuffer {
         ? Infinity
         : this.callbackDeadline ?? clock() + budgetMs;
     // P16: the moves in place, decided against the live DOM now (a demoted one is walked below, as any move)
-    const inPlace = this.inPlaceMoves.size ? this.decideInPlace() : null;
+    const inPlace = this.inPlaceMoves.size
+      ? (this.inPlaceDecided ??= this.decideInPlace())
+      : null;
     // subtrees not walked yet first: nothing is serialized until `addedSet` is complete
     const walkedLate = this.walkStack.length > 0;
     if (!this.walkPending(deadline)) return this.scheduleContinuation();
@@ -731,6 +767,10 @@ export default class MutationBuffer {
     if (walkedLate && !this.stormed) this.checkStorm();
     this.stormRecorded = -1;
     this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
+    // P17: a batch declared a storm before the recording began to stop (at the unlock of a pass) has no checkout to
+    // replace it now: it is emitted as it is
+    if (this.stormed && this.mutationStormManager.stopping)
+      this.stormed = false;
     if (this.stormed) {
       // the checkout reads the live DOM, so every change of the dropped batch is in it; it drops this batch itself
       this.mutationStormManager.snapshot(this.doc);
@@ -1406,7 +1446,7 @@ export default class MutationBuffer {
    * and the parent is not blocked; a move to another parent also needs the parent it left in the page and alike
    * (`sameContext`); and the replay can keep the node as it has it (`keepsAsSent`). The others are demoted to an
    * ordinary move. Returns, for each move kept, what was sent for it (the add then makes the replayer reuse the node),
-   * for this emit only (a part emitted later decides again).
+   * kept for the later parts of the emit until a record comes in (`inPlaceDecided`).
    */
   private decideInPlace(): Map<Node, serializedNodeWithId> {
     const kept = new Map<Node, serializedNodeWithId>();

@@ -79,6 +79,12 @@ export class MutationStormManager {
     if (holderOf) this.holderOf = holderOf;
   }
 
+  /**
+   * Set when the recording stops (P17): no checkout is taken from then on, so no batch is replaced by one. A batch held
+   * by a sliced snapshot that stop completes, or walked late in the final emits, is emitted as mutations.
+   */
+  public stopping = false;
+
   public get coalesces(): boolean {
     return this.coalesceEnabled;
   }
@@ -90,6 +96,7 @@ export class MutationStormManager {
   public shouldSnapshot(added: number, pageAfter: number): boolean {
     return (
       this.snapshotEnabled &&
+      !this.stopping &&
       this.takeFullSnapshot !== null &&
       added >= this.snapshotMinNodes &&
       added >= this.snapshotRatio * pageAfter &&

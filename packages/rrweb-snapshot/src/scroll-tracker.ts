@@ -63,8 +63,15 @@ export class ScrollTracker {
     const doc = el.ownerDocument;
     const since = this.watched.get(doc);
     if (since === undefined || since >= pass.tick) return true;
-    // a hidden page dispatches no scroll events (they wait for its rendering): an offset may have changed unseen
+    // a hidden page dispatches no scroll events (they wait for its rendering): an offset may have changed unseen.
+    // Read once per document and task: visibility changes only between tasks, and a sliced pass spans several, so
+    // what a slice read is forgotten when its task ends (P17)
     if (pass.doc !== doc) {
+      if (pass.doc === undefined)
+        queueMicrotask(() => {
+          pass.doc = undefined;
+          pass.hidden = undefined;
+        });
       pass.doc = doc;
       pass.hidden = !!doc.hidden;
     }
@@ -81,7 +88,7 @@ export class ScrollTracker {
 export type ScrollPass = {
   tracker: ScrollTracker;
   tick: number;
-  /** the document last asked about, and whether it is hidden (read once per document and pass) */
+  /** the document last asked about in this task, and whether it is hidden (read once per document and task) */
   doc?: Document;
   hidden?: boolean;
 };

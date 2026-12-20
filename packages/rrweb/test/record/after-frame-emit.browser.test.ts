@@ -282,6 +282,69 @@ describe('after-frame mutation emit (real browser)', function () {
     await page.close();
   });
 
+  it('emits a held click a second after it came, while the parts of a long batch keep coming (P17)', async () => {
+    const page = await open({ sliceMutations: { budgetMs: 0 } });
+    // each part of the sliced emit runs when the test lets it
+    await page.evaluate(() => {
+      const w = window as unknown as IWindow & { __slices: Array<() => void> };
+      w.__slices = [];
+      Object.defineProperty(window, 'scheduler', {
+        configurable: true,
+        value: {
+          yield: () => new Promise<void>((r) => w.__slices.push(r)),
+        },
+      });
+    });
+    const part = () =>
+      page.evaluate(async () => {
+        const next = (
+          window as unknown as { __slices: Array<() => void> }
+        ).__slices.shift();
+        next?.();
+        await new Promise((r) => setTimeout(r, 0));
+        return !!next;
+      });
+    const before = await page.evaluate(async (html) => {
+      const w = window as unknown as IWindow;
+      const before = w.__ev.length;
+      document.getElementById('list')!.insertAdjacentHTML('beforeend', html);
+      return before;
+    }, rows(3000));
+    const count = () =>
+      page.evaluate(
+        (from) => (window as unknown as IWindow).__ev.length - from,
+        before,
+      );
+    // the walk first, then the parts: up to the first part
+    for (let i = 0; i < 5000 && (await count()) === 0; i++) await part();
+    expect(await count()).toBe(1);
+    await page.evaluate(() => {
+      const btn = document.createElement('button');
+      document.getElementById('list')!.appendChild(btn);
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      btn.remove(); // never sent: the click never gets an id
+    });
+    const clickedAt = Date.now();
+    // a part every 100 ms for two seconds: each emits a mutation, and the batch is still held at the end
+    while (Date.now() - clickedAt < 2000) {
+      await new Promise((r) => setTimeout(r, 100));
+      expect(await part()).toBe(true);
+    }
+    const after = await page.evaluate(
+      (from) => (window as unknown as IWindow).__ev.slice(from),
+      before,
+    );
+    const clickAt = after.findIndex(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.MouseInteraction,
+    );
+    expect(mutations(after.slice(0, clickAt)).length).toBeGreaterThan(5); // parts came before it
+    expect(clickAt).toBeGreaterThan(-1); // a second after it came, while the parts still come
+    expect(mutations(after.slice(clickAt + 1)).length).toBeGreaterThan(3);
+    await page.close();
+  });
+
   it('emits a small batch in its own task, as before', async () => {
     const page = await open();
     const inTask = await page.evaluate(async (html) => {

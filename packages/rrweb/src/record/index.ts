@@ -91,6 +91,8 @@ type SlicedPass = {
 
 // P11: completes a time-sliced snapshot in progress at once (recording stops)
 let completeSlicedSnapshot: () => void = () => undefined;
+// P17: emit the interactions waiting for held batches (`awaitIds`) at once, ids or not (`record.flush()`)
+let releaseInteractions: () => void = () => undefined;
 
 let canvasManager!: CanvasManager;
 let recording = false;
@@ -329,27 +331,46 @@ function record<T = eventWithTime>(
 
   // Interactions on nodes a held mutation batch has not sent yet (`awaitIds`): emitted after the batch, with their
   // ids then, in their order. A held batch is emitted within about a frame (P15), a coalescing window (P9) or the
-  // slices of a sliced emit (P12); after a second, what still waits is emitted as it is.
-  const awaiting: Array<{ nodes: Node[]; emit: () => void }> = [];
+  // slices of a sliced emit (P12); one that still waits a second after it came is emitted as it is (a fixed deadline
+  // per interaction: the parts of a long batch do not extend it, P17), and so is everything before it.
+  const AWAIT_MS = 1000;
+  const awaiting: Array<{ nodes: Node[]; emit: () => void; due: number }> = [];
   let awaitTimer: ReturnType<typeof setTimeout> | null = null;
   const batchHeld = () => {
     for (const buf of mutationBuffers) if (buf.holdsBatch()) return true;
     return false;
   };
+  const armAwaitTimer = () => {
+    if (awaitTimer !== null) clearTimeout(awaitTimer);
+    awaitTimer = awaiting.length
+      ? setTimeout(
+          () => flushAwaiting(false),
+          Math.max(0, awaiting[0].due - Date.now()),
+        )
+      : null;
+  };
   const flushAwaiting = (force: boolean) => {
-    if (awaitTimer !== null) {
-      clearTimeout(awaitTimer);
-      awaitTimer = null;
-    }
     const held = !force && batchHeld();
-    while (awaiting.length) {
+    const now = Date.now();
+    // the last one due: it and everything before it go now, in order
+    let dueUpTo = -1;
+    if (!force)
+      for (let i = awaiting.length - 1; i >= 0; i--)
+        if (awaiting[i].due <= now) {
+          dueUpTo = i;
+          break;
+        }
+    for (let i = 0; awaiting.length; i++) {
       const next = awaiting[0];
-      if (held && next.nodes.some((n) => mirror.getId(n) === -1)) break;
+      if (held && i > dueUpTo && next.nodes.some((n) => mirror.getId(n) === -1))
+        break;
       awaiting.shift();
       next.emit();
     }
-    if (awaiting.length)
-      awaitTimer = setTimeout(() => flushAwaiting(true), 1000);
+    armAwaitTimer();
+  };
+  releaseInteractions = () => {
+    if (awaiting.length) flushAwaiting(true);
   };
   const awaitIds = (nodes: Node[], emit: () => void): boolean => {
     if (
@@ -357,9 +378,8 @@ function record<T = eventWithTime>(
       (!nodes.some((n) => mirror.getId(n) === -1) || !batchHeld())
     )
       return false;
-    awaiting.push({ nodes, emit });
-    if (awaitTimer === null)
-      awaitTimer = setTimeout(() => flushAwaiting(true), 1000);
+    awaiting.push({ nodes, emit, due: Date.now() + AWAIT_MS });
+    if (awaiting.length === 1) armAwaitTimer();
     return true;
   };
 
@@ -687,7 +707,8 @@ function record<T = eventWithTime>(
         }
       };
       attempt(() => canvasManager.unlock());
-      // a storm (P9) in what the pass held is not emitted: a checkout replaces it once the pass has settled
+      // a storm (P9) in what the pass held is not emitted: a checkout replaces it once the pass has settled (none is a
+      // storm while the recording stops: no checkout comes then, see `MutationStormManager.stopping`)
       mutationBuffers.forEach((buf) => attempt(() => buf.unlock(true)));
     };
     const settle = () => {
@@ -738,7 +759,7 @@ function record<T = eventWithTime>(
       finishing = true;
       // changes made in the task that completes the pass (e.g. right before stop) are not delivered yet
       mutationBuffers.forEach((buf) => buf.drainRecords());
-      if (node) {
+      const revalidate = () => {
         // Option (b) of #484: mask and block, as of emission, whatever may have changed while the pass ran
         const targets = new Set<Node>();
         const parents = new Set<Node>();
@@ -780,7 +801,8 @@ function record<T = eventWithTime>(
           attributeRoots,
         );
         mutationBuffers.forEach((buf) => buf.remaskHeld());
-      }
+      };
+      if (node) revalidate();
       if (!node) {
         state.holding = false;
         const held = state.held;
@@ -794,6 +816,11 @@ function record<T = eventWithTime>(
       // Still holding: an event the sink causes while it takes the Meta (e.g. `addCustomEvent`) waits for the FullSnapshot
       state.own = metaEvent(); // as of now, as the snapshot is
       wrappedEmit(state.own, isCheckout);
+      // P17: what the sink changed while it took the Meta (a block mark, say) is masked and blocked in the FullSnapshot
+      // too, as in a synchronous pass, which serializes after its Meta
+      let changedByMeta = 0;
+      mutationBuffers.forEach((buf) => (changedByMeta += buf.drainRecords()));
+      if (changedByMeta) revalidate();
       state.own = {
         type: EventType.FullSnapshot,
         data: {
@@ -1269,6 +1296,7 @@ function record<T = eventWithTime>(
     }
     return () => {
       stopping = true; // no checkout from here on, not even one asked for while the pass below is delivered
+      mutationStormManager.stopping = true; // so no batch is dropped for one (P17)
       try {
         completeSlicedSnapshot(); // a snapshot in progress is emitted whole before the observers go
       } catch (e) {
@@ -1341,6 +1369,30 @@ record.freezePage = () => {
       failures.push(error);
     }
   });
+  if (failures.length) throw failures[0];
+};
+
+/**
+ * Bugsee P17: emit now, in full, every mutation batch the recorder holds for a later task (sliced, waiting for the next
+ * frame, coalesced), then the interactions that waited for it. Recording goes on. For a consumer about to cut the
+ * stream (an error report) that wants the latest changes in it. What a sliced snapshot in progress holds is not emitted
+ * (it goes out after its FullSnapshot, which completing here could make a long task); nor anything while frozen.
+ */
+record.flush = () => {
+  if (!recording) return;
+  const failures: unknown[] = [];
+  let kept = false;
+  mutationBuffers.forEach((buf) => {
+    try {
+      if (!buf.flushNow()) kept = true;
+    } catch (error: unknown) {
+      failures.push(error);
+      kept = true;
+    }
+  });
+  // nothing is held any more: an interaction still waiting is on a node that will get no id from a held batch (it was
+  // removed before it was sent), and goes now. A buffer that kept its batch (a snapshot pass, frozen) keeps them waiting.
+  if (!kept) releaseInteractions();
   if (failures.length) throw failures[0];
 };
 
