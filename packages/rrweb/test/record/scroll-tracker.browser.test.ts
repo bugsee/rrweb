@@ -291,6 +291,37 @@ describe('scroll tracker (real browser)', function () {
     await page.close();
   });
 
+  it('re-reads visibility in every slice: a sliced checkout reads an element scrolled after the page went hidden (P17)', async () => {
+    const { page, events, frame, finish } = await open(
+      `${rows(400)}${scroller('late')}`,
+      { sliceSnapshot: { budgetMs: 0 } },
+    );
+    await finish();
+    await frame();
+    await page.evaluate(() => {
+      // the first slice runs now, with the page visible, and has not reached the scroller at the end
+      (window as unknown as IWindow).rrweb.record.takeFullSnapshot(true);
+      // then the page is hidden (between tasks, in a real browser) and the scroller scrolled: no scroll event comes
+      window.addEventListener(
+        'scroll',
+        (e) => e.stopImmediatePropagation(),
+        true,
+      );
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => true,
+      });
+      document.getElementById('late')!.scrollTop = 70;
+    });
+    await finish();
+    const checkouts = fullSnapshots(events);
+    expect(checkouts).toHaveLength(2);
+    expect(
+      byId(checkouts[1].data.node).get('late').attributes.rr_scrollTop,
+    ).toBe(70);
+    await page.close();
+  });
+
   it('emits no Input event without an id: the add of an input changed before it was serialized holds the value', async () => {
     const { page, events, finish } = await open('', {
       sliceMutations: { budgetMs: 0 },

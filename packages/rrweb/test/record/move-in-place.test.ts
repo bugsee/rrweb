@@ -527,3 +527,48 @@ describe('moves within one parent (P16)', () => {
         expect([...fast].filter((x) => !base.has(x))).toEqual([]);
       });
 });
+
+describe('moves in place: review of the SDK vendoring of P13-P16 (P17)', () => {
+  it('decides each move once per batch, not once per part of a sliced emit', async () => {
+    const n = 400;
+    document.body.innerHTML = `<ul id="a">${Array.from(
+      { length: n },
+      (_, i) => `<li data-k="${i}"><span>item ${i}</span></li>`,
+    ).join('')}</ul>`;
+    let reads = 0;
+    start({
+      sliceMutations: { budgetMs: 0 },
+      maskAttributeFn: (key: string, value: string) => {
+        if (key === 'data-k') reads++;
+        return value;
+      },
+    });
+    await settle();
+    expect(reads).toBe(n);
+    const a = $('a');
+    // a first move: the recorder's one-time setup (an untainted prototype, read through an iframe it adds and removes:
+    // two records, which make the moves be decided again) happens here, not in the batch measured below
+    a.appendChild(a.firstElementChild!);
+    await settle();
+    const atSnapshot = reads;
+    const before = muts().length;
+    for (const li of Array.from(a.children).reverse()) a.appendChild(li);
+    for (
+      let i = 0;
+      i < 400 &&
+      muts()
+        .slice(before)
+        .reduce((k, m) => k + m.adds.length, 0) < n;
+      i++
+    )
+      await flush();
+    await settle();
+    const m = muts().slice(before);
+    expect(m.length).toBeGreaterThan(1); // sliced: several parts
+    expect(m.reduce((k, x) => k + x.adds.length, 0)).toBe(n);
+    expect(m.reduce((k, x) => k + x.removes.length, 0)).toBe(0); // all in place
+    // one probe per move (before: every part probed every move left)
+    expect(reads - atSnapshot).toBe(n);
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+});

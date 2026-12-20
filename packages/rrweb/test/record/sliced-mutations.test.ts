@@ -817,3 +817,79 @@ describe('sliced mutation emit', () => {
     expect(events.length).toBe(count);
   });
 });
+
+describe('record.flush() (P17)', () => {
+  const addedTexts = () => JSON.stringify(mutations());
+
+  it('emits a sliced batch in progress at once, in full, and nothing of it again later', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    const html = rows(300);
+    const tokens = html.match(/w\d+x/g)!;
+    document.getElementById('m')!.insertAdjacentHTML('beforeend', html);
+    await flushObserver(); // the observer took the batch and walked what its budget allowed
+    expect(pending()).toBe(true);
+    record.flush();
+    for (const t of tokens) expect(addedTexts()).toContain(t);
+    const n = mutations().length;
+    await drain(); // the continuation it had scheduled finds nothing left
+    expect(mutations().length).toBe(n);
+    expectNoRepeats();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('emits changes the observer has not delivered yet (made in the same task)', () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    const html = rows(20);
+    document.getElementById('m')!.insertAdjacentHTML('beforeend', html);
+    record.flush();
+    for (const t of html.match(/w\d+x/g)!) expect(addedTexts()).toContain(t);
+  });
+
+  it('emits a batch held back by coalescing', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start(OPTS, {
+      sliceMutations: undefined,
+      mutationStorm: {
+        snapshot: false,
+        coalesce: { nodesPerSecond: 10, windowMs: 60_000 },
+      },
+    });
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML('beforeend', rows(20)); // the burst begins: emitted with its own timing
+    await flushObserver();
+    const held = rows(20);
+    m.insertAdjacentHTML('beforeend', held); // held for the window (a minute)
+    await flushObserver();
+    expect(addedTexts()).not.toContain(held.match(/w\d+x/)![0]);
+    record.flush();
+    for (const t of held.match(/w\d+x/g)!) expect(addedTexts()).toContain(t);
+    expectNoRepeats();
+    expect(replay(events)).toBe(expectedFor(OPTS));
+  });
+
+  it('emits a click held for the batch right after it, with the id of its node', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver(); // held: sliced
+    const btn = document.createElement('button');
+    m.appendChild(btn);
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const isClick = (e: eventWithTime) =>
+      e.type === EventType.IncrementalSnapshot &&
+      e.data.source === IncrementalSource.MouseInteraction;
+    expect(events.some(isClick)).toBe(false); // waits for the batch
+    record.flush();
+    const click = events.find(isClick)!;
+    expect(click).toBeDefined();
+    expect((click.data as { id: number }).id).toBe(record.mirror.getId(btn));
+    expect(record.mirror.getId(btn)).toBeGreaterThan(0);
+  });
+
+  it('is a no-op when not recording', () => {
+    expect(() => record.flush()).not.toThrow();
+  });
+});

@@ -1319,3 +1319,62 @@ describe('sliced full snapshot: third review round (PR #11)', () => {
     ).toContain('kept clear');
   });
 });
+
+describe('sliced full snapshot: review of the SDK vendoring of P13-P16 (P17)', () => {
+  it('masks and blocks what the sink changed while it took the Meta', async () => {
+    page(4, 50);
+    events = [];
+    hiddenAtEmission = [];
+    let armed = true;
+    stop = record({
+      emit: (e) => {
+        if (e.type === EventType.Meta && armed) {
+          armed = false;
+          // the sink marks a section the pass serialized long ago, while it takes the Meta
+          document.getElementById('s0')!.classList.add('blk');
+        }
+        if (e.type === EventType.FullSnapshot)
+          hiddenAtEmission = hiddenTokens(OPTS);
+        events.push(e);
+      },
+      ...OPTS,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSnapshot();
+    expect(armed).toBe(false);
+    expect(hiddenAtEmission.length).toBe(100); // the section's text
+    expectNotInSnapshot(hiddenAtEmission);
+    expect(replay(events)).toBe(expected());
+  });
+
+  for (const [label, extra] of [
+    ['', {}],
+    [', sliced mutations', { sliceMutations: { budgetMs: 0 } }],
+  ] as const)
+    it(`emits a storm-sized batch the pass held when the recording stops (no checkout can replace it)${label}`, async () => {
+      const opts = {
+        ...OPTS,
+        mutationStorm: { snapshot: { minNodes: 50, ratio: 0.1 } },
+        ...extra,
+      };
+      page(4, 50);
+      start({ budgetMs: 0 }, opts);
+      await untilSerialized();
+      const added: string[] = [];
+      const rows: string[] = [];
+      for (let i = 0; i < 100; i++) {
+        const t = tok();
+        added.push(t);
+        rows.push(`<p><span>${t}</span></p>`);
+      }
+      document
+        .getElementById('s0')!
+        .insertAdjacentHTML('beforeend', rows.join(''));
+      stop!();
+      stop = undefined;
+      expect(full()).toHaveLength(1);
+      const text = JSON.stringify(events);
+      for (const t of added) expect(text).toContain(t);
+      expect(replay(events)).toBe(expected(opts));
+    });
+});
