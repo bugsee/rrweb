@@ -1377,4 +1377,100 @@ describe('sliced full snapshot: review of the SDK vendoring of P13-P16 (P17)', (
       for (const t of added) expect(text).toContain(t);
       expect(replay(events)).toBe(expected(opts));
     });
+
+  it('keeps a text redaction made by the first revalidation when the sink loosens the rule at the Meta', async () => {
+    page(4, 50);
+    events = [];
+    let armed = true;
+    const s0 = document.getElementById('s0')!;
+    const tokens = s0.textContent!.match(/w\d+x/g)!;
+    stop = record({
+      emit: (e) => {
+        if (e.type === EventType.Meta && armed) {
+          armed = false;
+          s0.classList.remove('strict'); // still masked (`mk`), but the mask function would now reveal it
+        }
+        events.push(e);
+      },
+      ...OPTS,
+      maskTextFn: (text: string, el: HTMLElement | null) =>
+        el?.closest('.strict') ? text.replace(/\S/g, '#') : text,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSerialized();
+    s0.classList.add('mk', 'strict');
+    await untilSnapshot();
+    expect(armed).toBe(false);
+    const text = JSON.stringify(full()[0]);
+    for (const t of tokens) expect(text).not.toContain(t);
+  });
+
+  it('keeps an attribute redaction made by the first revalidation from an element-aware rule asked again', async () => {
+    page(4, 50);
+    events = [];
+    let armed = true;
+    const s0 = document.getElementById('s0')!;
+    s0.setAttribute('title', 'TITLE_SECRET');
+    stop = record({
+      emit: (e) => {
+        if (e.type === EventType.Meta && armed) {
+          armed = false;
+          s0.classList.remove('strict');
+        }
+        events.push(e);
+      },
+      ...OPTS,
+      // element-aware: it reads the live attribute, not its argument
+      maskAttributeFn: (key: string, value: string, el: HTMLElement) =>
+        key !== 'title'
+          ? value
+          : el.closest('.strict')
+          ? '***'
+          : el.getAttribute(key) ?? value,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSerialized();
+    s0.classList.add('strict');
+    await untilSnapshot();
+    expect(armed).toBe(false);
+    expect(JSON.stringify(full()[0])).not.toContain('TITLE_SECRET');
+  });
+
+  it('emits a batch declared a storm at the unlock of a pass when the sink stops the recording right after', async () => {
+    const opts = {
+      ...OPTS,
+      mutationStorm: { snapshot: { minNodes: 50, ratio: 0.1 } },
+    };
+    page(4, 50);
+    events = [];
+    stop = record({
+      emit: (e) => {
+        events.push(e);
+        // a custom event held by the pass is released after its buffers were unlocked (the batch found a storm)
+        if (e.type === EventType.Custom) {
+          stop!();
+          stop = undefined;
+        }
+      },
+      ...opts,
+      sliceSnapshot: { budgetMs: 0 },
+    });
+    await untilSerialized();
+    const added: string[] = [];
+    const rows: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const t = tok();
+      added.push(t);
+      rows.push(`<p><span>${t}</span></p>`);
+    }
+    document
+      .getElementById('s0')!
+      .insertAdjacentHTML('beforeend', rows.join(''));
+    record.addCustomEvent('mark', {});
+    for (let i = 0; i < 2000 && full().length === 0; i++) await tick();
+    expect(full()).toHaveLength(1);
+    expect(stop).toBeUndefined(); // the sink stopped it
+    const text = JSON.stringify(events);
+    for (const t of added) expect(text).toContain(t);
+  });
 });

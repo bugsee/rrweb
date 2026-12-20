@@ -889,6 +889,24 @@ describe('record.flush() (P17)', () => {
     expect(record.mirror.getId(btn)).toBeGreaterThan(0);
   });
 
+  it('emits at once a click on a node removed before it was sent (no batch is held after the flush)', async () => {
+    document.body.innerHTML = '<main id="m"></main>';
+    start();
+    const m = document.getElementById('m')!;
+    m.insertAdjacentHTML('beforeend', rows(300));
+    await flushObserver(); // held: sliced
+    const btn = document.createElement('button');
+    m.appendChild(btn);
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    btn.remove();
+    const isClick = (e: eventWithTime) =>
+      e.type === EventType.IncrementalSnapshot &&
+      e.data.source === IncrementalSource.MouseInteraction;
+    expect(events.some(isClick)).toBe(false);
+    record.flush();
+    expect(events.some(isClick)).toBe(true);
+  });
+
   it('is a no-op when not recording', () => {
     expect(() => record.flush()).not.toThrow();
   });

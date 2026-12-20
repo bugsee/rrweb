@@ -414,10 +414,12 @@ export default class MutationBuffer {
   /**
    * P17, `record.flush()`: whatever is pending (records not delivered yet, a batch held back by coalescing or for the
    * next frame, the rest of a sliced emit) is emitted now, in full, and recording goes on. Not while a sliced snapshot
-   * holds the buffer (what it holds goes out after its FullSnapshot), nor while frozen; no storm is declared.
+   * holds the buffer (what it holds goes out after its FullSnapshot), nor while frozen; no storm is declared. Returns
+   * whether nothing is held any more (false when it skipped: locked or frozen).
    */
-  public flushNow() {
-    if (this.locked || this.frozen || this.detached) return;
+  public flushNow(): boolean {
+    if (this.detached) return true; // stopped: it emitted everything then
+    if (this.locked || this.frozen) return false;
     if (this.coalesceTimer !== null) {
       clearTimeout(this.coalesceTimer);
       this.coalesceTimer = null;
@@ -429,6 +431,7 @@ export default class MutationBuffer {
     } finally {
       this.unbudgeted = false;
     }
+    return true;
   }
 
   /** P12: a sliced batch is in progress (its walk or its emit continues in a later task). */
@@ -764,6 +767,10 @@ export default class MutationBuffer {
     if (walkedLate && !this.stormed) this.checkStorm();
     this.stormRecorded = -1;
     this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
+    // P17: a batch declared a storm before the recording began to stop (at the unlock of a pass) has no checkout to
+    // replace it now: it is emitted as it is
+    if (this.stormed && this.mutationStormManager.stopping)
+      this.stormed = false;
     if (this.stormed) {
       // the checkout reads the live DOM, so every change of the dropped batch is in it; it drops this batch itself
       this.mutationStormManager.snapshot(this.doc);

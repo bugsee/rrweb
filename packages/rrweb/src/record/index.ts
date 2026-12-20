@@ -91,6 +91,8 @@ type SlicedPass = {
 
 // P11: completes a time-sliced snapshot in progress at once (recording stops)
 let completeSlicedSnapshot: () => void = () => undefined;
+// P17: emit the interactions waiting for held batches (`awaitIds`) at once, ids or not (`record.flush()`)
+let releaseInteractions: () => void = () => undefined;
 
 let canvasManager!: CanvasManager;
 let recording = false;
@@ -366,6 +368,9 @@ function record<T = eventWithTime>(
       next.emit();
     }
     armAwaitTimer();
+  };
+  releaseInteractions = () => {
+    if (awaiting.length) flushAwaiting(true);
   };
   const awaitIds = (nodes: Node[], emit: () => void): boolean => {
     if (
@@ -1369,20 +1374,25 @@ record.freezePage = () => {
 
 /**
  * Bugsee P17: emit now, in full, every mutation batch the recorder holds for a later task (sliced, waiting for the next
- * frame, coalesced); the interactions that waited for it follow it, as after any emit. Recording goes on. For a consumer about to cut the
+ * frame, coalesced), then the interactions that waited for it. Recording goes on. For a consumer about to cut the
  * stream (an error report) that wants the latest changes in it. What a sliced snapshot in progress holds is not emitted
  * (it goes out after its FullSnapshot, which completing here could make a long task); nor anything while frozen.
  */
 record.flush = () => {
   if (!recording) return;
   const failures: unknown[] = [];
+  let kept = false;
   mutationBuffers.forEach((buf) => {
     try {
-      buf.flushNow();
+      if (!buf.flushNow()) kept = true;
     } catch (error: unknown) {
       failures.push(error);
+      kept = true;
     }
   });
+  // nothing is held any more: an interaction still waiting is on a node that will get no id from a held batch (it was
+  // removed before it was sent), and goes now. A buffer that kept its batch (a snapshot pass, frozen) keeps them waiting.
+  if (!kept) releaseInteractions();
   if (failures.length) throw failures[0];
 };
 

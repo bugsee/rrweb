@@ -1782,8 +1782,16 @@ export function revalidateSerialized(
         el,
         undefined,
       );
-      if (masked !== plain) meta.attributes[attr.name] = masked;
-      else {
+      if (masked !== plain) {
+        meta.attributes[attr.name] = masked;
+        // P17: kept as a redaction made when serializing is (see the `else` branch): a later revalidation must not
+        // apply an element-aware rule to it again
+        if (slice.maskedAttributes) {
+          let names = slice.maskedAttributes.get(el);
+          if (!names) slice.maskedAttributes.set(el, (names = new Set()));
+          names.add(attr.name);
+        }
+      } else {
         // The value changed since it was serialized: that the live value needs no redaction says nothing about the
         // serialized one (an emptied attribute masks to itself). The rule of now is applied to what will be emitted, fail
         // closed: a value already redacted when serialized may be redacted again (only tightens; a mask function that
@@ -1878,7 +1886,12 @@ export function revalidateSerialized(
             /[\S]/g,
             '*',
           );
-        else maskText(n, serialized);
+        else {
+          maskText(n, serialized);
+          // P17: kept as a redaction made when serializing is: a later revalidation (after the Meta) must not ask the
+          // mask function again, which could reveal more
+          slice.maskedText?.add(n);
+        }
       }
       continue;
     }
