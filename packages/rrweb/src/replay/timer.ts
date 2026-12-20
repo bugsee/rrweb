@@ -13,17 +13,20 @@ export class Timer {
   private raf: number | true | null = null;
   private lastTimestamp: number;
   private onExhausted?: () => void;
+  private onError?: (error: unknown) => void;
 
   constructor(
     actions: actionWithDelay[] = [],
     config: {
       speed: number;
       onExhausted?: () => void;
+      onError?: (error: unknown) => void;
     },
   ) {
     this.actions = actions;
     this.speed = config.speed;
     this.onExhausted = config.onExhausted;
+    this.onError = config.onError;
   }
 
   /**
@@ -75,8 +78,7 @@ export class Timer {
         } catch (error) {
           // One throwing event must not stop the frame loop: the remaining
           // actions still have to run and the next frame must be scheduled.
-          // eslint-disable-next-line no-console
-          console.warn('[replayer] an event failed to replay', error);
+          this.onError?.(error);
         }
       } else {
         break;

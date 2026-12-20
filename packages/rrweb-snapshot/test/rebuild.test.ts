@@ -340,15 +340,12 @@ describe('rebuild', function () {
 
       try {
         expect(() =>
-          rebuildIntoSandboxedIframe(simpleSnapshot, {
-            root,
-            cache,
-            mirror,
-            afterAppend: () => {
-              throw new Error('after append failed');
-            },
-          }),
-        ).toThrow('after append failed');
+          rebuildIntoSandboxedIframe(
+            // a Document without childNodes: the build itself throws
+            { ...simpleSnapshot, childNodes: undefined } as never,
+            { root, cache, mirror },
+          ),
+        ).toThrow();
 
         expect(createdIframe).toBeDefined();
         expect(root.contains(createdIframe!)).toBe(false);
@@ -385,7 +382,7 @@ describe('rebuild', function () {
     });
   });
 
-  describe('replay stability (R1)', () => {
+  describe('replay stability (RP1)', () => {
     it('rebuilds CDATA as a Text node: createCDATASection throws in HTML documents', () => {
       const root = document.createElement('div');
       document.body.appendChild(root);
@@ -490,6 +487,43 @@ describe('rebuild', function () {
         { doc: document, mirror, hackCss: true, cache },
       );
       expect(node).not.toBeNull();
+    });
+
+    it('one child that cannot be built costs only its own subtree', () => {
+      const snapshot = {
+        id: 30,
+        type: NodeType.Element,
+        tagName: 'div',
+        attributes: {},
+        childNodes: [
+          {
+            id: 31,
+            type: NodeType.Element,
+            tagName: 'p',
+            attributes: {},
+            childNodes: [],
+          },
+          { id: 32, type: NodeType.Element, tagName: 'span', attributes: {} },
+          {
+            id: 33,
+            type: NodeType.Element,
+            tagName: 'b',
+            attributes: {},
+            childNodes: [],
+          },
+        ],
+      };
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const node = buildNodeWithSN(snapshot as never, {
+        doc: document,
+        mirror,
+        hackCss: true,
+        cache,
+      }) as HTMLElement;
+      expect(Array.from(node.children).map((c) => c.tagName)).toEqual([
+        'P',
+        'B',
+      ]);
     });
 
     it('clears leftover children when document.open() did not', () => {

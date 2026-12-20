@@ -5,11 +5,11 @@ import { vi } from 'vitest';
 import { launchPuppeteer } from '../utils';
 
 /**
- * R1: the replayer must not blank or hang on unusual recordings.
+ * RP1: the replayer must not blank or hang on unusual recordings.
  * Each test builds a tiny recording inside the page and checks what the
  * replayer made of it.
  */
-describe('replay stability (R1)', () => {
+describe('replay stability (RP1)', () => {
   vi.setConfig({ testTimeout: 30_000 });
 
   let code: string;
@@ -110,14 +110,91 @@ describe('replay stability (R1)', () => {
       const errors = [];
       window.addEventListener('error', (e) => { errors.push(String(e.message)); e.preventDefault(); });
       const events = [meta(0), snap(0, page([el(10, 'div', [], { id: 'first' })])), custom(100, 'end')];
-      new rrweb.Replayer(events, {
-        showWarning: false,
-        plugins: [{ onBuild: (n) => { if (n.id === 'first') throw new Error('boom'); } }],
-      });
+      const replayer = new rrweb.Replayer(events, { showWarning: false });
+      // the rebuild target guard refuses this iframe: rebuild() throws
+      replayer.iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts');
       await new Promise((r) => setTimeout(r, 100));
       return errors;
     })()`);
     expect(result).toEqual([]);
+  });
+
+  it('a seek past a throwing event still applies the later events', async () => {
+    const result = await page.evaluate(`(async () => {
+      const events = [
+        meta(0), snap(0, page([])), custom(100, 'boom'),
+        mut(200, { adds: [{ parentId: 5, nextId: null, node: el(14, 'i', [], { id: 'late' }) }] }),
+      ];
+      const replayer = new rrweb.Replayer(events, {
+        showWarning: false,
+        plugins: [{ handler: (e) => { if (e.data && e.data.tag === 'boom') throw new Error('boom'); } }],
+      });
+      let threw = false;
+      try { replayer.play(300); replayer.pause(); } catch (e) { threw = true; }
+      return { threw, late: !!replayer.iframe.contentDocument.getElementById('late') };
+    })()`);
+    expect(result).toEqual({ threw: false, late: true });
+  });
+
+  it('a failed rebuild leaves a blank page, not the previous one', async () => {
+    const result = await page.evaluate(`(async () => {
+      const events = [
+        meta(0), snap(0, page([el(10, 'div', [], { id: 'first' })])),
+        meta(300), snap(300, page([el(30, 'div', [], { id: 'second' })])),
+      ];
+      const replayer = new rrweb.Replayer(events, { showWarning: false });
+      replayer.pause(100);
+      const firstShown = !!replayer.iframe.contentDocument.getElementById('first');
+      replayer.iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts');
+      
+      replayer.pause(500);
+      
+      const doc = replayer.iframe.contentDocument;
+      return { firstShown, children: doc.childNodes.length, first: !!doc.getElementById('first') };
+    })()`);
+    expect(result).toEqual({ firstShown: true, children: 0, first: false });
+  });
+
+  it('a node that cannot be built costs only its own subtree', async () => {
+    const result = await page.evaluate(`(async () => {
+      const broken = { id: 20, type: 2, tagName: 'section', attributes: {} }; // no childNodes
+      const events = [
+        meta(0),
+        snap(0, page([el(10, 'div', [], { id: 'before' }), broken, el(11, 'div', [], { id: 'after' })])),
+      ];
+      const replayer = new rrweb.Replayer(events, { showWarning: false });
+      replayer.pause(50);
+      const doc = replayer.iframe.contentDocument;
+      return { before: !!doc.getElementById('before'), after: !!doc.getElementById('after') };
+    })()`);
+    expect(result).toEqual({ before: true, after: true });
+  });
+
+  it('a refused tag name replays the same live and after a seek', async () => {
+    const result = await page.evaluate(`(async () => {
+      const bad = (id, text) => el(id, '1bad', [txt(id + 1, text)]);
+      const events = [
+        meta(0), snap(0, page([bad(10, 'one')])),
+        mut(100, { adds: [{ parentId: 5, nextId: null, node: el(20, '1bad') }, { parentId: 20, nextId: null, node: txt(21, 'two') }] }),
+        mut(200, { adds: [{ parentId: 5, nextId: null, node: el(30, 'i', [], { id: 'end' }) }] }),
+      ];
+      const live = new rrweb.Replayer(events, { showWarning: false });
+      await run(live, 3000);
+      const seeked = new rrweb.Replayer(events, { showWarning: false });
+      seeked.pause(150);
+      const bodyOf = (r) => r.iframe.contentDocument.body;
+      const first = bodyOf(seeked).firstChild;
+      seeked.pause(250);
+      return {
+        live: bodyOf(live).innerHTML,
+        seeked: bodyOf(seeked).innerHTML,
+        reused: bodyOf(seeked).firstChild === first,
+      };
+    })()`);
+    expect(result.live).toContain('one');
+    expect(result.live).toContain('two');
+    expect(result.seeked).toBe(result.live);
+    expect(result.reused).toBe(true);
   });
 
   it('replays CDATA (live and fast-forwarded) as text', async () => {

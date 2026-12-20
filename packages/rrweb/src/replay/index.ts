@@ -350,6 +350,7 @@ export class Replayer {
     const timer = new Timer([], {
       speed: this.config.speed,
       onExhausted: this.onTimerExhausted,
+      onError: (error) => this.warn('An event failed to replay', error),
     });
     const unpackFn = config && config.unpackFn;
     const initialEvents = (
@@ -688,7 +689,11 @@ export class Replayer {
         this.debug('Event received out of order', event, 'after', nextEvent);
       } else {
         // isSync e.g. live replay 'catchup'
-        this.getCastFn(event, true)();
+        try {
+          this.getCastFn(event, true)();
+        } catch (error) {
+          this.warn('An event failed to replay', error);
+        }
       }
     } else if (timer.isActive()) {
       addDelay(event, baselineTime);
@@ -802,8 +807,13 @@ export class Replayer {
         default:
           break;
       }
-      const castFn = this.getCastFn(event, true);
-      castFn();
+      try {
+        const castFn = this.getCastFn(event, true);
+        castFn();
+      } catch (error) {
+        // one throwing event must not abort the rest of a seek
+        this.warn('An event failed to replay', error);
+      }
     }
   };
 
@@ -977,13 +987,21 @@ export class Replayer {
     }
 
     this.mirror.reset();
-    rebuild(event.data.node, {
-      doc: this.iframe.contentDocument,
-      afterAppend,
-      cache: this.cache,
-      mirror: this.mirror,
-      UNSAFE_allowUnprotectedRebuild: this.UNSAFE_replayCanvas,
-    });
+    try {
+      rebuild(event.data.node, {
+        doc: this.iframe.contentDocument,
+        afterAppend,
+        cache: this.cache,
+        mirror: this.mirror,
+        UNSAFE_allowUnprotectedRebuild: this.UNSAFE_replayCanvas,
+      });
+    } catch (error) {
+      // the mirror is already reset: show a blank page rather than the stale
+      // previous one that later events would no longer match
+      const doc = this.iframe.contentDocument;
+      while (doc.firstChild) doc.removeChild(doc.firstChild);
+      throw error;
+    }
     afterAppend(this.iframe.contentDocument, event.data.node.id);
 
     for (const { mutationInQueue, builtNode } of collectedIframes) {

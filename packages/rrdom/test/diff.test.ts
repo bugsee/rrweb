@@ -1759,7 +1759,7 @@ describe('diff algorithm for rrdom', () => {
     });
   });
 
-  describe('CDATA sections (R1)', () => {
+  describe('CDATA sections (RP1)', () => {
     it('createOrGetNode builds a Text node: createCDATASection throws in HTML documents', () => {
       const rrDocument = new RRDocument();
       const rrNode = rrDocument.createCDATASection('a < b');
@@ -1791,7 +1791,22 @@ describe('diff algorithm for rrdom', () => {
     });
   });
 
-  describe('media play() rejections (R1)', () => {
+  describe('refused tag names (RP1)', () => {
+    it('createOrGetNode falls back to a div, which sameNodeType keeps matching', () => {
+      const rrDocument = new RRDocument();
+      const rrNode = rrDocument.createElement('A<B');
+      rrDocument.mirror.add(rrNode, { ...elementSn, tagName: 'A<B', id: 88 });
+      const result = createOrGetNode(rrNode, mirror, rrDocument.mirror);
+      expect((result as Node as HTMLElement).tagName).toBe('DIV');
+      expect(sameNodeType(result, rrNode)).toBe(true);
+      // seeking again reuses the node instead of replacing it
+      expect(createOrGetNode(rrNode, mirror, rrDocument.mirror)).toBe(result);
+      // a plain div is not the stand-in for that tag name
+      expect(sameNodeType(document.createElement('div'), rrNode)).toBe(false);
+    });
+  });
+
+  describe('media play() rejections (RP1)', () => {
     it('does not leave an unhandled rejection when play() rejects during a diff', async () => {
       const unhandled: unknown[] = [];
       const onUnhandled = (reason: unknown) => unhandled.push(reason);
