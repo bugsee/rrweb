@@ -499,7 +499,7 @@ export function needMaskingTextCached(
   unmaskTextSelector: string | null,
   maskAllText: boolean,
   cache: MaskCache | undefined,
-  failure: boolean = !!maskAllText,
+  failure?: boolean,
 ): boolean {
   if (cache && node.nodeType !== node.COMMENT_NODE) {
     // a text node: the state of its parent; an element (a region query): its own
@@ -524,7 +524,7 @@ export function needMaskingTextCached(
         );
         if (state !== MASK_STATE_FALLBACK) return state;
       } catch (e) {
-        return failure;
+        return failure ?? !!maskAllText;
       }
     }
   }
@@ -592,7 +592,7 @@ export function needMaskingText(
   unmaskTextClass: string | RegExp | null,
   unmaskTextSelector: string | null,
   maskAllText: boolean,
-  failure: boolean = !!maskAllText,
+  failure?: boolean,
 ): boolean {
   try {
     let el: Node | null =
@@ -651,7 +651,7 @@ export function needMaskingText(
   } catch (e) {
     //
   }
-  return failure;
+  return failure ?? !!maskAllText;
 }
 
 // https://stackoverflow.com/a/36155560
