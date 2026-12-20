@@ -77,6 +77,8 @@ import dom, {
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
 
 let takeFullSnapshot!: (isCheckout?: boolean) => void;
+// P26: ms the recorder spent in the last full snapshot (set right before its FullSnapshot reaches `emit`)
+let lastSnapshotCost: number | undefined;
 // P11: an event held while a sliced snapshot is in progress, with the iframe document whose observers emitted it
 type HeldEvent = {
   r: eventWithoutTime;
@@ -564,6 +566,8 @@ function record<T = eventWithTime>(
     // one at a time: the snapshot in progress is at least as recent as what asked for another; none while stopping, nor
     // while one sets up (resetting the shadow observers flushes their buffers, whose emit can ask for a checkout)
     if (pass || stopping || settingUp) return;
+    const entered = clock();
+    lastSnapshotCost = undefined; // an abandoned pass leaves none behind
     const metaEvent = (): eventWithoutTime => ({
       type: EventType.Meta,
       data: {
@@ -696,6 +700,7 @@ function record<T = eventWithTime>(
         return;
       }
       let publishFailure: unknown = null;
+      lastSnapshotCost = clock() - entered;
       try {
         wrappedEmit(
           {
@@ -770,6 +775,9 @@ function record<T = eventWithTime>(
     );
     let published = false;
     let finishing = false;
+    // P26: time spent in finished tasks of the pass, and the start of the one running (yields are not counted)
+    let spent = 0;
+    let taskStart = 0;
     let node: ReturnType<typeof snapshot> = null;
     const state: SlicedPass = {
       slice,
@@ -826,8 +834,10 @@ function record<T = eventWithTime>(
     // got, so it goes. The next checkout makes a baseline again.
     // Returns whether a retry was scheduled.
     const run = (fn: () => void): boolean => {
+      taskStart = clock();
       try {
         fn();
+        spent += clock() - taskStart;
         return false;
       } catch (e) {
         if (!published) {
@@ -903,6 +913,7 @@ function record<T = eventWithTime>(
       let changedByMeta = 0;
       mutationBuffers.forEach((buf) => (changedByMeta += buf.drainRecords()));
       if (changedByMeta) revalidate();
+      lastSnapshotCost = spent + clock() - taskStart;
       state.own = {
         type: EventType.FullSnapshot,
         data: {
@@ -1450,6 +1461,7 @@ function record<T = eventWithTime>(
       // P21: nothing is waited for any more (the iframes and links serialized wait for a load: a listener, a timer)
       cancelAllPendingLoads();
       stopped = true;
+      lastSnapshotCost = undefined;
       iframeManager.destroy();
       processedNodeManager.destroy();
       shadowDomManager.reset();
@@ -1523,6 +1535,14 @@ record.flush = () => {
   if (!kept) releaseInteractions();
   if (failures.length) throw failures[0];
 };
+
+/**
+ * Bugsee P26: the main-thread time (ms) the recorder spent in the last full snapshot: every slice of a sliced pass, its
+ * Meta and the emit preparation, without the time yielded between slices; the Meta's own emit (the sink) is inside it.
+ * Already set when the FullSnapshot reaches `emit`. `undefined` before the first one, after a pass that was abandoned
+ * or failed, and after the recording stopped.
+ */
+record.lastSnapshotCost = (): number | undefined => lastSnapshotCost;
 
 record.takeFullSnapshot = (isCheckout?: boolean) => {
   if (!recording) {
