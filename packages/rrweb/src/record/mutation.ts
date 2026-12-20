@@ -2,6 +2,7 @@ import {
   serializeNodeWithId,
   transformAttributePlain,
   maskTransformed,
+  absolutifyURLs,
   IGNORED_NODE,
   ignoreAttribute,
   isShadowRoot,
@@ -99,6 +100,17 @@ export default class MutationBuffer {
   private locked = false;
 
   private texts: textCursor[] = [];
+  /** The text entry of a node in this batch: several records of one node make one entry (the last value). */
+  private textMap = new WeakMap<Node, textCursor>();
+  /** The style diff of an attribute entry: the old value it is taken from, and the callback that computed it. */
+  private styleState = new WeakMap<
+    attributeCursor,
+    { base: string | null; call: number }
+  >();
+  private styleCall = 0;
+  private resizesQueued = false;
+  /** Entries whose style may have been serialized (a snapshot pass) between their old value and now: no compact diff. */
+  private fullStyle = new WeakSet<attributeCursor>();
   /**
    * The raw values of the texts and attributes captured while they may be held (locked: P11; sliced: P12), so that
    * `remaskHeld` masks the raw value, never a masked one again (a custom mask function need not be idempotent).
@@ -174,6 +186,7 @@ export default class MutationBuffer {
   private processedNodeManager: observerParam['processedNodeManager'];
   private mutationStormManager: observerParam['mutationStormManager'];
   private scrollTracker: observerParam['scrollTracker'];
+  private blockedSizes: observerParam['blockedSizes'];
   /**
    * Every add is a newly added element, read only if it scrolled, whatever the pass: one pass serves them all. An
    * element that scrolled before a sliced emit reached it has no id for its scroll event, so the add carries it.
@@ -285,6 +298,7 @@ export default class MutationBuffer {
         'processedNodeManager',
         'mutationStormManager',
         'scrollTracker',
+        'blockedSizes',
       ] as const
     ).forEach((key) => {
       // just a type trick, the runtime result is correct
@@ -293,6 +307,41 @@ export default class MutationBuffer {
     this.mutationStormManager ??= NO_STORM;
     this.scrollPass = this.scrollTracker?.pass();
     this.nextStormCheck = this.mutationStormManager.snapshotMinNodes;
+  }
+
+  /**
+   * P23: the size of a blocked element changed. An attribute mutation like any other (so it waits behind a held batch,
+   * and a locked buffer re-checks the element), by the buffer of the element's document (queued: `flushBlockedResizes` follows). False when this is not it.
+   */
+  public blockedResized(el: Element, width: string, height: string): boolean {
+    if (this.doc !== el.ownerDocument) return false;
+    if (this.detached) return true;
+    if (this.locked) {
+      this.lockedChanged = true;
+      this.lockedTargets.add(el);
+    }
+    let item = this.attributeMap.get(el);
+    if (!item) {
+      item = {
+        node: el,
+        attributes: {},
+        styleDiff: {},
+        _unchangedStyles: {},
+      };
+      this.attributes.push(item);
+      this.attributeMap.set(el, item);
+    }
+    item.attributes.rr_width = width;
+    item.attributes.rr_height = height;
+    this.resizesQueued = true;
+    return true;
+  }
+
+  /** P23: the sizes queued by `blockedResized` go through the batch logic once (one callback may carry hundreds). */
+  public flushBlockedResizes() {
+    if (!this.resizesQueued) return;
+    this.resizesQueued = false;
+    if (!this.detached) this.processMutations([]);
   }
 
   public freeze() {
@@ -315,6 +364,8 @@ export default class MutationBuffer {
 
   public lock() {
     this.locked = true;
+    // a snapshot pass serializes the live style: a diff from the value the batch began with would not fit it
+    for (const a of this.attributes) this.fullStyle.add(a);
     // P16: a snapshot pass serializes everything under the rules of now (changes during it are recorded after this)
     this.mutationStormManager.ruleTouched = new WeakSet();
     // P16: a snapshot pass (P11) leaves each held move with its subtree to this batch: it must carry the subtree
@@ -344,6 +395,7 @@ export default class MutationBuffer {
 
   public processMutations = (mutations: mutationRecord[]) => {
     if (mutations.length) this.inPlaceDecided = null; // the DOM changed: the moves in place are decided again
+    this.styleCall++;
     this.callbackAdds = 0;
     const budgetMs = this.mutationStormManager.emitBudgetMs;
     if (budgetMs !== null && !this.unbudgeted)
@@ -613,7 +665,10 @@ export default class MutationBuffer {
         true,
       );
     this.texts = this.texts.filter((t) => {
-      if (blocked(dom.parentNode(t.node))) return false;
+      if (blocked(dom.parentNode(t.node))) {
+        this.textMap.delete(t.node);
+        return false;
+      }
       if (
         t.value &&
         needMaskingText(
@@ -633,7 +688,18 @@ export default class MutationBuffer {
       }
       return true;
     });
-    this.attributes = this.attributes.filter((a) => !blocked(a.node));
+    // a blocked element keeps only its reported size (`rr_width`/`rr_height`: the placeholder's), nothing else of it
+    this.attributes = this.attributes.filter((a) => {
+      if (!blocked(a.node)) return true;
+      const keep: typeof a.attributes = {};
+      for (const k of ['rr_width', 'rr_height'])
+        if (k in a.attributes) keep[k] = a.attributes[k];
+      if (!Object.keys(keep).length) return false;
+      a.attributes = keep;
+      a.styleDiff = {};
+      a._unchangedStyles = {};
+      return true;
+    });
     // Attribute and input values under the rules as they are now (see `tighten`). An emptied field stays empty.
     for (const a of this.attributes) {
       const el = a.node as HTMLElement;
@@ -742,6 +808,7 @@ export default class MutationBuffer {
 
   private resetBuffer() {
     this.texts = [];
+    this.textMap = new WeakMap();
     this.attributes = [];
     this.attributeMap = new WeakMap<Node, attributeCursor>();
     this.removes = [];
@@ -1047,8 +1114,9 @@ export default class MutationBuffer {
             // check if the style diff is actually shorter than the regular string based mutation
             // (which was the whole point of #464 'compact style mutation').
             if (
-              diffAsStr.length < attributes.style.length &&
-              !this.styleMasked.has(attribute)
+              !this.styleMasked.has(attribute) &&
+              !this.fullStyle.has(attribute) &&
+              diffAsStr.length < attributes.style.length
             ) {
               // also: CSSOM fails badly when var() is present on shorthand properties, so only proceed with
               // the compact style mutation if these have all been accounted for
@@ -1085,6 +1153,7 @@ export default class MutationBuffer {
       // (`droppedSet`, `removesSubTreeCache`, moves not done yet). A text or attribute change of a node not serialized
       // yet is not needed: the node is serialized as it is then.
       this.texts = [];
+      this.textMap = new WeakMap();
       this.attributes = [];
       this.attributeMap = new WeakMap<Node, attributeCursor>();
       this.removes = [];
@@ -1269,6 +1338,7 @@ export default class MutationBuffer {
       recordCanvas: probe ? false : this.recordCanvas,
       inlineImages: probe ? false : this.inlineImages,
       onSerialize: (currentN) => {
+        this.blockedSizes?.trackSerialized(currentN);
         if (isSerializedIframe(currentN, this.mirror)) {
           this.iframeManager.addIframe(currentN as HTMLIFrameElement);
         }
@@ -1696,8 +1766,16 @@ export default class MutationBuffer {
                 : value,
             node: m.target,
           };
-          this.texts.push(item);
-          if (this.mayHold()) this.rawTexts.set(item, value);
+          // one entry per node: the value is the live one, so the records of a node all say the same
+          const known = this.textMap.get(m.target);
+          if (known) {
+            known.value = item.value;
+            if (this.mayHold()) this.rawTexts.set(known, value);
+          } else {
+            this.textMap.set(m.target, item);
+            this.texts.push(item);
+            if (this.mayHold()) this.rawTexts.set(item, value);
+          }
         }
         break;
       }
@@ -1811,6 +1889,14 @@ export default class MutationBuffer {
         }
 
         if (!ignoreAttribute(tagNameLower, attributeName, value)) {
+          // The records of one element's `style` in one callback all read the live attribute and `style`, so they have
+          // one answer: it is computed for the first (a theme change sets hundreds of properties one by one, and a
+          // string transform and a diff per record is quadratic).
+          if (attributeName === 'style' && this.locked)
+            this.fullStyle.add(item);
+          const style =
+            attributeName === 'style' ? this.styleState.get(item) : undefined;
+          if (style && style.call === this.styleCall) break;
           // overwrite attribute if the mutations was triggered in same time
           const plainValue = transformAttributePlain(
             this.doc,
@@ -1832,9 +1918,15 @@ export default class MutationBuffer {
           if (attributeName === 'style' && maskedValue !== plainValue)
             this.styleMasked.add(item);
           if (attributeName === 'style') {
+            // the diff is from the value the batch started with (the first old value), to the one it ends with
+            const state = style || { base: m.oldValue, call: 0 };
+            state.call = this.styleCall;
+            this.styleState.set(item, state);
+            item.styleDiff = {};
+            item._unchangedStyles = {};
             const old = this.doc.createElement('span');
-            if (m.oldValue) {
-              old.style.cssText = m.oldValue;
+            if (state.base) {
+              old.style.cssText = state.base;
             }
             for (const pname of Array.from(target.style)) {
               const newValue = target.style.getPropertyValue(pname);
@@ -1843,10 +1935,14 @@ export default class MutationBuffer {
                 newValue !== old.style.getPropertyValue(pname) ||
                 newPriority !== old.style.getPropertyPriority(pname)
               ) {
+                // the value as the author wrote it (a relative `url()` too, as in the `style` attribute string)
+                const recorded = newValue.includes('url(')
+                  ? absolutifyURLs(newValue, this.doc.baseURI)
+                  : newValue;
                 if (newPriority === '') {
-                  item.styleDiff[pname] = newValue;
+                  item.styleDiff[pname] = recorded;
                 } else {
-                  item.styleDiff[pname] = [newValue, newPriority];
+                  item.styleDiff[pname] = [recorded, newPriority];
                 }
               } else {
                 // for checking

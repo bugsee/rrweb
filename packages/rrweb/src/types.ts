@@ -8,6 +8,7 @@ import type {
   ScrollTracker,
 } from 'rrweb-snapshot';
 import type { IframeManager } from './record/iframe-manager';
+import type { BlockedSizeTracker } from './record/blocked-size';
 import type { ShadowDomManager } from './record/shadow-dom-manager';
 import type { Replayer } from './replay';
 import type { RRNode } from 'rrdom';
@@ -213,6 +214,8 @@ export type observerParam = {
   mutationStormManager: MutationStormManager;
   /** Scroll targets of this recording, so snapshots read offsets only where they can be non-zero (see ScrollTracker). */
   scrollTracker?: ScrollTracker;
+  /** Follows the size of blocked placeholders (P23). */
+  blockedSizes?: BlockedSizeTracker;
   /**
    * Bugsee: an interaction on nodes a pending mutation batch has not sent yet (no id) is held until it is, and every
    * interaction after it too, in order. Returns false when `emit` is not held (call it now).
@@ -262,6 +265,7 @@ export type MutationBufferParam = Pick<
   | 'processedNodeManager'
   | 'mutationStormManager'
   | 'scrollTracker'
+  | 'blockedSizes'
 >;
 
 export type ReplayPlugin = {

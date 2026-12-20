@@ -157,13 +157,18 @@ export function stringifyRule(rule: CSSRule, sheetHref: string | null): string {
     } catch (error) {
       importStringified = rule.cssText;
     }
-    if (rule.styleSheet.href) {
+    // `styleSheet` is null while the import is not loaded (or when it failed): the url is relative to this sheet
+    const importedHref = rule.styleSheet ? rule.styleSheet.href : sheetHref;
+    if (importedHref) {
       // url()s within the imported stylesheet are relative to _that_ sheet's href
-      return absolutifyURLs(importStringified, rule.styleSheet.href);
+      return absolutifyURLs(importStringified, importedHref);
     }
     return importStringified;
   } else {
     let ruleStringified = rule.cssText;
+    if (isCSSStyleRule(rule) && hasAllProperty(rule, ruleStringified)) {
+      ruleStringified = stringifyStyleRuleDeclarations(rule) || ruleStringified;
+    }
     if (isCSSStyleRule(rule) && rule.selectorText.includes(':')) {
       // Safari does not escape selectors with : properly
       // see https://bugs.webkit.org/show_bug.cgi?id=184604
@@ -174,6 +179,53 @@ export function stringifyRule(rule: CSSRule, sheetHref: string | null): string {
     }
     return ruleStringified;
   }
+}
+
+function hasAllProperty(rule: CSSStyleRule, cssText: string): boolean {
+  try {
+    // `all` takes a CSS-wide keyword only (cheap to rule out before the declarations are read); a nested rule is
+    // only in `cssText`. The property is listed in `style` (its value reads as '' in some Chrome versions).
+    if (
+      !(
+        cssText.includes('unset') ||
+        cssText.includes('initial') ||
+        cssText.includes('inherit') ||
+        cssText.includes('revert')
+      ) ||
+      (rule.cssRules && rule.cssRules.length)
+    )
+      return false;
+    const style = rule.style;
+    for (let i = 0; i < style.length; i++) if (style[i] === 'all') return true;
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Chrome expands `all: unset` into the longhands in `cssText`, in the order of the longhand list, so they override
+ * the declarations written after `all` (crbug 41416124). The declarations as the author wrote them are in `style`.
+ */
+function stringifyStyleRuleDeclarations(rule: CSSStyleRule): string | null {
+  const style = rule.style;
+  let declarations = '';
+  for (let i = 0; i < style.length; i++) {
+    const property = style[i];
+    let value = style.getPropertyValue(property);
+    // newer Chrome reads `all` as '' (it lists it, but not its value): the keyword is also the value of a longhand it
+    // sets that no author writes
+    if (property === 'all' && !value) {
+      value = style.getPropertyValue('-webkit-locale');
+      // an author may set that property too (`-webkit-locale: "tr"`): only a keyword is the value of `all`
+      if (!/^(?:initial|inherit|unset|revert|revert-layer)$/.test(value))
+        return null;
+    }
+    if (!value) return null; // not readable: `cssText` stays
+    const important = style.getPropertyPriority(property);
+    declarations += `${property}:${value}${important ? ' !important' : ''};`;
+  }
+  return `${rule.selectorText} { ${declarations} }`;
 }
 
 export function fixSafariColons(cssStringified: string): string {
@@ -604,7 +656,7 @@ function extractOrigin(url: string): string {
   return origin;
 }
 
-const URL_PROTOCOL_MATCH = /^(?:[a-z+]+:)?\/\//i;
+const URL_PROTOCOL_MATCH = /^(?:[a-z+-]+:)?\/\//i;
 const URL_WWW_MATCH = /^www\..*/i;
 const DATA_URI = /^(data:)([^,]*),(.*)/i;
 const BLOB_URI = /^blob:/i;
@@ -705,8 +757,21 @@ export function absolutifyURLs(cssText: string | null, href: string): string {
       path2: string,
       path3: string,
     ) => {
-      const filePath = path1 || path2 || path3;
-      const maybeQuote = quote1 || quote2 || '';
+      let filePath = path1 || path2 || path3;
+      let maybeQuote = quote1 || quote2 || '';
+      if (path3) {
+        // `url( 'a.jpg' )`: the spaces and the quotes belong to the syntax, not to the path
+        filePath = path3.trim();
+        const q = filePath[0];
+        if (
+          (q === "'" || q === '"') &&
+          filePath.length > 1 &&
+          filePath[filePath.length - 1] === q
+        ) {
+          maybeQuote = q;
+          filePath = filePath.slice(1, -1);
+        }
+      }
       if (!filePath) {
         return origin;
       }
@@ -727,14 +792,18 @@ export function absolutifyURLs(cssText: string | null, href: string): string {
       }
       const filePathNoHash = filePath.split('#')[0];
       const maybeHash = filePath.substring(filePathNoHash.length);
-      const stack = href.split('#')[0].split('/');
+      // the query is not part of the base path, even when it holds a `/`
+      const base = href.split('#')[0].split('?')[0];
+      const stack = base.split('/');
+      // keep `scheme://host`: as in `new URL(rel, base)`, a `..` at the root stays at the root
+      const minLength = base.indexOf('//') > -1 ? 3 : 0;
       const parts = filePathNoHash.split('/');
-      stack.pop();
+      if (stack.length > minLength) stack.pop();
       for (const part of parts) {
         if (part === '.') {
           continue;
         } else if (part === '..') {
-          stack.pop();
+          if (stack.length > minLength) stack.pop();
         } else {
           stack.push(part);
         }

@@ -2047,6 +2047,15 @@ export class Replayer {
                   attributeName,
                   value,
                 );
+                // a blocked placeholder changed size (the builder sets it as a style when it builds the node)
+                if (
+                  attributeName === 'rr_width' ||
+                  attributeName === 'rr_height'
+                )
+                  (target as HTMLElement | RRElement).style.setProperty(
+                    attributeName === 'rr_width' ? 'width' : 'height',
+                    value,
+                  );
               }
 
               if (

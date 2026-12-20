@@ -19,10 +19,23 @@ const viaRegexAbsolutify = (css: string) =>
       path2: string,
       path3: string,
     ) => {
-      const filePath = path1 || path2 || path3;
-      const maybeQuote = quote1 || quote2 || '';
+      let filePath = path1 || path2 || path3;
+      let maybeQuote = quote1 || quote2 || '';
+      if (path3) {
+        // P23: spaces and quotes inside `url( 'a' )`
+        filePath = path3.trim();
+        const q = filePath[0];
+        if (
+          (q === "'" || q === '"') &&
+          filePath.length > 1 &&
+          filePath[filePath.length - 1] === q
+        ) {
+          maybeQuote = q;
+          filePath = filePath.slice(1, -1);
+        }
+      }
       if (!filePath) return origin;
-      if (/^(?:[a-z+]+:)?\/\//i.test(filePath) || /^www\..*/i.test(filePath))
+      if (/^(?:[a-z+-]+:)?\/\//i.test(filePath) || /^www\..*/i.test(filePath))
         return `url(${maybeQuote}${filePath}${maybeQuote})`;
       if (/^(data:)([^,]*),(.*)/i.test(filePath) || /^blob:/i.test(filePath))
         return `url(${maybeQuote}${filePath}${maybeQuote})`;

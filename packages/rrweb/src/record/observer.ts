@@ -6,6 +6,7 @@ import {
   Mirror,
   getInputType,
   toLowerCase,
+  absolutifyURLs,
 } from 'rrweb-snapshot';
 import type { FontFaceSet } from 'css-font-loading-module';
 import {
@@ -377,46 +378,54 @@ export function initScrollObserver({
   | 'sampling'
   | 'scrollTracker'
 >): listenerHandler {
-  const updatePosition = callbackWrapper(
-    throttle<UIEvent>(
-      callbackWrapper((evt) => {
-        const target = getEventTarget(evt);
-        if (
-          !target ||
-          isBlockedForRecord(
-            target as Node,
-            blockClass,
-            blockSelector,
-            unblockSelector,
-            true,
-          )
-        ) {
-          return;
-        }
-        const id = mirror.getId(target as Node);
-        // Not serialized yet (a sliced or held emit): its add reads the offset (the tracker remembers it scrolled).
-        // Without a tracker the add does not, and the event goes out as before.
-        if (id === -1 && scrollTracker) return;
-        if (target === doc && doc.defaultView) {
-          const scrollLeftTop = getWindowScroll(doc.defaultView);
-          scrollCb({
-            id,
-            x: scrollLeftTop.left,
-            y: scrollLeftTop.top,
-          });
-        } else {
-          scrollCb({
-            id,
-            x: (target as HTMLElement).scrollLeft,
-            y: (target as HTMLElement).scrollTop,
-          });
-        }
-      }),
-      sampling.scroll || 100,
-    ),
-  );
+  const scrollHandler = callbackWrapper((evt: UIEvent) => {
+    const target = getEventTarget(evt);
+    if (
+      !target ||
+      isBlockedForRecord(
+        target as Node,
+        blockClass,
+        blockSelector,
+        unblockSelector,
+        true,
+      )
+    ) {
+      return;
+    }
+    const id = mirror.getId(target as Node);
+    // Not serialized yet (a sliced or held emit): its add reads the offset (the tracker remembers it scrolled).
+    // Without a tracker the add does not, and the event goes out as before.
+    if (id === -1 && scrollTracker) return;
+    if (target === doc && doc.defaultView) {
+      const scrollLeftTop = getWindowScroll(doc.defaultView);
+      scrollCb({
+        id,
+        x: scrollLeftTop.left,
+        y: scrollLeftTop.top,
+      });
+    } else {
+      scrollCb({
+        id,
+        x: (target as HTMLElement).scrollLeft,
+        y: (target as HTMLElement).scrollTop,
+      });
+    }
+  });
+  // One throttle per scrolled target: a shared one keeps the first deferred call of a window and drops the others, so
+  // two elements scrolling together (a table's header and body, a split pane) lost one of them.
+  const throttled = new WeakMap<object, (evt: UIEvent) => void>();
+  const updatePosition = callbackWrapper((evt: UIEvent) => {
+    const target = getEventTarget(evt);
+    if (!target) return;
+    let fn = throttled.get(target);
+    if (!fn) {
+      fn = throttle<UIEvent>(scrollHandler, sampling.scroll || 100);
+      throttled.set(target, fn);
+    }
+    fn(evt);
+  });
   if (!scrollTracker) return on('scroll', updatePosition, doc);
-  // every scroll is remembered (not throttled: the throttle drops the targets of all but the last event)
+  // every scroll is remembered (not throttled: the throttle is per target, and the tracker needs each event)
   const off = on(
     'scroll',
     (evt) => {
@@ -516,14 +525,16 @@ function initInputObserver({
   function eventHandler(event: Event) {
     let target = getEventTarget(event) as HTMLElement | null;
     const userTriggered = event.isTrusted;
-    const tagName = target && target.tagName;
+    let tagName = target && target.tagName;
 
     /**
      * If a site changes the value 'selected' of an option element, the value of its parent element, usually a select element, will be changed as well.
-     * We can treat this change as a value change of the select element the current target belongs to.
+     * We can treat this change as a value change of the select element the current target belongs to (the tag is read
+     * from that select; an option in an `<optgroup>` is not a child of it).
      */
     if (target && tagName === 'OPTION') {
-      target = dom.parentElement(target);
+      target = target.closest('select');
+      tagName = target && target.tagName;
     }
     if (
       !target ||
@@ -670,6 +681,37 @@ function initInputObserver({
   });
 }
 
+/**
+ * The CSS the page passes to the CSSOM (`insertRule`, `replace`, `setProperty`) is as written, with relative `url()`s:
+ * they resolve against the sheet's base, which the replay does not have. Recorded like the snapshot does (absolute).
+ */
+function absolutifyForSheet(
+  css: unknown,
+  sheet: CSSStyleSheet | null | undefined,
+  win: IWindow,
+): string {
+  if (
+    typeof css !== 'string' ||
+    !(css.includes('url(') || css.includes('@import'))
+  )
+    return css as string;
+  const base =
+    (sheet && (sheet.href || (sheet.ownerNode && sheet.ownerNode.baseURI))) ||
+    win.document.baseURI;
+  // `@import "x.css"` (a string, not a url()) is relative to the sheet as well
+  const withImports = css.includes('@import')
+    ? css.replace(
+        /(@import\s+)(["'])([^"'\\]*)\2/gi,
+        (_m, pre: string, q: string, path: string) =>
+          `${pre}${q}${absolutifyURLs(`url("${path}")`, base).slice(
+            5,
+            -2,
+          )}${q}`,
+      )
+    : css;
+  return absolutifyURLs(withImports, base);
+}
+
 type GroupingCSSRule =
   | CSSGroupingRule
   | CSSMediaRule
@@ -764,7 +806,7 @@ function initStyleSheetObserver(
           styleSheetRuleCb({
             id,
             styleId,
-            adds: [{ rule, index }],
+            adds: [{ rule: absolutifyForSheet(rule, thisArg, win), index }],
           });
         }
         return target.apply(thisArg, argumentsList);
@@ -844,7 +886,7 @@ function initStyleSheetObserver(
             styleSheetRuleCb({
               id,
               styleId,
-              replace: text,
+              replace: absolutifyForSheet(text, thisArg, win),
             });
           }
           return target.apply(thisArg, argumentsList);
@@ -876,7 +918,7 @@ function initStyleSheetObserver(
             styleSheetRuleCb({
               id,
               styleId,
-              replaceSync: text,
+              replaceSync: absolutifyForSheet(text, thisArg, win),
             });
           }
           return target.apply(thisArg, argumentsList);
@@ -944,7 +986,11 @@ function initStyleSheetObserver(
                 styleId,
                 adds: [
                   {
-                    rule,
+                    rule: absolutifyForSheet(
+                      rule,
+                      thisArg.parentStyleSheet,
+                      win,
+                    ),
                     index: [
                       ...getNestedCSSRulePositions(thisArg),
                       index || 0, // defaults to 0
@@ -1104,7 +1150,11 @@ function initStyleDeclarationObserver(
             styleId,
             set: {
               property,
-              value,
+              value: absolutifyForSheet(
+                value,
+                thisArg.parentRule?.parentStyleSheet,
+                win,
+              ),
               priority,
             },
             // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -1347,7 +1397,7 @@ function initSelectionObserver(param: observerParam): listenerHandler {
 
   updateSelection();
 
-  return on('selectionchange', updateSelection);
+  return on('selectionchange', updateSelection, doc);
 }
 
 function initCustomElementObserver({
