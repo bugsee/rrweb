@@ -5,7 +5,7 @@
 // by a checkout; while nodes are added faster than a rate, mutations are emitted once per window. Neither may change
 // what a replay shows, nor what masking hides. The oracle rebuilds the recorded events (full snapshot + removes, adds,
 // texts, attributes) into a fresh document and compares it with a rebuild of an independent snapshot of the live page.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventType, IncrementalSource, type eventWithTime } from '@rrweb/types';
 import { expected as expectedFor, replay } from './replay-oracle';
 import { record } from '../../src';
@@ -15,6 +15,7 @@ const SECRET = 'TOPSECRET';
 const MASKED = '*'.repeat(SECRET.length);
 const MASK = { maskTextClass: 'mk' };
 
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 const wait = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function mulberry32(seed: number) {
@@ -89,6 +90,7 @@ function page(initialRows: number) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   current?.stop();
   current = undefined;
   document.body.innerHTML = '';
@@ -177,6 +179,8 @@ describe('storm snapshot', () => {
 
 describe('coalescing', () => {
   it('emits the first callback of a burst at once, the rest once per window', async () => {
+    // fake time: the window cannot run out during the test's own waits (a loaded machine made it flaky)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     page(5);
     current = start({
       snapshot: false,
@@ -184,14 +188,14 @@ describe('coalescing', () => {
     });
     const before = mutations(current.events).length;
     app.appendChild(rows(100, 1));
-    await wait();
+    await tick();
     expect(mutations(current.events).length).toBe(before + 1); // exact timing for the first
     for (let i = 0; i < 10; i++) {
       app.appendChild(rows(200 + i, 1));
-      await wait();
+      await tick();
     }
     expect(mutations(current.events).length).toBe(before + 1); // held back
-    await wait(80);
+    await tick(80);
     expect(mutations(current.events).length).toBe(before + 2); // one batch for the window
     expect(replay(current.events)).toBe(expected());
     expectMaskedOnly(current.events);
