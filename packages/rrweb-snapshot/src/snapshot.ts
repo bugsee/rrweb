@@ -33,6 +33,8 @@ import {
   extractFileExtension,
   absolutifyURLs,
   markCssSplits,
+  contentDocumentOf,
+  contentWindowOf,
 } from './snapshot-utils';
 import dom, {
   untaintedSetTimeout,
@@ -741,7 +743,7 @@ function onceIframeLoaded(
   listener: () => unknown,
   iframeLoadTimeout: number,
 ) {
-  const win = iframeEl.contentWindow;
+  const win = contentWindowOf(iframeEl);
   if (!win) {
     return;
   }
@@ -1180,35 +1182,41 @@ function serializeElementNode(
   }
 
   // canvas image data
-  if (tagName === 'canvas' && recordCanvas) {
-    if ((n as ICanvas).__context === '2d') {
-      // only record this on 2d canvas
-      if (!is2DCanvasBlank(n as HTMLCanvasElement)) {
-        attributes.rr_dataURL = (n as HTMLCanvasElement).toDataURL(
+  if (tagName === 'canvas' && recordCanvas && !needBlock) {
+    // P20: a canvas holding cross-origin pixels throws a SecurityError when read; it is recorded without its image,
+    // and so is a blocked one (its attributes are replaced below: nothing to read)
+    try {
+      if ((n as ICanvas).__context === '2d') {
+        // only record this on 2d canvas
+        if (!is2DCanvasBlank(n as HTMLCanvasElement)) {
+          attributes.rr_dataURL = (n as HTMLCanvasElement).toDataURL(
+            dataURLOptions.type,
+            dataURLOptions.quality,
+          );
+        }
+      } else if (!('__context' in n)) {
+        // context is unknown, better not call getContext to trigger it
+        const canvasDataURL = (n as HTMLCanvasElement).toDataURL(
           dataURLOptions.type,
           dataURLOptions.quality,
         );
-      }
-    } else if (!('__context' in n)) {
-      // context is unknown, better not call getContext to trigger it
-      const canvasDataURL = (n as HTMLCanvasElement).toDataURL(
-        dataURLOptions.type,
-        dataURLOptions.quality,
-      );
 
-      // create blank canvas of same dimensions
-      const blankCanvas = doc.createElement('canvas');
-      blankCanvas.width = (n as HTMLCanvasElement).width;
-      blankCanvas.height = (n as HTMLCanvasElement).height;
-      const blankCanvasDataURL = blankCanvas.toDataURL(
-        dataURLOptions.type,
-        dataURLOptions.quality,
-      );
+        // create blank canvas of same dimensions
+        const blankCanvas = doc.createElement('canvas');
+        blankCanvas.width = (n as HTMLCanvasElement).width;
+        blankCanvas.height = (n as HTMLCanvasElement).height;
+        const blankCanvasDataURL = blankCanvas.toDataURL(
+          dataURLOptions.type,
+          dataURLOptions.quality,
+        );
 
-      // no need to save dataURL if it's the same as blank canvas
-      if (canvasDataURL !== blankCanvasDataURL) {
-        attributes.rr_dataURL = canvasDataURL;
+        // no need to save dataURL if it's the same as blank canvas
+        if (canvasDataURL !== blankCanvasDataURL) {
+          attributes.rr_dataURL = canvasDataURL;
+        }
       }
+    } catch (err) {
+      // tainted canvas: no rr_dataURL
     }
   }
   // save image offline
@@ -1306,7 +1314,7 @@ function serializeElementNode(
         : attributes.src) as string,
     )
   ) {
-    if (!(n as HTMLIFrameElement).contentDocument) {
+    if (!contentDocumentOf(n as HTMLIFrameElement)) {
       // we can't record it directly as we can't see into it
       // preserve the src attribute so a decision can be taken at replay time
       attributes.rr_src = attributes.src;
@@ -2447,7 +2455,7 @@ export function serializeNodeWithId(
         ) {
           return;
         }
-        const iframeDoc = (n as HTMLIFrameElement).contentDocument;
+        const iframeDoc = contentDocumentOf(n as HTMLIFrameElement);
         if (iframeDoc && onIframeLoad) {
           const serializedIframeNode = serializeNodeWithId(iframeDoc, {
             doc: iframeDoc,

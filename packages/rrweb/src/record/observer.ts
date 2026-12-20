@@ -1091,34 +1091,47 @@ export function initAdoptedStyleSheetObserver(
     };
 
   // Patch adoptedStyleSheets by overriding the original one.
-  Object.defineProperty(host, 'adoptedStyleSheets', {
-    configurable: originalPropertyDescriptor.configurable,
-    enumerable: originalPropertyDescriptor.enumerable,
-    get(): CSSStyleSheet[] {
-      return originalPropertyDescriptor.get?.call(this) as CSSStyleSheet[];
-    },
-    set(sheets: CSSStyleSheet[]) {
-      const result = originalPropertyDescriptor.set?.call(this, sheets);
-      if (hostId !== null && hostId !== -1) {
-        try {
-          stylesheetManager.adoptStyleSheets(sheets, hostId);
-        } catch (e) {
-          // for safety
-        }
-      }
-      return result;
-    },
-  });
-
-  return callbackWrapper(() => {
+  // P20: the page may have made the property non-configurable (or the host non-extensible): then it is not observed,
+  // and nothing is thrown into the page, nor out of `stop()`
+  try {
     Object.defineProperty(host, 'adoptedStyleSheets', {
       configurable: originalPropertyDescriptor.configurable,
       enumerable: originalPropertyDescriptor.enumerable,
-      // eslint-disable-next-line @typescript-eslint/unbound-method
-      get: originalPropertyDescriptor.get,
-      // eslint-disable-next-line @typescript-eslint/unbound-method
-      set: originalPropertyDescriptor.set,
+      get(): CSSStyleSheet[] {
+        return originalPropertyDescriptor.get?.call(this) as CSSStyleSheet[];
+      },
+      set(sheets: CSSStyleSheet[]) {
+        const result = originalPropertyDescriptor.set?.call(this, sheets);
+        if (hostId !== null && hostId !== -1) {
+          try {
+            stylesheetManager.adoptStyleSheets(sheets, hostId);
+          } catch (e) {
+            // for safety
+          }
+        }
+        return result;
+      },
     });
+  } catch (e) {
+    return () => {
+      //
+    };
+  }
+
+  return callbackWrapper(() => {
+    // P20: a property the page left non-configurable cannot be restored; the rest of the teardown must still run
+    try {
+      Object.defineProperty(host, 'adoptedStyleSheets', {
+        configurable: originalPropertyDescriptor.configurable,
+        enumerable: originalPropertyDescriptor.enumerable,
+        // eslint-disable-next-line @typescript-eslint/unbound-method
+        get: originalPropertyDescriptor.get,
+        // eslint-disable-next-line @typescript-eslint/unbound-method
+        set: originalPropertyDescriptor.set,
+      });
+    } catch (e) {
+      // left as it is
+    }
   });
 }
 

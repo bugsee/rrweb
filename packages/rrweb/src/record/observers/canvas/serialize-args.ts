@@ -97,7 +97,12 @@ export function serializeArg(
   } else if (value instanceof HTMLCanvasElement) {
     const name = 'HTMLImageElement';
     // TODO: move `toDataURL` to web worker if possible
-    const src = value.toDataURL(); // heavy on large canvas
+    let src = '';
+    try {
+      src = value.toDataURL(); // heavy on large canvas
+    } catch {
+      // P20: a tainted canvas cannot be read (SecurityError): an empty image, nothing reaches the page
+    }
     return {
       rr_type: name,
       src,

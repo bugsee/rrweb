@@ -612,6 +612,9 @@ export type ImageBitmapDataURLWorkerParams = {
 export type ImageBitmapDataURLWorkerResponse =
   | {
       id: number;
+      failed?: true; // the canvas is tainted (cannot be read), at this size
+      width?: number;
+      height?: number;
     }
   | {
       id: number;

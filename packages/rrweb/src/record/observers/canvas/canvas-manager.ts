@@ -3,7 +3,7 @@ import {
   untaintedCancelAnimationFrame,
   untaintedAddEventListener,
 } from '@rrweb/utils';
-import type { ICanvas, Mirror } from 'rrweb-snapshot';
+import type { Mirror } from 'rrweb-snapshot';
 import type {
   blockClass,
   canvasManagerMutationCallback,
@@ -139,6 +139,9 @@ export class CanvasManager {
       unblockSelector,
     );
     const snapshotInProgressMap: Map<number, boolean> = new Map();
+    // canvases that could not be read, with their size then: resizing resets the bitmap, which clears the taint
+    const unreadable = new WeakMap<HTMLCanvasElement, string>();
+    const sizeOf = (c: HTMLCanvasElement) => `${c.width}x${c.height}`;
     const worker =
       new ImageBitmapDataURLWorker() as ImageBitmapDataURLRequestWorker;
     // P22: untainted (Zone.js wraps `onmessage` of workers and runs change detection per message)
@@ -147,6 +150,13 @@ export class CanvasManager {
     ) => {
       const { id } = e.data;
       snapshotInProgressMap.set(id, false);
+      if ('failed' in e.data) {
+        const canvas = this.mirror.getNode(id) as HTMLCanvasElement | null;
+        // the size the sample was taken at, not the one now (a resize in between cleared the taint)
+        if (canvas)
+          unreadable.set(canvas, `${e.data.width ?? 0}x${e.data.height ?? 0}`);
+        return;
+      }
 
       if (!('base64' in e.data)) return;
 
@@ -231,40 +241,39 @@ export class CanvasManager {
           // Assuming the same happens with height
           if (canvas.width === 0 || canvas.height === 0) return;
 
-          snapshotInProgressMap.set(id, true);
-          if (['webgl', 'webgl2'].includes((canvas as ICanvas).__context)) {
-            // if the canvas hasn't been modified recently,
-            // its contents won't be in memory and `createImageBitmap`
-            // will return a transparent imageBitmap
-
-            const context = canvas.getContext((canvas as ICanvas).__context) as
-              | WebGLRenderingContext
-              | WebGL2RenderingContext
-              | null;
-            if (
-              context?.getContextAttributes()?.preserveDrawingBuffer === false
-            ) {
-              // Hack to load canvas back into memory so `createImageBitmap` can grab it's contents.
-              // Context: https://twitter.com/Juice10/status/1499775271758704643
-              // Preferably we set `preserveDrawingBuffer` to true, but that's not always possible,
-              // especially when canvas is loaded before rrweb.
-              // This hack can wipe the background color of the canvas in the (unlikely) event that
-              // the canvas background was changed but clear was not called directly afterwards.
-              // Example of this hack having negative side effect: https://visgl.github.io/react-map-gl/examples/layers
-              context.clear(context.COLOR_BUFFER_BIT);
-            }
+          const failedAt = unreadable.get(canvas);
+          if (failedAt !== undefined) {
+            if (failedAt === sizeOf(canvas)) return;
+            unreadable.delete(canvas); // resized since: the old entry must not catch a later return to that size
           }
-          const bitmap = await createImageBitmap(canvas);
-          worker.postMessage(
-            {
-              id,
-              bitmap,
-              width: canvas.width,
-              height: canvas.height,
-              dataURLOptions: options.dataURLOptions,
-            },
-            [bitmap],
-          );
+
+          snapshotInProgressMap.set(id, true);
+          const sizeAtRequest = sizeOf(canvas);
+          try {
+            // P20: the live page's canvas is read, never written: no `gl.clear()` here. (It brought an on-demand
+            // WebGL canvas back into memory by wiping it, which made the page's canvas blink on every sample; a
+            // canvas that keeps no drawing buffer and was created before recording is sampled blank instead, as when
+            // `preserveDrawingBuffer` could not be forced.)
+            const bitmap = await createImageBitmap(canvas);
+            worker.postMessage(
+              {
+                id,
+                bitmap,
+                width: canvas.width,
+                height: canvas.height,
+                dataURLOptions: options.dataURLOptions,
+              },
+              [bitmap],
+            );
+          } catch (e) {
+            // a failed sample (tainted canvas, lost context, ...) is not an unhandled rejection, and does not stop the
+            // canvas from being sampled again; a tainted one stays unreadable until it is resized, so it is not asked
+            // again meanwhile (a tainted bitmap cannot be transferred to the worker: `DataCloneError`)
+            snapshotInProgressMap.set(id, false);
+            const name = (e as { name?: string } | null)?.name;
+            if (name === 'SecurityError' || name === 'DataCloneError')
+              unreadable.set(canvas, sizeAtRequest);
+          }
         });
       rafId = untaintedRequestAnimationFrame(takeCanvasSnapshots);
     };

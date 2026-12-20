@@ -963,3 +963,22 @@ export function markCssSplits(
 ): string {
   return splitCssText(cssText, style).join('/* rr_split */');
 }
+
+/**
+ * P20: an iframe's document / window, or null. The read throws in some browsers (iOS WKWebView, a sandboxed frame that
+ * navigated cross-origin), and recording must not fail on it.
+ */
+export function contentDocumentOf(iframe: HTMLIFrameElement): Document | null {
+  try {
+    return iframe.contentDocument;
+  } catch {
+    return null;
+  }
+}
+export function contentWindowOf(iframe: HTMLIFrameElement): Window | null {
+  try {
+    return iframe.contentWindow;
+  } catch {
+    return null;
+  }
+}

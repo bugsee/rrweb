@@ -17,6 +17,7 @@ import {
   toLowerCase,
   type SerializeSlice,
   ScrollTracker,
+  contentDocumentOf,
 } from 'rrweb-snapshot';
 import { BlockedSizeTracker } from './blocked-size';
 import {
@@ -61,6 +62,7 @@ import ProcessedNodeManager from './processed-node-manager';
 import { MutationStormManager } from './mutation-storm';
 import {
   callbackWrapper,
+  reportError,
   registerErrorHandler,
   unregisterErrorHandler,
 } from './error-handler';
@@ -249,6 +251,18 @@ function record<T = eventWithTime>(
   // dropped until a FullSnapshot is emitted again. One checkout is retried at once; after that, the next one asked for.
   let awaitingBaseline = false;
   let failedPasses = 0;
+  // a Meta was emitted by a non-sliced pass that has not emitted its FullSnapshot yet
+  let metaOutstanding = false;
+  let metaCheckout = false; // and whether it announced a checkout
+  let metaSize = { width: 0, height: 0 }; // the viewport that Meta named
+  // P20: the recovery after a failed pass. Incrementals are dropped while there is no baseline, so the checkout limits
+  // (`checkoutEveryNms`/`Nth`, asked for by incrementals) can never fire: a timer takes the next attempt, with growing
+  // delays (a deterministic failure does not cost a long task every second), cleared on stop and by any FullSnapshot.
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRetry = () => {
+    if (retryTimer !== null) untaintedClearTimeout(retryTimer);
+    retryTimer = null;
+  };
   // the iframe document whose observers are emitting right now (see `gate`), so a held event can be re-gated
   let emittingDoc: Document | null = null;
 
@@ -265,8 +279,11 @@ function record<T = eventWithTime>(
       });
       return;
     }
-    if (r.type === EventType.FullSnapshot) awaitingBaseline = false;
-    else if (awaitingBaseline && r.type === EventType.IncrementalSnapshot)
+    if (r.type === EventType.FullSnapshot) {
+      awaitingBaseline = false;
+      metaOutstanding = false;
+      clearRetry();
+    } else if (awaitingBaseline && r.type === EventType.IncrementalSnapshot)
       return; // it would name nodes of a baseline the replay never got
     const e = r as eventWithTime;
     e.timestamp = nowTimestamp();
@@ -318,6 +335,7 @@ function record<T = eventWithTime>(
         checkoutEveryNth && incrementalSnapshotCount >= checkoutEveryNth;
       const exceedTime =
         checkoutEveryNms &&
+        !!lastFullSnapshotEvent &&
         e.timestamp - lastFullSnapshotEvent.timestamp > checkoutEveryNms;
       if (exceedCount || exceedTime) {
         takeFullSnapshot(true);
@@ -554,7 +572,15 @@ function record<T = eventWithTime>(
     const emitMeta = () => wrappedEmit(metaEvent(), isCheckout);
     // P11: a sliced pass emits its Meta when it ends, right before its FullSnapshot, so the two are never apart: a
     // consumer that starts a segment on a checkout's Meta never holds a Meta without its FullSnapshot
-    if (!sliceSnapshot) emitMeta();
+    // (after a failed pass, whose Meta is still the last one out, none is emitted again: a segment never holds a Meta alone)
+    // a retry's FullSnapshot goes with that Meta: the same `isCheckout`
+    const reusesMeta = metaOutstanding;
+    if (!sliceSnapshot && !metaOutstanding) {
+      metaOutstanding = true;
+      metaCheckout = isCheckout;
+      metaSize = { width: getWindowWidth(), height: getWindowHeight() };
+      emitMeta();
+    }
 
     // P12: a synchronous checkout covers everything pending, so the buffers are locked and their sliced work dropped
     // before the shadow observers are reset: stopping one flushes its buffer, which must not emit (an emit could
@@ -628,26 +654,86 @@ function record<T = eventWithTime>(
       keepIframeSrcFn,
       slice,
       // one per pass: a pass that began after a document's scroll events were watched reads only what scrolled
-      scrollPass: scrollTracker.pass(),
+      // a pass that recovers a baseline reads every offset: the failed one may have stopped before an element that
+      // scrolled before recording, and no scroll event is coming for it
+      scrollPass: awaitingBaseline
+        ? { tracker: scrollTracker, tick: 0 }
+        : scrollTracker.pass(),
     });
 
     if (!sliceSnapshot) {
-      const node = snapshot(document, snapshotOptions());
-      if (!node) {
-        return console.warn('Failed to snapshot the document');
+      // P20: a snapshot that throws or returns nothing must not leave the recorder locked. Same as a failed sliced pass:
+      // unlock, discard what the buffers held (it names nodes of a baseline the replay never got), drop incrementals
+      // until a FullSnapshot is emitted, retry once at once. Nothing is thrown into the page.
+      let node: ReturnType<typeof snapshot> = null;
+      let failure: unknown = null;
+      try {
+        node = snapshot(document, snapshotOptions());
+      } catch (e) {
+        failure = e ?? new Error('Failed to snapshot the document');
       }
-      wrappedEmit(
-        {
-          type: EventType.FullSnapshot,
-          data: {
-            node,
-            initialOffset: getWindowScroll(window),
+      if (!node || failure) {
+        const attempt = (fn: () => void) => {
+          try {
+            fn();
+          } catch (e) {
+            reportError(e);
+          }
+        };
+        mutationBuffers.forEach((buf) => attempt(() => buf.discardPending()));
+        awaitingBaseline = true;
+        attempt(() => canvasManager.unlock());
+        mutationBuffers.forEach((buf) => attempt(() => buf.unlock()));
+        reportError(failure ?? new Error('Failed to snapshot the document'));
+        failedPasses++;
+        scheduleRetry();
+        return;
+      }
+      let publishFailure: unknown = null;
+      try {
+        wrappedEmit(
+          {
+            type: EventType.FullSnapshot,
+            data: {
+              node,
+              initialOffset: getWindowScroll(window),
+            },
           },
-        },
-        isCheckout,
-      );
-      canvasManager.unlock();
-      mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
+          reusesMeta ? metaCheckout : isCheckout,
+        );
+      } catch (e) {
+        // the sink (or a plugin, or the packer) refused the FullSnapshot: no baseline, as for a failed capture
+        // (`wrappedEmit` cleared the gate before the sink was called)
+        publishFailure = e ?? new Error('Failed to emit the FullSnapshot');
+        awaitingBaseline = true;
+        mutationBuffers.forEach((buf) => {
+          try {
+            buf.discardPending();
+          } catch (err) {
+            reportError(err);
+          }
+        });
+      } finally {
+        // whatever the sink does, the recorder is not left locked
+        canvasManager.unlock();
+        mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
+      }
+      if (publishFailure) {
+        reportError(publishFailure);
+        failedPasses++;
+        scheduleRetry();
+        return;
+      }
+      failedPasses = 0;
+      // a retry after a failed pass is paired with the Meta of the first attempt: the viewport may have changed since
+      // (its resizes were dropped with the rest while there was no baseline)
+      const width = getWindowWidth();
+      const height = getWindowHeight();
+      if (width !== metaSize.width || height !== metaSize.height)
+        wrappedEmit({
+          type: EventType.IncrementalSnapshot,
+          data: { source: IncrementalSource.ViewportResize, width, height },
+        });
 
       // Some old browsers don't support adoptedStyleSheets.
       if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)
@@ -711,7 +797,7 @@ function record<T = eventWithTime>(
         try {
           fn();
         } catch (e) {
-          console.warn(e);
+          reportError(e);
         }
       };
       attempt(() => canvasManager.unlock());
@@ -738,30 +824,20 @@ function record<T = eventWithTime>(
         fn();
         return false;
       } catch (e) {
-        let retrying = false;
         if (!published) {
           state.held = [];
           mutationBuffers.forEach((buf) => buf.discardPending());
           awaitingBaseline = true;
-          if (++failedPasses === 1 && !stopping) {
-            retrying = true;
-            untaintedSetTimeout(
-              callbackWrapper(() => takeFullSnapshot(true)),
-              0,
-            );
-          }
+          failedPasses++;
+          scheduleRetry();
         }
         settle();
-        // In the first slice, synchronous with whoever asked: when a retry is scheduled, the failure is reported
-        // without being thrown, so recording starts (observers, stop handler) and the retry makes its baseline
-        if (retrying && firstSlice) {
-          console.warn(e);
-          return true;
-        }
-        throw e;
+        // P20: reported (to the `errorHandler`, else the console), never thrown into the page: recording starts
+        // (observers, stop handler) and a retry or the next checkout makes the baseline
+        reportError(e);
+        return true;
       }
     };
-    let firstSlice = true;
 
     const finish = () => {
       finishing = true;
@@ -811,16 +887,8 @@ function record<T = eventWithTime>(
         mutationBuffers.forEach((buf) => buf.remaskHeld());
       };
       if (node) revalidate();
-      if (!node) {
-        state.holding = false;
-        const held = state.held;
-        state.held = [];
-        published = true; // nothing to wait for: deliver what was held, as a synchronous failure would
-        cleanup();
-        releaseHeld(held, false, slice);
-        settle();
-        return console.warn('Failed to snapshot the document');
-      }
+      // no baseline: what was held names nodes the replay never got (`run` discards it, as for a throw)
+      if (!node) throw new Error('Failed to snapshot the document');
       // Still holding: an event the sink causes while it takes the Meta (e.g. `addCustomEvent`) waits for the FullSnapshot
       state.own = metaEvent(); // as of now, as the snapshot is
       wrappedEmit(state.own, isCheckout);
@@ -865,7 +933,6 @@ function record<T = eventWithTime>(
       node = snapshot(document, snapshotOptions(slice));
       if (!node || slice.pending.length === 0) finish();
     });
-    firstSlice = false;
     if (pass !== state) return;
 
     const step = callbackWrapper(() => {
@@ -881,6 +948,35 @@ function record<T = eventWithTime>(
     yieldToPage(step);
   };
   completeSlicedSnapshot = () => pass?.complete();
+  // bound to THIS recording: `takeFullSnapshot` is reassigned by the next `record()`
+  const ownTakeFullSnapshot = takeFullSnapshot;
+  const RETRY_DELAYS_MS = [1000, 5000, 30000];
+  // a failure that lasts is left to an explicit `takeFullSnapshot` after this many attempts (about 3.5 minutes)
+  const MAX_RETRIES = 8;
+  const scheduleRetry = () => {
+    if (
+      retryTimer !== null ||
+      stopping ||
+      stopped ||
+      failedPasses > MAX_RETRIES
+    )
+      return;
+    let delay =
+      RETRY_DELAYS_MS[Math.min(failedPasses, RETRY_DELAYS_MS.length) - 1] ??
+      1000;
+    // the cap only where it leaves the backoff its floor: below the first step it would retry every few ms
+    if (checkoutEveryNms && checkoutEveryNms > RETRY_DELAYS_MS[0])
+      delay = Math.min(delay, checkoutEveryNms);
+    retryTimer = untaintedSetTimeout(
+      callbackWrapper(() => {
+        retryTimer = null;
+        if (stopping || stopped || !awaitingBaseline) return;
+        if (pass || settingUp) return scheduleRetry(); // a pass is in progress: after it
+        ownTakeFullSnapshot(true);
+      }),
+      delay,
+    );
+  };
 
   /**
    * P11: the owner node of the stylesheet a held edit is about, if the pass had not reached it when the edit was made.
@@ -917,7 +1013,7 @@ function record<T = eventWithTime>(
       d.adds?.[0]?.parentId ?? -1,
     ) as HTMLIFrameElement | null;
     try {
-      return iframeEl?.contentDocument ?? null;
+      return iframeEl ? contentDocumentOf(iframeEl) : null;
     } catch {
       return null; // navigated cross-origin
     }
@@ -1003,7 +1099,7 @@ function record<T = eventWithTime>(
         if (!iframeEl) continue;
         // The iframe navigated since: the attach serialized a document that is gone. It is dropped, and nothing is
         // detached: the iframe's new document attaches (and is observed) on its own load.
-        if (!attachDoc || iframeEl.contentDocument !== attachDoc) continue;
+        if (!attachDoc || contentDocumentOf(iframeEl) !== attachDoc) continue;
         if (
           !iframeEl.isConnected ||
           iframeManager.isBlocked(iframeEl) ||
@@ -1262,7 +1358,8 @@ function record<T = eventWithTime>(
       // an iframe serialized by the last emit at stop can load after it: nothing would stop that observer
       if (stopping) return;
       try {
-        const doc = iframeEl.contentDocument!;
+        const doc = contentDocumentOf(iframeEl);
+        if (!doc) return;
         // Iframes are attached again on every full snapshot, but each document needs to be observed only once.
         if (iframeObservers.has(doc)) return;
         iframeObservers.set(doc, observe(doc));
@@ -1313,12 +1410,13 @@ function record<T = eventWithTime>(
     }
     return () => {
       blockedSizes.disconnect();
+      clearRetry();
       stopping = true; // no checkout from here on, not even one asked for while the pass below is delivered
       mutationStormManager.stopping = true; // so no batch is dropped for one (P17)
       try {
         completeSlicedSnapshot(); // a snapshot in progress is emitted whole before the observers go
       } catch (e) {
-        console.warn(e); // the observers go all the same
+        reportError(e); // the observers go all the same
       }
       [...handlers, ...iframeObservers.values()].forEach((handler) => {
         try {
@@ -1353,6 +1451,9 @@ function record<T = eventWithTime>(
   } catch (error) {
     // TODO: handle internal error
     console.warn(error);
+    // no stop handler is returned: nothing may keep retrying a baseline
+    stopping = true;
+    clearRetry();
   }
 }
 

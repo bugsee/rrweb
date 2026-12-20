@@ -126,25 +126,57 @@ export function hookSetter<T>(
   isRevoked?: boolean,
   win = window,
 ): hookResetter {
+  if (isRevoked) {
+    // kept for callers that restore a descriptor themselves
+    win.Object.defineProperty(target, key, d);
+    return () => undefined;
+  }
   const original = win.Object.getOwnPropertyDescriptor(target, key);
-  win.Object.defineProperty(
-    target,
-    key,
-    isRevoked
-      ? d
-      : {
-          set(value) {
-            // put hooked setter into event loop to avoid of set latency
-            untaintedSetTimeout(() => {
-              d.set!.call(this, value);
-            }, 0);
-            if (original && original.set) {
-              original.set.call(this, value);
-            }
-          },
-        },
-  );
-  return () => hookSetter(target, key, original || {}, true);
+  // P20: the accessor the hook sits in front of: the own one, else the one the property inherits, so the hooked
+  // property still reads and writes as before (a hook that defines `set` alone leaves a property without a getter)
+  let inherited: PropertyDescriptor | undefined = original;
+  if (!original) {
+    let proto = win.Object.getPrototypeOf(target) as object | null;
+    while (proto && !inherited) {
+      inherited = win.Object.getOwnPropertyDescriptor(proto, key);
+      proto = win.Object.getPrototypeOf(proto) as object | null;
+    }
+  }
+  let active = true;
+  const hooked: PropertyDescriptor = {
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    get: inherited?.get,
+    set(value) {
+      // put hooked setter into event loop to avoid of set latency
+      if (active)
+        untaintedSetTimeout(() => {
+          d.set!.call(this, value);
+        }, 0);
+      if (inherited && inherited.set) {
+        inherited.set.call(this, value);
+      }
+    },
+  };
+  if (!original) {
+    hooked.configurable = true;
+    hooked.enumerable = inherited?.enumerable ?? false;
+  }
+  win.Object.defineProperty(target, key, hooked);
+  return () => {
+    try {
+      const current = win.Object.getOwnPropertyDescriptor(target, key);
+      // P20: something else hooked the property after this did: that stays, and this one only passes through to what
+      // it hooked (undoing the page's hook would break the page; a restore of ours over it would drop it)
+      if (current && current.set !== hooked.set) {
+        active = false;
+        return;
+      }
+      if (original) win.Object.defineProperty(target, key, original);
+      else delete (target as Record<PropertyKey, unknown>)[key];
+    } catch {
+      active = false; // not restorable (the page made it non-configurable): stop recording through it
+    }
+  };
 }
 
 export function getWindowScroll(win: Window) {
