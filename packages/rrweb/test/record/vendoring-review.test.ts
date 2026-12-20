@@ -341,33 +341,47 @@ describe('P25: sliced revalidation gaps', () => {
   });
 
   describe('a redaction is never replaced by a weaker one', () => {
-    // `full` redacts everything, `partial` keeps a prefix of the value
+    // each class is a mask of its own; `p` keeps a prefix, `mid` a length-changing middle, `rev` reverses (a transform),
+    // `last` keeps a suffix, `full` shows nothing
     const rule = (v: string, el: HTMLElement) =>
-      el.classList.contains('partial')
+      el.classList.contains('p')
         ? v.slice(0, 5) + '*'.repeat(v.length - 5)
+        : el.classList.contains('mid')
+        ? '\u2026' + v.slice(3, 9) + '\u2026'
+        : el.classList.contains('rev')
+        ? v.split('').reverse().join('')
+        : el.classList.contains('last')
+        ? '*'.repeat(v.length - 5) + v.slice(-5)
         : '*'.repeat(v.length);
     const attrFn = (name: string, v: string, el: HTMLElement) =>
       name === 'title' && v ? rule(v, el) : v;
+    // [from, to, the raw value is changed to this between slices, what must not be emitted]
+    const cases: Array<[string, string, string | null, string[]]> = [
+      ['full', 'p', null, ['secre', 'secretvalue']], // full to partial
+      ['p', 'full', null, ['secre', 'secretvalue']], // partial to full
+      // a mask that shows the middle, and changes the length: the heuristic took it for a full redaction
+      ['p', 'mid', null, ['retval', 'secretvalue']],
+      // a mask that transforms: the reversed secret
+      ['p', 'rev', null, ['eulav', 'secretvalue']],
+      // the raw value changed since: the held redaction is of the old one, the rule of now forbids a prefix
+      ['p', 'last', 'zzzzzzzzzzz', ['secre', 'secretvalue']],
+    ];
 
-    for (const [from, to] of [
-      ['full', 'partial'],
-      ['partial', 'full'],
-    ]) {
-      it(`attribute: ${from} to ${to} while sliced is the stricter of the two`, async () => {
+    for (const [from, to, changeTo, forbidden] of cases) {
+      const label = `${from} to ${to}${changeTo ? ', raw value changed' : ''}`;
+      it(`attribute: ${label}`, async () => {
         document.body.innerHTML = `<section id="s0"><a id="l" class="${from}" title="secretvalue">l</a>${rows()}</section>`;
         start({ sliceSnapshot: { budgetMs: 0 }, maskAttributeFn: attrFn });
         const link = document.getElementById('l')!;
         await waitFor(link);
         link.className = to;
+        if (changeTo) link.setAttribute('title', changeTo);
         await settle();
         expect(full()).toHaveLength(1);
-        expect(all()).not.toContain('secretvalue');
-        // full is what shows nothing of the value: neither direction may leave the partial one
-        expect(all()).not.toContain('secre');
-        expect(all()).toContain('***********');
+        for (const f of forbidden) expect(all()).not.toContain(f);
       });
 
-      it(`input value: ${from} to ${to} while sliced is the stricter of the two`, async () => {
+      it(`input value: ${label}`, async () => {
         document.body.innerHTML = `<section id="s0"><input id="i" class="${from}" type="text">${rows()}</section>`;
         const input = document.getElementById('i') as HTMLInputElement;
         input.value = 'secretvalue';
@@ -378,12 +392,31 @@ describe('P25: sliced revalidation gaps', () => {
         });
         await waitFor(input);
         input.className = to;
+        if (changeTo) input.value = changeTo;
         await settle();
         expect(full()).toHaveLength(1);
-        expect(all()).not.toContain('secretvalue');
-        expect(all()).not.toContain('secre');
-        expect(all()).toContain('***********');
+        for (const f of forbidden) expect(all()).not.toContain(f);
       });
     }
+  });
+
+  it('runs the input rule once for a field it revalidates', async () => {
+    document.body.innerHTML = `<section id="s0"><input id="c" type="checkbox" value="v">${rows()}</section>`;
+    let valueCalls = 0;
+    start({
+      sliceSnapshot: { budgetMs: 0 },
+      maskAttributeFn: (name: string, v: string) => {
+        if (name === 'value') valueCalls++;
+        return v;
+      },
+    });
+    const box = document.getElementById('c')!;
+    await waitFor(box);
+    valueCalls = 0;
+    box.setAttribute('data-x', '1'); // the field is revalidated by the pass
+    await settle();
+    expect(full()).toHaveLength(1);
+    // the pass checks the field twice (as an ancestor's attribute root, and in the walk): once each, not twice each
+    expect(valueCalls).toBe(2);
   });
 });
