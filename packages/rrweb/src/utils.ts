@@ -151,7 +151,7 @@ export function hookSetter<T>(
       // put hooked setter into event loop to avoid of set latency
       let skip = false;
       try {
-        skip = !!d.skip?.(this);
+        skip = !!d.skip?.(this as T);
       } catch {
         skip = true; // fail closed; the page's own write below always happens
       }
