@@ -78,7 +78,11 @@ export class Timer {
         } catch (error) {
           // One throwing event must not stop the frame loop: the remaining
           // actions still have to run and the next frame must be scheduled.
-          this.onError?.(error);
+          try {
+            this.onError?.(error);
+          } catch (e) {
+            // a failing reporter (e.g. a user logger) must not stop playback
+          }
         }
       } else {
         break;
