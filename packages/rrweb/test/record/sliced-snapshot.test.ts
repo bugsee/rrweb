@@ -214,6 +214,96 @@ describe('sliced full snapshot', () => {
     expect(replay(events)).toBe(expected());
   });
 
+  it('records the content of an element whose block was lifted after it was serialized as a placeholder (P28)', async () => {
+    page(4, 50);
+    document.getElementById('s0')!.classList.add('blk');
+    const hidden = document.getElementById('s0')!.textContent!;
+    start({ budgetMs: 0 });
+    await untilSerialized(document.getElementById('s0')!);
+    document.getElementById('s0')!.classList.remove('blk');
+    await untilSnapshot();
+    expect(JSON.stringify(full()[0])).not.toContain('w0x');
+    await tick();
+    expect(JSON.stringify(events)).toContain(hidden.match(/w\d+x/)![0]);
+    expect(replay(events)).toBe(expected());
+  });
+
+  it('records a click on a node the pass had not serialized yet with the id the node has once it did (P28)', async () => {
+    page(4, 50);
+    start({ budgetMs: 0 });
+    const target = document.getElementById('p3-49')!;
+    expect(record.mirror.hasNode(target)).toBe(false);
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await untilSnapshot();
+    await tick();
+    const clicks = events.filter(
+      (e) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.MouseInteraction,
+    );
+    expect(clicks.length).toBeGreaterThan(0);
+    const click = clicks[clicks.length - 1].data as { id: number };
+    expect(click.id).toBe(record.mirror.getId(target));
+    expect(click.id).not.toBe(-1);
+  });
+
+  it('records clicks on nodes the pass had and had not serialized yet in their order, and drops an input the snapshot has (P28)', async () => {
+    page(4, 50);
+    document
+      .getElementById('s3')!
+      .insertAdjacentHTML('beforeend', '<input id="in3" type="text">');
+    start({ budgetMs: 0 });
+    const early = document.getElementById('p0-0')!; // serialized first
+    const late = document.getElementById('p3-49')!;
+    expect(record.mirror.hasNode(early)).toBe(true);
+    early.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    late.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    // a change made during the pass: its mutation is emitted when the pass unlocks, before the held events are released
+    document.getElementById('s0')!.appendChild(document.createElement('i'));
+    const input = document.getElementById('in3') as HTMLInputElement;
+    input.value = 'typed';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await untilSnapshot();
+    await tick();
+    const ids = events
+      .filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          (e.data.source === IncrementalSource.MouseInteraction ||
+            e.data.source === IncrementalSource.Input),
+      )
+      .map((e) => (e.data as { id: number }).id);
+    expect(ids).not.toContain(-1);
+    expect(ids).toContain(record.mirror.getId(late));
+    expect(ids).toContain(record.mirror.getId(early));
+    // an input on a node not serialized yet is not recorded: the snapshot has the value
+    expect(ids).not.toContain(record.mirror.getId(input));
+    expect(JSON.stringify(full()[0])).toContain('typed');
+    // the clicks keep their order (the early one was held with the pass's events, the late one waited for its id)
+    expect(ids.indexOf(record.mirror.getId(early))).toBeLessThan(
+      ids.indexOf(record.mirror.getId(late)),
+    );
+  });
+
+  it('keeps a click on an unserialized node for a pass that outlasts the await deadline (P28)', async () => {
+    page(4, 50);
+    start({ budgetMs: 0, maxDurationMs: 10000 });
+    const late = document.getElementById('p3-49')!;
+    late.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 1300)); // past AWAIT_MS, the pass stalled
+    expect(full()).toHaveLength(0);
+    await untilSnapshot();
+    await tick();
+    const ids = events
+      .filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          e.data.source === IncrementalSource.MouseInteraction,
+      )
+      .map((e) => (e.data as { id: number }).id);
+    expect(ids).toEqual([record.mirror.getId(late)]);
+  });
+
   it('re-checks the whole tree when a selector depends on siblings', async () => {
     const opts = { ...OPTS, maskTextSelector: '.mk ~ p' };
     page(4, 50);

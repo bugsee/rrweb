@@ -16,10 +16,20 @@ import {
 } from 'rrweb-snapshot';
 
 /** Apply one mutation event the way the replayer does: removes, then adds (each waits for its parent and next sibling), texts, attributes. */
-function applyMutation(doc: Document, mirror: Mirror, m: mutationData) {
+function applyMutation(
+  doc: Document,
+  mirror: Mirror,
+  m: mutationData,
+  strict: boolean,
+) {
   for (const r of m.removes) {
     const n = mirror.getNode(r.id);
     if (!n) continue;
+    // strict, as the replayer: a removal naming another parent than the node's only unmaps it
+    if (strict && n.parentNode !== mirror.getNode(r.parentId)) {
+      mirror.removeNodeFromMap(n);
+      continue;
+    }
     n.parentNode?.removeChild(n);
     mirror.removeNodeFromMap(n);
   }
@@ -68,7 +78,7 @@ function applyMutation(doc: Document, mirror: Mirror, m: mutationData) {
   }
 }
 
-export function replay(events: eventWithTime[]): string {
+export function replay(events: eventWithTime[], strict = false): string {
   let doc: Document | null = null;
   let mirror = new Mirror();
   for (const e of events) {
@@ -86,7 +96,7 @@ export function replay(events: eventWithTime[]): string {
       e.type === EventType.IncrementalSnapshot &&
       e.data.source === IncrementalSource.Mutation
     ) {
-      applyMutation(doc, mirror, e.data);
+      applyMutation(doc, mirror, e.data, strict);
     }
   }
   if (!doc) throw new Error('no full snapshot recorded');

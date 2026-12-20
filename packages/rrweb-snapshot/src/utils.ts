@@ -168,6 +168,12 @@ export function stringifyRule(rule: CSSRule, sheetHref: string | null): string {
     let ruleStringified = rule.cssText;
     if (isCSSStyleRule(rule) && hasAllProperty(rule, ruleStringified)) {
       ruleStringified = stringifyStyleRuleDeclarations(rule) || ruleStringified;
+    } else if (
+      !isCSSStyleRule(rule) &&
+      ruleStringified.includes('-webkit-locale')
+    ) {
+      // a nested `all` is expanded in a grouping rule (with `-webkit-locale`)
+      ruleStringified = stringifyGroupingRule(rule, ruleStringified);
     }
     if (isCSSStyleRule(rule) && rule.selectorText.includes(':')) {
       // Safari does not escape selectors with : properly
@@ -178,6 +184,35 @@ export function stringifyRule(rule: CSSRule, sheetHref: string | null): string {
       return absolutifyURLs(ruleStringified, sheetHref);
     }
     return ruleStringified;
+  }
+}
+
+/** The nested rules with `all` of a grouping rule rebuilt in its `cssText`, which is kept when none is. */
+function stringifyGroupingRule(rule: CSSRule, cssText: string): string {
+  try {
+    const children = (rule as CSSGroupingRule).cssRules;
+    if (!children) return cssText;
+    let out = '';
+    let pos = 0;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      const text = child.cssText;
+      let rebuilt = text;
+      if (isCSSStyleRule(child)) {
+        if (hasAllProperty(child, text))
+          rebuilt = stringifyStyleRuleDeclarations(child) || text;
+      } else if (text.includes('-webkit-locale')) {
+        rebuilt = stringifyGroupingRule(child, text);
+      }
+      if (rebuilt === text) continue;
+      const at = cssText.indexOf(text, pos);
+      if (at < 0) return cssText;
+      out += cssText.slice(pos, at) + rebuilt;
+      pos = at + text.length;
+    }
+    return pos ? out + cssText.slice(pos) : cssText;
+  } catch (e) {
+    return cssText;
   }
 }
 
