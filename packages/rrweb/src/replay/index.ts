@@ -863,7 +863,12 @@ export class Replayer {
         break;
       case EventType.IncrementalSnapshot:
         castFn = () => {
-          this.applyIncremental(event, isSync);
+          try {
+            this.applyIncremental(event, isSync);
+          } catch (error) {
+            // the skip-inactive bookkeeping below must still run
+            this.warn('An incremental event failed to replay', error);
+          }
           if (isSync) {
             // do not check skip in sync
             return;

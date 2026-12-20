@@ -143,6 +143,26 @@ describe('replay stability (RP1)', () => {
     });
   });
 
+  it('a throwing incremental event still runs the skip-inactive bookkeeping', async () => {
+    const result = await page.evaluate(`(async () => {
+      const click = (t) => ({ type: 3, data: { source: 2, type: 2, id: 5, x: 1, y: 1 }, timestamp: T + t });
+      const events = [meta(0), snap(0, page([])), click(100), click(60000)];
+      const replayer = new rrweb.Replayer(events, { showWarning: false, skipInactive: true });
+      let skipStarts = 0;
+      replayer.on('skip-start', () => skipStarts++);
+      const original = replayer.applyIncremental.bind(replayer);
+      replayer.applyIncremental = (e, isSync) => {
+        if (e.timestamp === T + 100) throw new Error('boom');
+        return original(e, isSync);
+      };
+      replayer.play();
+      await new Promise((r) => setTimeout(r, 600));
+      replayer.pause();
+      return skipStarts;
+    })()`);
+    expect(result).toBe(1);
+  });
+
   it('a seek past a throwing event still applies the later events', async () => {
     const result = await page.evaluate(`(async () => {
       const events = [
