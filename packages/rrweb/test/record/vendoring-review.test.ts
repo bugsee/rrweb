@@ -460,6 +460,70 @@ describe('P25: sliced revalidation gaps', () => {
     });
   });
 
+  describe('a revalidation with the rule and the raw value unchanged keeps what the rule made', () => {
+    // a mask that is not idempotent: asked about its own output it gives something else
+    const count = (v: string) => `[${v.length}]`;
+    const reverse = (v: string) => v.split('').reverse().join('');
+    for (const [label, fn, out] of [
+      ['a length mask', count, '[11]'],
+      ['a reversing mask', reverse, 'eulavterces'],
+    ] as const) {
+      it(`attribute, ${label}: an unrelated change re-checks the element's attributes`, async () => {
+        document.body.innerHTML = `<section id="s0"><a id="l" title="secretvalue">l</a>${rows()}</section>`;
+        start({
+          sliceSnapshot: { budgetMs: 0 },
+          maskAttributeFn: (name: string, v: string) =>
+            name === 'title' && v ? fn(v) : v,
+        });
+        const link = document.getElementById('l')!;
+        await waitFor(link);
+        link.setAttribute('data-x', '1');
+        await settle();
+        expect(full()).toHaveLength(1);
+        expect(all()).not.toContain('secretvalue');
+        expect(all()).toContain(out);
+        expect(all()).not.toContain(fn(out));
+      });
+
+      it(`input value, ${label}: an unrelated change re-checks the field`, async () => {
+        document.body.innerHTML = `<section id="s0"><input id="i" type="text">${rows()}</section>`;
+        const input = document.getElementById('i') as HTMLInputElement;
+        input.value = 'secretvalue';
+        start({
+          sliceSnapshot: { budgetMs: 0 },
+          maskInputOptions: { text: true },
+          maskInputFn: (text: string) => fn(text),
+        });
+        await waitFor(input);
+        input.setAttribute('data-x', '1');
+        await settle();
+        expect(full()).toHaveLength(1);
+        expect(all()).not.toContain('secretvalue');
+        expect(all()).toContain(out);
+        expect(all()).not.toContain(fn(out));
+      });
+    }
+
+    it('input value: a rule that reads the element does not relax a redaction when its class is removed', async () => {
+      document.body.innerHTML = `<section id="s0"><input id="i" class="private" type="text">${rows()}</section>`;
+      const input = document.getElementById('i') as HTMLInputElement;
+      input.value = 'SECRET';
+      start({
+        sliceSnapshot: { budgetMs: 0 },
+        maskInputOptions: { text: true },
+        maskInputFn: (text: string, el: HTMLElement) =>
+          el.classList.contains('private')
+            ? '***'
+            : (el as HTMLInputElement).value,
+      });
+      await waitFor(input);
+      input.classList.remove('private');
+      await settle();
+      expect(full()).toHaveLength(1);
+      expect(all()).not.toContain('SECRET');
+    });
+  });
+
   it('runs the input rule once for a field it revalidates', async () => {
     document.body.innerHTML = `<section id="s0"><input id="c" type="checkbox" value="v">${rows()}</section>`;
     let valueCalls = 0;

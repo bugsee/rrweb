@@ -2076,6 +2076,7 @@ export function revalidateSerialized(
         if (
           typeof prior === 'string' &&
           prior !== plain &&
+          prior !== masked && // already what the rule makes of the raw value: asked again, a mask would change it
           (slice.maskedAttributes?.get(el)?.has(key) ?? !slice.maskedAttributes)
         ) {
           next = maskTransformed(maskAttributeFn, name, prior, el);
@@ -2154,13 +2155,12 @@ export function revalidateSerialized(
       // field has no value, as the serializer gives it.
       const stored = meta.attributes.value;
       const live = (el as HTMLInputElement).value;
-      if (!live) delete meta.attributes.value;
-      else {
-        const next = resolveInputValue({
+      const ask = (value: string) =>
+        resolveInputValue({
           element: el,
           type: getInputType(el),
           tagName,
-          value: stored,
+          value,
           maskInputOptions,
           maskInputFn,
           unmaskInputSelector,
@@ -2168,9 +2168,18 @@ export function revalidateSerialized(
           // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
           maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
         });
-        // (and not the live value, which the rule of an earlier pass may have been undone to: see the attributes)
-        if (next !== stored && (next !== live || stored === live))
-          meta.attributes.value = next;
+      if (!live) delete meta.attributes.value;
+      else if (stored === live) {
+        const next = ask(live);
+        if (next !== live) meta.attributes.value = next;
+      } else {
+        const ofLive = ask(live);
+        // what the rule makes of the live value is what is held: left as it is (asked again, a mask would change it)
+        if (ofLive !== stored) {
+          const next = ask(stored);
+          // not the live value back (a mask that undoes itself, or that reads the element: it only tightens)
+          if (next !== stored && next !== live) meta.attributes.value = next;
+        }
       }
     }
   };
