@@ -204,38 +204,65 @@ export function transformAttribute(
   element: HTMLElement,
   maskAttributeFn: MaskAttributeFn | undefined,
 ): string | null {
+  const plain = transformAttributePlain(doc, tagName, name, value);
+  return maskTransformed(maskAttributeFn, name, plain, element);
+}
+
+/**
+ * Bugsee (P19): the attribute value as it is recorded with no masking rule: URLs made absolute, `style` with its
+ * `url()`s absolutified. Callers that need both this and the masked value compute it once and pass it to
+ * {@link maskTransformed}.
+ */
+export function transformAttributePlain(
+  doc: Document,
+  tagName: Lowercase<string>,
+  name: Lowercase<string>,
+  value: string | null,
+): string | null {
   if (!value) {
     return value;
   }
 
+  let result: string | null = value;
   // relative path in attribute
   if (
     name === 'src' ||
     (name === 'href' && !(tagName === 'use' && value[0] === '#'))
   ) {
     // href starts with a # is an id pointer for svg
-    return absoluteToDoc(doc, value);
+    result = absoluteToDoc(doc, value);
   } else if (name === 'xlink:href' && value[0] !== '#') {
     // xlink:href starts with # is an id pointer
-    return absoluteToDoc(doc, value);
+    result = absoluteToDoc(doc, value);
   } else if (name === 'background' && ['table', 'td', 'th'].includes(tagName)) {
-    return absoluteToDoc(doc, value);
+    result = absoluteToDoc(doc, value);
   } else if (name === 'srcset') {
-    return getAbsoluteSrcsetString(doc, value);
+    result = getAbsoluteSrcsetString(doc, value);
   } else if (name === 'style') {
-    return absolutifyURLs(value, getHref(doc));
+    result = absolutifyURLs(value, getHref(doc));
   } else if (tagName === 'object' && name === 'data') {
-    return absoluteToDoc(doc, value);
+    result = absoluteToDoc(doc, value);
   }
 
-  // Custom attribute masking: lets a caller redact attribute values that can leak user content
-  // (e.g. placeholder / title / aria-label / value). Applied after the URL/style transforms above so
-  // links and stylesheets remain resolvable.
-  if (typeof maskAttributeFn === 'function') {
-    return maskAttributeFn(name, value, element);
-  }
+  return result;
+}
 
-  return value;
+/**
+ * Bugsee (P19): apply `maskAttributeFn` to a value already run through {@link transformAttributePlain}. It runs AFTER
+ * the URL / style transform, so it sees what would be recorded: the ABSOLUTE URL (a relative one resolved against the
+ * document, as the replayer needs it), never the raw attribute. Every path that applies a rule (snapshot, mutation,
+ * P10/P11 revalidation, `remaskHeld`) uses this, so they agree. An empty value is never passed to the function.
+ */
+export function maskTransformed(
+  maskAttributeFn: MaskAttributeFn | undefined,
+  name: Lowercase<string>,
+  plain: string | null,
+  element: HTMLElement,
+): string | null {
+  if (plain && typeof maskAttributeFn === 'function') {
+    return maskAttributeFn(name, plain, element);
+  }
+  return plain;
 }
 
 export function ignoreAttribute(
@@ -359,7 +386,11 @@ export function classMatchesRegex(
   if (!node) return false;
   if (node.nodeType !== node.ELEMENT_NODE) {
     if (!checkAncestors) return false;
-    return classMatchesRegex(dom.parentNode(node), regex, checkAncestors);
+    return classMatchesRegex(
+      dom.parentNode(node) ?? (isShadowRoot(node) ? dom.host(node) : null),
+      regex,
+      checkAncestors,
+    );
   }
 
   for (let eIndex = (node as HTMLElement).classList.length; eIndex--; ) {
@@ -369,7 +400,28 @@ export function classMatchesRegex(
     }
   }
   if (!checkAncestors) return false;
-  return classMatchesRegex(dom.parentNode(node), regex, checkAncestors);
+  return classMatchesRegex(
+    dom.parentNode(node) ?? (isShadowRoot(node) ? dom.host(node) : null),
+    regex,
+    checkAncestors,
+  );
+}
+
+/**
+ * Bugsee (P19): the element a node belongs to for a privacy decision: the node itself if it is an element, else its
+ * parent element; for a node directly under a shadow root (and for a shadow root) the shadow host, which is what a
+ * block / mask rule on the light tree reaches (`dom.parentElement` is null there).
+ */
+export function parentElementOrHost(node: Node | null): HTMLElement | null {
+  if (!node) return null;
+  if (node.nodeType === node.ELEMENT_NODE) return node as HTMLElement;
+  const el = dom.parentElement(node);
+  if (el) return el;
+  if (isShadowRoot(node)) return dom.host(node) as HTMLElement | null;
+  const parent = dom.parentNode(node);
+  return parent && isShadowRoot(parent)
+    ? (dom.host(parent) as HTMLElement | null)
+    : null;
 }
 
 /** Does an element's own class list match a regex? (leaf check, no ancestor walk) */
@@ -931,7 +983,7 @@ function serializeTextNode(
   }
   if (!isStyle && !isScript && textContent && needsMask) {
     textContent = maskTextFn
-      ? maskTextFn(textContent, dom.parentElement(n))
+      ? maskTextFn(textContent, parentElementOrHost(n))
       : textContent.replace(/[\S]/g, '*');
   }
 
@@ -1239,7 +1291,15 @@ function serializeElementNode(
     };
   }
   // iframe
-  if (tagName === 'iframe' && !keepIframeSrcFn(attributes.src as string)) {
+  // `keepIframeSrcFn` sees the absolute URL, unmasked, here and in the mutation path (P19)
+  if (
+    tagName === 'iframe' &&
+    !keepIframeSrcFn(
+      (maskAttributeFn
+        ? transformAttributePlain(doc, tagName, 'src', n.getAttribute('src'))
+        : attributes.src) as string,
+    )
+  ) {
     if (!(n as HTMLIFrameElement).contentDocument) {
       // we can't record it directly as we can't see into it
       // preserve the src attribute so a decision can be taken at replay time
@@ -1809,7 +1869,7 @@ export function revalidateSerialized(
   const maskText = (n: Node, serialized: serializedNodeWithId) => {
     const text = dom.textContent(n) || '';
     (serialized as { textContent: string }).textContent = maskTextFn
-      ? maskTextFn(text, dom.parentElement(n))
+      ? maskTextFn(text, parentElementOrHost(n))
       : text.replace(/[\S]/g, '*');
   };
   const toPlaceholder = (
@@ -1895,35 +1955,29 @@ export function revalidateSerialized(
     for (let i = 0; i < el.attributes.length; i++) {
       const attr = el.attributes[i];
       const name = toLowerCase(attr.name);
-      if (typeof meta.attributes[attr.name] !== 'string') continue;
+      // an iframe `src` is serialized as `rr_src` (its `src` is dropped): re-checked as `src`, stored under `rr_src`
+      const key =
+        name === 'src' &&
+        tagName === 'iframe' &&
+        typeof meta.attributes.src !== 'string' &&
+        typeof meta.attributes.rr_src === 'string'
+          ? 'rr_src'
+          : attr.name;
+      if (typeof meta.attributes[key] !== 'string') continue;
       if (name === 'value' && isField) continue; // the live value, below
       // Only tightens: the live value replaces the serialized one only when redaction is required now (the
       // masking function changes it). Otherwise the serialized value stays, even if a policy now allows more.
       if (!maskAttributeFn) continue;
-      const masked = transformAttribute(
-        doc,
-        tagName,
-        name,
-        attr.value,
-        el,
-        maskAttributeFn,
-      );
-      const plain = transformAttribute(
-        doc,
-        tagName,
-        name,
-        attr.value,
-        el,
-        undefined,
-      );
+      const plain = transformAttributePlain(doc, tagName, name, attr.value);
+      const masked = maskTransformed(maskAttributeFn, name, plain, el);
       if (masked !== plain) {
-        meta.attributes[attr.name] = masked;
+        meta.attributes[key] = masked;
         // P17: kept as a redaction made when serializing is (see the `else` branch): a later revalidation must not
         // apply an element-aware rule to it again
         if (slice.maskedAttributes) {
           let names = slice.maskedAttributes.get(el);
           if (!names) slice.maskedAttributes.set(el, (names = new Set()));
-          names.add(attr.name);
+          names.add(key);
         }
       } else {
         // The value changed since it was serialized: that the live value needs no redaction says nothing about the
@@ -1932,24 +1986,21 @@ export function revalidateSerialized(
         // is not idempotent then changes a redaction, never reveals).
         // Only for a value serialized in the clear: one redacted (or rewritten) then keeps its redaction, whatever an
         // element-aware rule (which may read the live attribute, not its argument) says now.
-        const stored = meta.attributes[attr.name] as string;
-        if (
-          stored !== plain &&
-          !slice.maskedAttributes?.get(el)?.has(attr.name)
-        ) {
-          const restricted = transformAttribute(
+        const stored = meta.attributes[key];
+        if (stored !== plain && !slice.maskedAttributes?.get(el)?.has(key)) {
+          const storedPlain = transformAttributePlain(
             doc,
             tagName,
             name,
             stored,
-            el,
-            maskAttributeFn,
           );
-          if (
-            restricted !==
-            transformAttribute(doc, tagName, name, stored, el, undefined)
-          )
-            meta.attributes[attr.name] = restricted;
+          const restricted = maskTransformed(
+            maskAttributeFn,
+            name,
+            storedPlain,
+            el,
+          );
+          if (restricted !== storedPlain) meta.attributes[key] = restricted;
         }
       }
     }

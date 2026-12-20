@@ -253,8 +253,16 @@ export function contains(n: Node, other: Node): boolean {
   return getUntaintedMethod('Node', n, 'contains')(other);
 }
 
+// Hot path (`isBlocked` walks shadow hosts): the untainted method is looked up once, with no per-call cache key or bind.
+let untaintedGetRootNode: ((this: Node) => Node) | undefined;
 export function getRootNode(n: Node): Node {
-  return getUntaintedMethod('Node', n, 'getRootNode')();
+  if (!untaintedGetRootNode) {
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const m = getUntaintedPrototype('Node').getRootNode;
+    if (typeof m !== 'function') return n.getRootNode();
+    untaintedGetRootNode = m as (this: Node) => Node;
+  }
+  return untaintedGetRootNode.call(n);
 }
 
 export function host(n: ShadowRoot): Element | null {

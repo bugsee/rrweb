@@ -72,6 +72,16 @@ export type SlimDOMOptions = Partial<{
 
 export type MaskTextFn = (text: string, element: HTMLElement | null) => string;
 export type MaskInputFn = (text: string, element: HTMLElement) => string;
+/**
+ * Redacts an attribute value. Contract (Bugsee P19):
+ * - it receives the value as it would be recorded: for `href`, `src`, `xlink:href`, `background`, `object data` the
+ *   ABSOLUTE URL; for `style` the string with its `url()`s absolutified; `srcset` as ONE absolutified string that the
+ *   function must parse itself. An iframe `src` is passed as `src` (also when it is recorded as `rr_src`). Empty
+ *   values are not passed.
+ * - a `style` the function changes is emitted as the full string, never as a compact style diff.
+ * - it is called for every such attribute, so large values (a `data:` URI in `src`, a long `style`) reach it too.
+ * - it may be called again on a value it already returned (re-checks only tighten), so it should be idempotent.
+ */
 export type MaskAttributeFn = (
   key: string,
   value: string,

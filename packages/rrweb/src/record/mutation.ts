@@ -1,6 +1,7 @@
 import {
   serializeNodeWithId,
-  transformAttribute,
+  transformAttributePlain,
+  maskTransformed,
   IGNORED_NODE,
   ignoreAttribute,
   isShadowRoot,
@@ -108,6 +109,12 @@ export default class MutationBuffer {
     Record<string, string | null>
   >();
   private attributes: attributeCursor[] = [];
+  /**
+   * P19: attribute records whose `style` was redacted by `maskAttributeFn` (or rewritten by it): the compact style diff
+   * is built from the live CSSOM values, which the function never saw, so such a record is emitted as the masked
+   * string instead.
+   */
+  private styleMasked = new WeakSet<attributeCursor>();
   private attributeMap = new WeakMap<Node, attributeCursor>();
   private removes: removedNodeMutation[] = [];
   private mapRemoves: Node[] = [];
@@ -641,15 +648,21 @@ export default class MutationBuffer {
           delete a.attributes[name]; // the choice of a select masked now
           continue;
         }
-        if (typeof captured !== 'string' || !captured || name === 'style')
+        if (
+          typeof captured !== 'string' ||
+          !captured ||
+          (name === 'style' && !this.maskAttributeFn)
+        )
           continue;
-        const attr = toLowerCase(name);
+        // an iframe `src` kept as `rr_src` is checked as `src`, as when captured
+        const attr =
+          name === 'rr_src' && tagName === 'iframe' ? 'src' : toLowerCase(name);
         const raw = rawOf && name in rawOf ? rawOf[name] : null;
         // the value as captured with no masking rule at all
         const plain =
           raw === null
             ? null
-            : transformAttribute(this.doc, tagName, attr, raw, el, undefined);
+            : transformAttributePlain(this.doc, tagName, attr, raw);
         if (
           name === 'value' &&
           ['input', 'textarea', 'select', 'option'].includes(tagName)
@@ -669,23 +682,19 @@ export default class MutationBuffer {
               inMaskRegion: () => this.inMaskRegion(el),
             });
             if (!this.maskAttributeFn) return resolved;
-            const viaFn = transformAttribute(
+            const plainResolved = transformAttributePlain(
               this.doc,
               tagName,
               'value',
               resolved,
-              el,
-              this.maskAttributeFn,
             );
-            return viaFn !==
-              transformAttribute(
-                this.doc,
-                tagName,
-                'value',
-                resolved,
-                el,
-                undefined,
-              )
+            const viaFn = maskTransformed(
+              this.maskAttributeFn,
+              'value',
+              plainResolved,
+              el,
+            );
+            return viaFn !== plainResolved
               ? viaFn ?? '' // redacted: an absent value is an empty one
               : resolved;
           };
@@ -695,13 +704,13 @@ export default class MutationBuffer {
         if (!this.maskAttributeFn) continue;
         const fn = this.maskAttributeFn;
         const mask = (v: string) => {
-          const masked = transformAttribute(this.doc, tagName, attr, v, el, fn);
-          return masked !==
-            transformAttribute(this.doc, tagName, attr, v, el, undefined)
-            ? masked ?? ''
-            : v;
+          const vPlain = transformAttributePlain(this.doc, tagName, attr, v);
+          const masked = maskTransformed(fn, attr, vPlain, el);
+          return masked !== vPlain ? masked ?? '' : v;
         };
         a.attributes[name] = tighten(captured, raw, plain, mask);
+        if (name === 'style' && a.attributes[name] !== captured)
+          this.styleMasked.add(a);
       }
     }
   }
@@ -1037,7 +1046,10 @@ export default class MutationBuffer {
             const unchangedAsStr = JSON.stringify(attribute._unchangedStyles);
             // check if the style diff is actually shorter than the regular string based mutation
             // (which was the whole point of #464 'compact style mutation').
-            if (diffAsStr.length < attributes.style.length) {
+            if (
+              diffAsStr.length < attributes.style.length &&
+              !this.styleMasked.has(attribute)
+            ) {
               // also: CSSOM fails badly when var() is present on shorthand properties, so only proceed with
               // the compact style mutation if these have all been accounted for
               if (
@@ -1753,10 +1765,21 @@ export default class MutationBuffer {
         }
 
         let item = this.attributeMap.get(m.target);
+        // P19: the name the attribute is transformed and masked under: an iframe `src` kept as `rr_src` is still
+        // `src` to `maskAttributeFn`, with the absolute URL, as in the snapshot
+        const transformName = toLowerCase(attributeName);
         if (
           tagNameLower === 'iframe' &&
           attributeName === 'src' &&
-          !this.keepIframeSrcFn(value as string)
+          // `keepIframeSrcFn` sees the absolute, unmasked URL, as in the snapshot
+          !this.keepIframeSrcFn(
+            transformAttributePlain(
+              this.doc,
+              tagNameLower,
+              'src',
+              value,
+            ) as string,
+          )
         ) {
           if (!(target as HTMLIFrameElement).contentDocument) {
             // we can't record it directly as we can't see into it
@@ -1789,16 +1812,25 @@ export default class MutationBuffer {
 
         if (!ignoreAttribute(tagNameLower, attributeName, value)) {
           // overwrite attribute if the mutations was triggered in same time
-          item.attributes[attributeName] = transformAttribute(
+          const plainValue = transformAttributePlain(
             this.doc,
             tagNameLower,
-            toLowerCase(attributeName),
+            transformName,
             value,
-            target,
-            this.maskAttributeFn,
           );
+          const maskedValue = maskTransformed(
+            this.maskAttributeFn,
+            transformName,
+            plainValue,
+            target,
+          );
+          item.attributes[attributeName] = maskedValue;
           if (this.mayHold())
             this.setRawAttribute(item, attributeName, rawValue);
+          // P19: `maskAttributeFn` saw the style string (URLs absolutified); the compact diff below is built from the
+          // live CSSOM values it never saw, so a style the function changed is sent as that string
+          if (attributeName === 'style' && maskedValue !== plainValue)
+            this.styleMasked.add(item);
           if (attributeName === 'style') {
             const old = this.doc.createElement('span');
             if (m.oldValue) {
