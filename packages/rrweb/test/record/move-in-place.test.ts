@@ -632,4 +632,30 @@ describe('moves in place: review of the SDK vendoring of P13-P16 (P17)', () => {
     await settle();
     expect(replay(events, true)).toBe(expectedFor(OPTS));
   });
+
+  // review of P29: the drain runs the page's mask functions; one that throws must not leave the buffers locked
+  it('a mask function that throws while a synchronous checkout drains is reported, and recording goes on', async () => {
+    page(6);
+    const errors: unknown[] = [];
+    start({
+      moveInPlace: false,
+      errorHandler: (e: unknown) => {
+        errors.push(e);
+        return true;
+      },
+      maskTextFn: (v: string) => {
+        if (v === 'boom' && !errors.length) throw new Error('mask'); // the drain's call only
+        return v.replace(/\S/g, '*');
+      },
+    });
+    await settle();
+    $('i0').querySelector('span')!.firstChild!.textContent = 'boom';
+    expect(() => record.takeFullSnapshot(true)).not.toThrow();
+    await settle();
+    expect(errors.length).toBeGreaterThan(0);
+    // recording was not left locked: a later change is recorded
+    $('i1').querySelector('u')!.textContent = 'later';
+    await settle();
+    expect(JSON.stringify(events.slice(-3))).toContain('later');
+  });
 });

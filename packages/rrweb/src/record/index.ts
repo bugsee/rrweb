@@ -394,6 +394,15 @@ function record<T = eventWithTime>(
     }
     armAwaitTimer();
   };
+  // the leading interactions whose nodes all have ids (the rest wait for their node, or their deadline)
+  const releaseReadyInteractions = () => {
+    while (
+      awaiting.length &&
+      !awaiting[0].nodes.some((n) => mirror.getId(n) === -1)
+    )
+      awaiting.shift()?.emit();
+    armAwaitTimer();
+  };
   releaseInteractions = () => {
     if (awaiting.length) flushAwaiting(true);
   };
@@ -606,12 +615,23 @@ function record<T = eventWithTime>(
         // P29: the snapshot is of the live page, so it covers everything pending: what the buffers hold (a coalesced or
         // sliced batch) and the records the observers have not delivered yet (a change in the task of this checkout).
         // Sent after it, either would name the parent a node had before, and the replay would build the node twice.
-        // Two rounds: a drain can hand an add over to another buffer, which the discard then drops too.
-        mutationBuffers.forEach((buf) => {
-          buf.lock();
-          buf.drainRecords();
-        });
-        mutationBuffers.forEach((buf) => buf.discardPending());
+        // Every buffer is locked before any drains (a drain can stop a shadow observer, whose flush must not emit), a
+        // drain can hand an add to another buffer, which the discard then drops too. A drain runs the page's mask
+        // functions: one that throws is reported, and the buffer is discarded all the same.
+        setNewBuffersLocked(true);
+        try {
+          mutationBuffers.forEach((buf) => buf.lock());
+          mutationBuffers.forEach((buf) => {
+            try {
+              buf.drainRecords();
+            } catch (e) {
+              reportError(e);
+            }
+          });
+          mutationBuffers.forEach((buf) => buf.discardPending());
+        } finally {
+          setNewBuffersLocked(false);
+        }
       }
 
       // When we take a full snapshot, old tracked StyleSheets need to be removed.
@@ -752,7 +772,7 @@ function record<T = eventWithTime>(
       }
       failedPasses = 0;
       // P15: interactions that waited for the ids of a batch the snapshot covered have them now
-      if (awaiting.length) flushAwaiting(false);
+      releaseReadyInteractions();
       // a retry after a failed pass is paired with the Meta of the first attempt: the viewport may have changed since
       // (its resizes were dropped with the rest while there was no baseline)
       const width = getWindowWidth();
