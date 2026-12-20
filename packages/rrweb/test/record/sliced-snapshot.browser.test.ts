@@ -208,6 +208,36 @@ describe('sliced full snapshot (real browser)', function () {
     await page.close();
   });
 
+  it('applies the input rule of now to a clear value an iframe attach captured (P25)', async () => {
+    const { page, events, finish, settle } = await open(
+      `<iframe id="fr" srcdoc="<input id='i' class='open' type='text'><script>document.getElementById('i').value = 'IFRAME-' + 'SECRET'</script>"></iframe>${rows(
+        400,
+      )}`,
+      { maskInputOptions: { text: true }, unmaskInputSelector: '.open' },
+    );
+    // the iframe's document is attached (its input captured in the clear) while the pass holds events
+    await page.waitForFunction(
+      () =>
+        (document.getElementById('fr') as HTMLIFrameElement).contentDocument
+          ?.readyState === 'complete',
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    expect(
+      events.filter((e) => e.type === EventType.FullSnapshot),
+    ).toHaveLength(0);
+    await page.evaluate(() => {
+      const input = (
+        document.getElementById('fr') as HTMLIFrameElement
+      ).contentDocument!.getElementById('i') as HTMLInputElement;
+      input.classList.remove('open');
+      input.value = '*'; // the default mask maps `*` to `*`
+    });
+    await settle();
+    await finish();
+    expect(JSON.stringify(events)).not.toContain('IFRAME-SECRET');
+    await page.close();
+  });
+
   it('keeps an edit to a stylesheet that is not inlined', async () => {
     const { page, events, finish, settle } = await open(rows(400), {
       inlineStylesheet: false,

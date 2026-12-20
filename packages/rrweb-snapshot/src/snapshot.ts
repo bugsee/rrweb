@@ -75,12 +75,20 @@ export function genId(): number {
   return _id++;
 }
 
-function getValidTagName(element: HTMLElement): Lowercase<string> {
-  if (element instanceof HTMLFormElement) {
-    return 'form';
-  }
-
-  const processedTagName = toLowerCase(element.tagName);
+let tagNameGetter: ((this: Element) => string) | undefined;
+/**
+ * The tag name as the prototype's getter says: `element.tagName` of a `<form>` is shadowed by a control named
+ * `tagName` (named access), and `instanceof HTMLFormElement` is false for a form of another realm (an iframe).
+ */
+export function getValidTagName(element: HTMLElement): Lowercase<string> {
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  tagNameGetter ??= Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    'tagName',
+  )?.get;
+  const processedTagName = toLowerCase(
+    tagNameGetter ? tagNameGetter.call(element) : element.tagName,
+  );
 
   if (tagNameRegex.test(processedTagName)) {
     // if the tag name is odd and we cannot extract
@@ -1944,6 +1952,7 @@ export function revalidateSerialized(
     maskAttributeFn,
   } = options;
   const maskCache = createMaskCache(); // the decisions of the pass are stale: that is the point
+  const rechecked = new Set<Node>(); // an element that is an attribute root and in a walked subtree is checked once
   const maskText = (n: Node, serialized: serializedNodeWithId) => {
     const text = dom.textContent(n) || '';
     (serialized as { textContent: string }).textContent = maskTextFn
@@ -2013,21 +2022,30 @@ export function revalidateSerialized(
     el: HTMLElement,
     meta: serializedElementNodeWithId,
   ) => {
+    // (the rule is composed with what is held: applied twice to its own output, a transforming mask would undo itself)
+    if (rechecked.has(el)) return;
+    rechecked.add(el);
     const tagName = getValidTagName(el);
     const isField = ['input', 'textarea', 'select'].includes(tagName);
     if (maskAttributeFn) {
       for (const key of Object.keys(meta.attributes)) {
         // DOM-backed attributes only: not the serializer's own (`_cssText`, `rr_*`) nor those read from properties
+        // (an iframe `src` serialized as `rr_src` is checked as `src`: the attribute it came from)
+        const iframeSrc =
+          key === 'rr_src' &&
+          tagName === 'iframe' &&
+          typeof meta.attributes.src !== 'string';
         if (
           key[0] === '_' ||
-          key.startsWith('rr_') ||
+          (key.startsWith('rr_') && !iframeSrc) ||
           key === 'value' ||
           key === 'checked' ||
           key === 'selected' ||
           typeof meta.attributes[key] !== 'string'
         )
           continue;
-        if (!el.hasAttribute(key)) delete meta.attributes[key];
+        if (!el.hasAttribute(iframeSrc ? 'src' : key))
+          delete meta.attributes[key];
       }
     }
     for (let i = 0; i < el.attributes.length; i++) {
@@ -2049,7 +2067,20 @@ export function revalidateSerialized(
       const plain = transformAttributePlain(doc, tagName, name, attr.value);
       const masked = maskTransformed(maskAttributeFn, name, plain, el);
       if (masked !== plain) {
-        meta.attributes[key] = masked;
+        // Never weaker than a redaction made before. What the rule makes of the raw value now is emitted when that is
+        // what is held (an unchanged rule and value: asked again, a non-idempotent mask would change it). If a redaction
+        // is held that the rule of now does not make of it, which of the two shows less cannot be told for a callback
+        // that is not known, so neither is trusted: every character is starred (as for text), which shows no more than
+        // either. A scope that does not record redactions treats any value that is not the live one as one.
+        const prior = meta.attributes[key];
+        const next =
+          typeof prior === 'string' &&
+          prior !== plain &&
+          prior !== masked &&
+          (slice.maskedAttributes?.get(el)?.has(key) ?? !slice.maskedAttributes)
+            ? (plain ?? '').replace(/[\S]/g, '*')
+            : masked;
+        meta.attributes[key] = next;
         // P17: kept as a redaction made when serializing is (see the `else` branch): a later revalidation must not
         // apply an element-aware rule to it again
         if (slice.maskedAttributes) {
@@ -2115,23 +2146,37 @@ export function revalidateSerialized(
     )
       meta.attributes.value = MASKED_CHOICE;
     if (isField && typeof meta.attributes.value === 'string') {
-      // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
+      // As for attributes: what the rule makes of the live value is emitted, or what is held when it is that. If the
+      // rule leaves the live value as it is, what is held stays unless the rule would redact it (a clear value
+      // captured before the rule changed, or a live value that masks to itself). Anything else held (a redaction of an
+      // earlier rule, a value typed since) is not trusted, as which shows less cannot be told for an unknown rule:
+      // every character of the live value is starred. An emptied field has no value, as the serializer gives it.
+      const stored = meta.attributes.value;
       const live = (el as HTMLInputElement).value;
-      const masked = resolveInputValue({
-        element: el,
-        type: getInputType(el),
-        tagName,
-        value: live,
-        maskInputOptions,
-        maskInputFn,
-        unmaskInputSelector,
-        inMaskRegion: inRegion,
-        // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
-        maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
-      });
-      // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
+      const ask = (value: string) =>
+        resolveInputValue({
+          element: el,
+          type: getInputType(el),
+          tagName,
+          value,
+          maskInputOptions,
+          maskInputFn,
+          unmaskInputSelector,
+          inMaskRegion: inRegion,
+          // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
+          maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
+        });
       if (!live) delete meta.attributes.value;
-      else if (masked !== live) meta.attributes.value = masked;
+      else {
+        const ofLive = ask(live);
+        const next =
+          stored === live || stored === ofLive
+            ? ofLive
+            : ofLive === live && ask(stored) === stored
+            ? stored
+            : live.replace(/[\S]/g, '*');
+        if (next !== stored) meta.attributes.value = next;
+      }
     }
   };
   const serializedOf = (n: Node) =>
