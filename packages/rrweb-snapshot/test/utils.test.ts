@@ -349,6 +349,68 @@ describe('utils', () => {
       );
     });
 
+    it('rebuilds a rule with `all` nested in a grouping rule, and keeps the parent when nothing changed (P28)', () => {
+      const declarations = [
+        ['all', 'unset', ''],
+        ['padding-top', '1px', ''],
+      ];
+      const style = Object.assign(
+        declarations.map(([p]) => p),
+        {
+          getPropertyValue: (p: string) =>
+            declarations.find(([n]) => n === p)![1],
+          getPropertyPriority: () => '',
+        },
+      );
+      const inner = {
+        selectorText: '.b',
+        cssText: '.b { color: unset; font: unset; -webkit-locale: unset; }',
+        cssRules: [],
+        style,
+      } as unknown as CSSRule;
+      const plain = {
+        selectorText: '.p',
+        cssText: '.p { color: red; }',
+        cssRules: [],
+        style: Object.assign([], { getPropertyValue: () => '' }),
+      } as unknown as CSSRule;
+      const media = {
+        cssText:
+          '@media (min-width: 1px) { .b { color: unset; font: unset; -webkit-locale: unset; } .p { color: red; } }',
+        cssRules: [inner, plain],
+      } as unknown as CSSRule;
+      const quiet = {
+        cssText: '@media print { .p { color: unset; } }',
+        cssRules: [plain],
+      } as unknown as CSSRule;
+      expect(
+        stringifyStylesheet({
+          cssRules: [media, quiet],
+          href: null,
+        } as unknown as CSSStyleSheet),
+      ).toBe(
+        '@media (min-width: 1px) { .b { all:unset;padding-top:1px; } .p { color: red; } }@media print { .p { color: unset; } }',
+      );
+    });
+
+    it('does not walk the rules nested in a grouping rule with no `all` expansion (P28)', () => {
+      let reads = 0;
+      const media = {
+        cssText: '@media print { .p { color: inherit; } }',
+        get cssRules() {
+          reads++;
+          return [];
+        },
+      } as unknown as CSSRule;
+      expect(
+        stringifyStylesheet({
+          cssRules: [media],
+          href: null,
+        } as unknown as CSSStyleSheet),
+      ).toBe('@media print { .p { color: inherit; } }');
+      expect(reads).toBe(0);
+    });
+
     it('keeps cssText when `all` is unreadable and -webkit-locale holds a value of the author', () => {
       const declarations = [
         ['all', '', ''],

@@ -382,6 +382,41 @@ describe('P23 recording correctness (real browser)', function () {
     });
   });
 
+  describe("Chrome's expansion of `all` in a nested rule (P28)", () => {
+    it('records the declarations as written for rules in @media, @supports, @layer and a nest of them', async () => {
+      const css =
+        '@media all{.a{all:unset;padding:1px;color:red}} @supports (display:block){.c{color:red;all:unset;display:block;width:5px}} @layer x{.d{all:unset !important;padding:3px !important}} @media all{@supports (display:block){.e{all:unset;padding:4px}}} .f{color:blue}';
+      const { page, events } = await open(
+        '<i class="a"></i><i class="c"></i><i class="d"></i><i class="e"></i><i class="f"></i>',
+        {},
+        `<style>${css}</style>`,
+      );
+      const snap = events.find((e) => e.type === EventType.FullSnapshot) as any;
+      const style = find(snap.data.node, (n) => n.tagName === 'style')[0];
+      const recorded: string = style.attributes._cssText;
+      expect(recorded).toContain('all:unset;');
+      expect(recorded).toContain('all:unset !important');
+      expect(recorded).toContain('.f { color: blue; }');
+      expect(recorded).not.toContain('font: unset');
+      expect(recorded.length).toBeLessThan(900);
+      // and the recorded rules style the elements as the page's own do
+      const same = await page.evaluate((recordedCss) => {
+        const read = () =>
+          [...document.querySelectorAll('i')]
+            .map((e) => {
+              const c = getComputedStyle(e);
+              return [c.color, c.paddingTop, c.display, c.width].join('/');
+            })
+            .join('|');
+        const before = read();
+        document.querySelector('style')!.textContent = recordedCss;
+        return before === read();
+      }, recorded);
+      expect(same).toBe(true);
+      await page.close();
+    });
+  });
+
   describe('selection in a same-origin iframe', () => {
     it('is recorded once, with the iframe document', async () => {
       const { page, events } = await open(

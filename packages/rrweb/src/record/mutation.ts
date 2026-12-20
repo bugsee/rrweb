@@ -226,6 +226,9 @@ export default class MutationBuffer {
   private heldAcrossTasks = false;
   /** The emit runs to completion whatever its budget (recording stops). */
   private unbudgeted = false;
+  /** P28: nodes the walk found blocked (`walkChildren`), and placeholders a callback's records may have lifted. */
+  private walkedBlocked = new Set<Node>();
+  private liftCandidates = new Set<Element>();
   /** The observer is disconnected: nothing more is emitted. */
   private detached = false;
   /**
@@ -433,6 +436,7 @@ export default class MutationBuffer {
 
   private processMutationsWithin(mutations: mutationRecord[]) {
     mutations.forEach(this.processMutation); // adds mutations to the buffer
+    if (this.liftCandidates.size) this.readdLifted();
     // P16: removals not added back under their parent in this callback are removals after all
     if (this.inPlaceRemoved.size) {
       for (const n of this.inPlaceRemoved.keys())
@@ -843,6 +847,7 @@ export default class MutationBuffer {
     this.movesPending = new Set<Node>();
     this.movesUnseeded = new Set<Node>();
     this.walkStack = [];
+    this.walkedBlocked.clear();
     this.pendingTakenByRemoval = false;
     this.heldAcrossTasks = false;
     // P15: the batch it was set for is gone (emitted, or dropped for a checkout): a later small one is not held
@@ -942,9 +947,8 @@ export default class MutationBuffer {
     let curr = iter.next();
     while (this.addedSet.size) {
       if (
-        deadline !== Infinity &&
-        (++walked & 63) === 0 &&
-        clock() >= deadline
+        partial ||
+        (deadline !== Infinity && (++walked & 63) === 0 && clock() >= deadline)
       ) {
         partial = true;
         break;
@@ -1104,6 +1108,14 @@ export default class MutationBuffer {
           (sn.attributes.rr_scrollLeft || sn.attributes.rr_scrollTop)
         )
           this.addedScrolled.push(n);
+        // P28: walked as blocked, serialized unblocked
+        if (
+          this.walkedBlocked.delete(n) &&
+          sn.type === NodeType.Element &&
+          sn.attributes.rr_width === undefined &&
+          this.walkLifted(n, deadline !== Infinity)
+        )
+          partial = true;
       }
     }
 
@@ -1239,12 +1251,67 @@ export default class MutationBuffer {
       dom.childNodes(dom.shadowRoot(n)!).forEach((c) => visit(c, n));
   }
 
+  /** P28: the children the walk skipped as blocked. True when the walk is left to the next part. */
+  private walkLifted(n: Node, canYield: boolean): boolean {
+    const check = this.nextStormCheck;
+    this.nextStormCheck = Infinity; // a checkout in mid-emit would drop what it serialized
+    try {
+      this.walkChildren(n);
+      if (canYield && this.walkStack.length) return true;
+      this.walkPendingUntil(Infinity);
+      return false;
+    } finally {
+      this.nextStormCheck = check;
+    }
+  }
+
+  /** P28: the replay has `n` as a blocked placeholder (a size, no content). */
+  private isPlaceholder(n: Node) {
+    const meta = this.mirror.getMeta(n);
+    return (
+      !!meta &&
+      meta.type === NodeType.Element &&
+      meta.attributes.rr_width !== undefined
+    );
+  }
+
+  /** P28: a placeholder that is not blocked any more, once the callback's records are in: removed and added again. */
+  private readdLifted() {
+    for (const el of this.liftCandidates) {
+      const parent = dom.parentNode(el);
+      if (
+        !parent ||
+        !inDom(el) ||
+        this.addedSet.has(el) ||
+        this.movedSet.has(el) ||
+        !this.mirror.hasNode(el) ||
+        isBlockedForRecord(
+          el,
+          this.blockClass,
+          this.blockSelector,
+          this.unblockSelector,
+          false,
+        )
+      )
+        continue;
+      const shadow = isShadowRoot(parent);
+      this.removes.push({
+        parentId: this.mirror.getId(shadow ? dom.host(parent) : parent),
+        id: this.mirror.getId(el),
+        isShadow: shadow && isNativeShadowDom(parent) ? true : undefined,
+      });
+      this.mapRemoves.push(el);
+      this.genAdds(el, parent);
+    }
+    this.liftCandidates.clear();
+  }
+
   /** The children (and shadow children) of a node `genAdds` took, unless it is blocked. */
   private walkChildren(n: Node) {
     // if this node is blocked `serializeNode` will turn it into a placeholder element
     // but we have to remove it's children otherwise they will be added as placeholders too
     if (
-      !isBlockedForRecord(
+      isBlockedForRecord(
         n,
         this.blockClass,
         this.blockSelector,
@@ -1252,6 +1319,9 @@ export default class MutationBuffer {
         false,
       )
     ) {
+      // P28: walked in `emit` if unblocked before it is serialized
+      this.walkedBlocked.add(n);
+    } else {
       if (this.mutationStormManager.emitBudgetMs !== null) {
         // P12: walked later, under the budget (`walkPending`); pushed so they come off in document order
         if (hasShadowRoot(n)) {
@@ -1826,17 +1896,25 @@ export default class MutationBuffer {
       case 'attributes': {
         if (this.locked) this.lockedTargets.add(m.target);
         // P16: a change a block or mask rule reads (raw values; the first record of an attribute has its old value)
+        const moves = this.mutationStormManager.movesInPlace;
         if (
-          this.mutationStormManager.movesInPlace &&
           m.attributeName &&
+          (moves || this.isPlaceholder(m.target)) &&
           ruleReadsChange(
             this.rules(),
             m.attributeName,
             m.oldValue,
             (m.target as Element).getAttribute(m.attributeName),
           )
-        )
-          this.mutationStormManager.ruleTouched.add(m.target);
+        ) {
+          if (moves) this.mutationStormManager.ruleTouched.add(m.target);
+          // P28: it may have stopped being blocked (an iframe: P4/P7)
+          if (
+            this.isPlaceholder(m.target) &&
+            getValidTagName(m.target as HTMLElement) !== 'iframe'
+          )
+            this.liftCandidates.add(m.target as Element);
+        }
         const target = m.target as HTMLElement;
         const tagNameLower = getValidTagName(target);
         let attributeName = m.attributeName as string;

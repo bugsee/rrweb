@@ -353,7 +353,10 @@ function record<T = eventWithTime>(
   const AWAIT_MS = 1000;
   const awaiting: Array<{ nodes: Node[]; emit: () => void; due: number }> = [];
   let awaitTimer: ReturnType<typeof setTimeout> | null = null;
+  // P28: an interaction on a node a sliced snapshot has not reached waits for the pass
+  let passReleasing = false;
   const batchHeld = () => {
+    if (passReleasing || (pass && pass.holding)) return true;
     for (const buf of mutationBuffers) if (buf.holdsBatch()) return true;
     return false;
   };
@@ -367,6 +370,7 @@ function record<T = eventWithTime>(
       : null;
   };
   const flushAwaiting = (force: boolean) => {
+    if (passReleasing && !force) return; // after the held events: they come first (see `finish`)
     const held = !force && batchHeld();
     const now = Date.now();
     // the last one due: it and everything before it go now, in order
@@ -932,9 +936,15 @@ function record<T = eventWithTime>(
       failedPasses = 0;
       if (stopped) return settle(); // the sink stopped the recording: nothing more goes out
       // an iframe attached during the pass is attached before its own buffer emits what changed in it since
-      releaseHeld(held, true, slice);
-      cleanup(); // unlocks: the mutations held while the pass ran are emitted now
-      releaseHeld(held, false, slice);
+      passReleasing = true;
+      try {
+        releaseHeld(held, true, slice);
+        cleanup(); // unlocks: the mutations held while the pass ran are emitted now
+        releaseHeld(held, false, slice);
+      } finally {
+        passReleasing = false;
+      }
+      if (awaiting.length) flushAwaiting(false);
 
       // Some old browsers don't support adoptedStyleSheets.
       if (document.adoptedStyleSheets && document.adoptedStyleSheets.length > 0)

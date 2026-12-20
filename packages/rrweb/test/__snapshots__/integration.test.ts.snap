@@ -6098,15 +6098,13 @@ exports[`record integration tests > mutations should work when blocked class is 
     \\"data\\": {
       \\"source\\": 0,
       \\"texts\\": [],
-      \\"attributes\\": [
+      \\"attributes\\": [],
+      \\"removes\\": [
         {
-          \\"id\\": 36,
-          \\"attributes\\": {
-            \\"class\\": \\"notB\\"
-          }
+          \\"parentId\\": 24,
+          \\"id\\": 36
         }
       ],
-      \\"removes\\": [],
       \\"adds\\": [
         {
           \\"parentId\\": 26,
@@ -6180,6 +6178,38 @@ exports[`record integration tests > mutations should work when blocked class is 
             \\"textContent\\": \\"I1I2 VISIBLE\\",
             \\"id\\": 81
           }
+        },
+        {
+          \\"parentId\\": 24,
+          \\"nextId\\": 37,
+          \\"node\\": {
+            \\"type\\": 2,
+            \\"tagName\\": \\"div\\",
+            \\"attributes\\": {
+              \\"class\\": \\"notB\\",
+              \\"id\\": \\"b-class\\"
+            },
+            \\"childNodes\\": [],
+            \\"id\\": 36
+          }
+        },
+        {
+          \\"parentId\\": 36,
+          \\"nextId\\": null,
+          \\"node\\": {
+            \\"type\\": 3,
+            \\"textContent\\": \\"\\\\n    \\",
+            \\"id\\": 82
+          }
+        },
+        {
+          \\"parentId\\": 36,
+          \\"nextId\\": 82,
+          \\"node\\": {
+            \\"type\\": 3,
+            \\"textContent\\": \\"\\\\n      \\",
+            \\"id\\": 83
+          }
         }
       ]
     }
@@ -6230,41 +6260,17 @@ exports[`record integration tests > mutations should work when blocked class is 
     \\"data\\": {
       \\"source\\": 0,
       \\"texts\\": [],
-      \\"attributes\\": [
+      \\"attributes\\": [],
+      \\"removes\\": [
         {
-          \\"id\\": 62,
-          \\"attributes\\": {
-            \\"class\\": \\"notB\\"
-          }
+          \\"parentId\\": 50,
+          \\"id\\": 62
         }
       ],
-      \\"removes\\": [],
       \\"adds\\": [
         {
           \\"parentId\\": 52,
           \\"nextId\\": null,
-          \\"node\\": {
-            \\"type\\": 2,
-            \\"tagName\\": \\"div\\",
-            \\"attributes\\": {},
-            \\"childNodes\\": [],
-            \\"id\\": 82
-          }
-        },
-        {
-          \\"parentId\\": 82,
-          \\"nextId\\": null,
-          \\"node\\": {
-            \\"type\\": 2,
-            \\"tagName\\": \\"div\\",
-            \\"attributes\\": {},
-            \\"childNodes\\": [],
-            \\"id\\": 83
-          }
-        },
-        {
-          \\"parentId\\": 82,
-          \\"nextId\\": 83,
           \\"node\\": {
             \\"type\\": 2,
             \\"tagName\\": \\"div\\",
@@ -6278,23 +6284,25 @@ exports[`record integration tests > mutations should work when blocked class is 
           \\"nextId\\": null,
           \\"node\\": {
             \\"type\\": 2,
-            \\"tagName\\": \\"button\\",
+            \\"tagName\\": \\"div\\",
             \\"attributes\\": {},
             \\"childNodes\\": [],
             \\"id\\": 85
           }
         },
         {
-          \\"parentId\\": 85,
-          \\"nextId\\": null,
+          \\"parentId\\": 84,
+          \\"nextId\\": 85,
           \\"node\\": {
-            \\"type\\": 3,
-            \\"textContent\\": \\"I1I1 VISIBLE\\",
+            \\"type\\": 2,
+            \\"tagName\\": \\"div\\",
+            \\"attributes\\": {},
+            \\"childNodes\\": [],
             \\"id\\": 86
           }
         },
         {
-          \\"parentId\\": 83,
+          \\"parentId\\": 86,
           \\"nextId\\": null,
           \\"node\\": {
             \\"type\\": 2,
@@ -6309,8 +6317,60 @@ exports[`record integration tests > mutations should work when blocked class is 
           \\"nextId\\": null,
           \\"node\\": {
             \\"type\\": 3,
-            \\"textContent\\": \\"I1I2 VISIBLE\\",
+            \\"textContent\\": \\"I1I1 VISIBLE\\",
             \\"id\\": 88
+          }
+        },
+        {
+          \\"parentId\\": 85,
+          \\"nextId\\": null,
+          \\"node\\": {
+            \\"type\\": 2,
+            \\"tagName\\": \\"button\\",
+            \\"attributes\\": {},
+            \\"childNodes\\": [],
+            \\"id\\": 89
+          }
+        },
+        {
+          \\"parentId\\": 89,
+          \\"nextId\\": null,
+          \\"node\\": {
+            \\"type\\": 3,
+            \\"textContent\\": \\"I1I2 VISIBLE\\",
+            \\"id\\": 90
+          }
+        },
+        {
+          \\"parentId\\": 50,
+          \\"nextId\\": 63,
+          \\"node\\": {
+            \\"type\\": 2,
+            \\"tagName\\": \\"div\\",
+            \\"attributes\\": {
+              \\"class\\": \\"notB\\",
+              \\"id\\": \\"b-class-2\\"
+            },
+            \\"childNodes\\": [],
+            \\"id\\": 62
+          }
+        },
+        {
+          \\"parentId\\": 62,
+          \\"nextId\\": null,
+          \\"node\\": {
+            \\"type\\": 3,
+            \\"textContent\\": \\"\\\\n    \\",
+            \\"id\\": 91
+          }
+        },
+        {
+          \\"parentId\\": 62,
+          \\"nextId\\": 91,
+          \\"node\\": {
+            \\"type\\": 3,
+            \\"textContent\\": \\"\\\\n      \\",
+            \\"id\\": 92
           }
         }
       ]
