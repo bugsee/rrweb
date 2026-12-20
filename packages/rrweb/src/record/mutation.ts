@@ -649,7 +649,7 @@ export default class MutationBuffer {
             : transformAttribute(this.doc, tagName, attr, raw, el, undefined);
         if (
           name === 'value' &&
-          ['input', 'textarea', 'select'].includes(tagName)
+          ['input', 'textarea', 'select', 'option'].includes(tagName)
         ) {
           // as when captured: the input rules, then the attribute rule (`maskAttributeFn` sees the value too)
           const mask = (v: string) => {
@@ -1601,7 +1601,6 @@ export default class MutationBuffer {
       maskInputFn: this.maskInputFn,
       unmaskInputSelector: this.unmaskInputSelector,
       inMaskRegion: () => this.inMaskRegion(textarea),
-      maskAttributeFn: this.maskAttributeFn,
     });
     if (this.mayHold()) this.setRawAttribute(item, 'value', value);
   };

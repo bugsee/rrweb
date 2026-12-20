@@ -1,6 +1,8 @@
 import {
   resolveInputValue,
   needMaskingRegion,
+  createMaskCache,
+  type MaskCache,
   Mirror,
   getInputType,
   toLowerCase,
@@ -478,8 +480,18 @@ function initInputObserver({
   sampling,
   userTriggeredOnInput,
 }: observerParam): listenerHandler {
-  // the value an event may carry: the snapshot's resolution (`resolveInputValue`), a radio's or checkbox's included
-  function resolveValue(el: HTMLElement, tagName: string, type: string) {
+  // The value an event may carry: the same resolution as the full snapshot (rrweb-snapshot `resolveInputValue`). An
+  // input matching `unmaskInputSelector` records what the user typed, a sensitive one never does (this path used to
+  // ignore the unmask selector, so a value typed while recording stayed masked). A radio's or checkbox's `value` is
+  // an author ATTRIBUTE and also goes through the attribute rule; what the user TYPES never does (a rule written for
+  // attributes would star it, and turn `unmaskInputSelector` and `maskAllInputs: false` off). `cache`: the mask
+  // decisions of this event, shared by the radios of a group.
+  function resolveValue(
+    el: HTMLElement,
+    tagName: string,
+    type: string,
+    cache: MaskCache,
+  ) {
     return resolveInputValue({
       element: el,
       maskInputOptions,
@@ -495,8 +507,10 @@ function initInputObserver({
           maskTextSelector,
           unmaskTextClass,
           unmaskTextSelector,
+          cache,
         ),
-      maskAttributeFn,
+      maskAttributeFn:
+        type === 'radio' || type === 'checkbox' ? maskAttributeFn : undefined,
     });
   }
   function eventHandler(event: Event) {
@@ -538,7 +552,8 @@ function initInputObserver({
     if (type === 'radio' || type === 'checkbox') {
       isChecked = (target as HTMLInputElement).checked;
     }
-    const text = resolveValue(target, tagName, type);
+    const cache = createMaskCache();
+    const text = resolveValue(target, tagName, type, cache);
     cbWithDedup(
       target,
       userTriggeredOnInput
@@ -559,6 +574,7 @@ function initInputObserver({
         const el = group[i] as HTMLInputElement;
         if (
           el === target ||
+          el.form !== (target as HTMLInputElement).form || // a group is per form
           el.tagName !== 'INPUT' ||
           el.name !== name ||
           getInputType(el) !== 'radio'
@@ -577,7 +593,7 @@ function initInputObserver({
           (ignoreSelector && el.matches(ignoreSelector))
         )
           continue;
-        const siblingText = resolveValue(el, 'INPUT', 'radio');
+        const siblingText = resolveValue(el, 'INPUT', 'radio', cache);
         cbWithDedup(
           el,
           userTriggeredOnInput

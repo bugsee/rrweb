@@ -330,16 +330,163 @@ describe('P18: an input inside a text-mask region, with maskAllInputs off', () =
   });
 });
 
-describe('P18: the attribute rule on live input values', () => {
-  it('redacts the value of a text input in the snapshot and in input events', async () => {
-    document.body.innerHTML = '<input id="i" type="text" value="SECRETATTR0">';
-    start({
-      maskInputOptions: {},
-      maskAttributeFn: (k: string, v: string) => (k === 'value' ? '#' : v),
-    });
-    type($<HTMLInputElement>('i'), 'SECRETATTR1');
+// The Bugsee SDK's real masking options (packages/replay/src/masking.ts): maskAllText, an attribute allowlist that
+// stars every other attribute (`value` included), `textarea` in the mask selector (its default child text), and
+// `.bugsee-unmask` marks.
+const sdkOptions = (extra: Record<string, unknown> = {}) => ({
+  maskAllText: true,
+  maskTextSelector: '.bugsee-mask,textarea',
+  unmaskTextClass: 'bugsee-unmask',
+  unmaskInputSelector: '.bugsee-unmask',
+  maskAttributeFn: (k: string, v: string) =>
+    ['id', 'class', 'type', 'name', 'checked'].includes(k)
+      ? v
+      : '*'.repeat(v.length),
+  ...extra,
+});
+
+describe('P18: with the SDK options, what the user types keeps the input rules alone', () => {
+  it('records the typed value and the snapshot value of an unmasked input as they are', async () => {
+    document.body.innerHTML = `
+      <input id="u" class="bugsee-unmask" type="text" value="SEARCHTERM">
+      <input id="p" type="text" value="PLAINVALUE">`;
+    start(sdkOptions({ maskAllInputs: true }));
+    type($<HTMLInputElement>('u'), 'TYPEDOPEN');
+    type($<HTMLInputElement>('p'), 'TYPEDCLOSED');
     await tick();
-    expectNoSecret('SECRETATTR');
+    const all = everything();
+    expect(all).toContain('SEARCHTERM');
+    expect(all).toContain('TYPEDOPEN');
+    expect(all).not.toContain('PLAINVALUE');
+    expect(all).not.toContain('TYPEDCLOSED');
+  });
+
+  it('records a plain input as typed when maskAllInputs is off', async () => {
+    document.body.innerHTML = '<input id="p" type="text" value="PLAINVALUE">';
+    start(sdkOptions({ maskInputOptions: {} }));
+    type($<HTMLInputElement>('p'), 'TYPEDOPEN');
+    await tick();
+    expect(everything()).toContain('PLAINVALUE');
+    expect(everything()).toContain('TYPEDOPEN');
+  });
+
+  it('keeps a textarea value open when inputs are not masked, though `textarea` is a mask selector', async () => {
+    document.body.innerHTML = '<textarea id="t">OLDTEXT</textarea>';
+    $<HTMLTextAreaElement>('t').value = 'LIVEVALUE';
+    start(sdkOptions({ maskInputOptions: {} }));
+    type($<HTMLTextAreaElement>('t'), 'TYPEDOPEN');
+    await tick();
+    expect(everything()).toContain('LIVEVALUE');
+    expect(everything()).toContain('TYPEDOPEN');
+  });
+
+  it('masks a textarea inside a `.bugsee-mask` region, and `.bugsee-unmask` on the textarea lifts it with maskAllInputs', async () => {
+    document.body.innerHTML = `
+      <div class="bugsee-mask"><textarea id="t">x</textarea></div>
+      <textarea id="o" class="bugsee-unmask">x</textarea>`;
+    start(sdkOptions({ maskInputOptions: {} }));
+    type($<HTMLTextAreaElement>('t'), 'TYPEDREGION');
+    type($<HTMLTextAreaElement>('o'), 'TYPEDOPEN');
+    await tick();
+    expect(everything()).not.toContain('TYPEDREGION');
+    expect(everything()).toContain('TYPEDOPEN');
+  });
+
+  it('still redacts the value ATTRIBUTE of a radio or checkbox with the attribute rule', async () => {
+    document.body.innerHTML = `
+      <input id="r1" type="radio" name="g" value="SECRETRADIO1">
+      <input id="r2" type="radio" name="g" value="SECRETRADIO2" checked>`;
+    start(sdkOptions({ maskInputOptions: {} }));
+    click($<HTMLInputElement>('r1'));
+    await tick();
+    expectNoSecret('SECRETRADIO');
+  });
+});
+
+describe('P18: a masked select does not say its choice by length', () => {
+  const html = `
+    <select id="s"><option value="yes">Y</option><option value="no" selected>N</option></select>`;
+  it('records a fixed token for its value, its options and its events', async () => {
+    document.body.innerHTML = html;
+    start({ maskAllInputs: true });
+    $<HTMLSelectElement>('s').value = 'yes';
+    $('s').dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    const all = everything();
+    expect(all).not.toContain('"yes"');
+    expect(all).not.toContain('"no"');
+    expect(all).not.toContain('"**"');
+    expect(inputEvents().map((e) => e.text)).toEqual(['***']);
+  });
+
+  it('masks the option values of a select inside a mask region, in the snapshot and on change', async () => {
+    document.body.innerHTML = `<div class="rr-mask">${html}</div>`;
+    start({ maskInputOptions: {} });
+    $('s').setAttribute('data-x', '1');
+    $<HTMLOptionElement>('s')
+      .querySelector('option')!
+      .setAttribute('value', 'SECRETOPT');
+    await tick();
+    expect(everything()).not.toContain('"yes"');
+    expect(everything()).not.toContain('SECRETOPT');
+  });
+
+  it('leaves an unmasked select alone (control)', async () => {
+    document.body.innerHTML = html;
+    start({ maskInputOptions: {} });
+    await tick();
+    expect(everything()).toContain('"yes"');
+  });
+});
+
+describe('P18: radio groups are per form, and cheap', () => {
+  it('sends no event for a same-named radio of another form', async () => {
+    document.body.innerHTML = `
+      <form><input id="a" type="radio" name="g" value="1"><input id="b" type="radio" name="g" value="2" checked></form>
+      <form><input id="c" type="radio" name="g" value="3" checked></form>`;
+    start({ maskInputOptions: {} });
+    click($<HTMLInputElement>('a'));
+    await tick();
+    expect(inputEvents().map((e) => [e.text, e.isChecked])).toEqual([
+      ['1', true],
+      ['2', false],
+    ]);
+  });
+
+  it('shares the mask decisions of a click between the radios of the group', async () => {
+    const n = 40;
+    document.body.innerHTML =
+      '<div class="w"><div><div>' +
+      Array.from(
+        { length: n },
+        (_, i) => `<input type="radio" name="g" id="r${i}" value="${i}">`,
+      ).join('') +
+      '</div></div></div>';
+    start({ maskInputOptions: {} });
+    await tick();
+    const matches = Element.prototype.matches;
+    let calls = 0;
+    Element.prototype.matches = function (this: Element, sel: string) {
+      calls++;
+      return matches.call(this, sel);
+    };
+    try {
+      click($<HTMLInputElement>('r0'));
+    } finally {
+      Element.prototype.matches = matches;
+    }
+    // uncached, every radio walks its ancestors with a selector check each: well over 4 per radio
+    expect(calls).toBeLessThan(n * 4);
+  });
+});
+
+describe('P18: the region check fails closed', () => {
+  it('masks an input value when a mask selector throws', async () => {
+    document.body.innerHTML = '<div><input id="i" type="text" value="x"></div>';
+    start({ maskInputOptions: {}, maskTextSelector: ':::nonsense' });
+    type($<HTMLInputElement>('i'), 'SECRETFAILOPEN');
+    await tick();
+    expectNoSecret('SECRETFAILOPEN');
   });
 });
 

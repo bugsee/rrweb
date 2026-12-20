@@ -368,7 +368,7 @@ describe('utils', () => {
           type: null,
           value: 'Male',
         }),
-      ).toBe('****');
+      ).toBe('***'); // a fixed token: its length would tell the choice
     });
 
     it('treats an untyped <input> as text (masks when the text option is on)', () => {

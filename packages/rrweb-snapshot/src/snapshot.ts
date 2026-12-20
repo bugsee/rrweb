@@ -25,6 +25,7 @@ import {
   isShadowRoot,
   resolveInputValue,
   shouldMaskOptionSelection,
+  MASKED_CHOICE,
   isNativeShadowDom,
   stringifyStylesheet,
   getInputType,
@@ -428,6 +429,8 @@ export type MaskCache = {
   states: WeakMap<Node, boolean>;
   /** the cache of region queries ({@link needMaskingRegion}) */
   region?: MaskCache;
+  /** whether the selectors parse (checked once per pass, by {@link needMaskingRegion}) */
+  selectorsValid?: boolean;
   isMask?: (node: Node) => boolean;
   isUnmask?: (node: Node) => boolean;
 };
@@ -483,7 +486,7 @@ function elementMaskState(
 }
 
 /**
- * {@link needMaskingText} for a TEXT node (or an element: its own state), answered from the pass cache: O(1) amortized instead of one ancestor walk
+ * {@link needMaskingText} for a TEXT node (or an element: its own state, as text directly inside it), answered from the pass cache: O(1) amortized instead of one ancestor walk
  * (with a selector check per ancestor) per node. Anything the cache cannot answer exactly (a node that is not a text
  * node with an element parent, or a shadow root on the way up) goes to the full walk. Fails like the full walk: a
  * throw answers `maskAllText`.
@@ -496,6 +499,7 @@ export function needMaskingTextCached(
   unmaskTextSelector: string | null,
   maskAllText: boolean,
   cache: MaskCache | undefined,
+  failure: boolean = !!maskAllText,
 ): boolean {
   if (cache && node.nodeType !== node.COMMENT_NODE) {
     // a text node: the state of its parent; an element (a region query): its own
@@ -520,7 +524,7 @@ export function needMaskingTextCached(
         );
         if (state !== MASK_STATE_FALLBACK) return state;
       } catch (e) {
-        return !!maskAllText;
+        return failure;
       }
     }
   }
@@ -531,12 +535,15 @@ export function needMaskingTextCached(
     unmaskTextClass,
     unmaskTextSelector,
     maskAllText,
+    failure,
   );
 }
 
 /**
- * Is the element inside a text-mask region (nearest mask mark beats an unmask mark, as for text)? Not `maskAllText`,
- * which is the default for text, not a region. For input values and select choices; cached apart from the text states.
+ * Is the field inside a text-mask region: do its ANCESTORS (not the field itself) carry a mask mark, the nearest mark
+ * beating an unmask mark as for text? The field's own match is left out on purpose: a `maskTextSelector` such as
+ * `textarea` exists to hide a field's default child text, not its value. Not `maskAllText`, which is the default for
+ * text, not a region. Fails closed if a selector throws. Cached apart from the text states.
  */
 export function needMaskingRegion(
   el: Node,
@@ -546,14 +553,30 @@ export function needMaskingRegion(
   unmaskTextSelector: string | null,
   cache?: MaskCache,
 ): boolean {
+  let parent = dom.parentNode(el);
+  if (parent && isShadowRoot(parent)) parent = dom.host(parent);
+  if (!parent || parent.nodeType !== parent.ELEMENT_NODE) return false;
+  // A selector that throws makes the match predicates answer "no mark" (right for text, whose fallback is the
+  // default): for a value that would be open, so it is checked here and counts as masked.
+  const region = cache && (cache.region ||= createMaskCache());
+  try {
+    if (!region?.selectorsValid) {
+      for (const sel of [maskTextSelector, unmaskTextSelector])
+        if (sel) (parent as Element).matches(sel);
+      if (region) region.selectorsValid = true;
+    }
+  } catch (e) {
+    return true;
+  }
   return needMaskingTextCached(
-    el,
+    parent,
     maskTextClass,
     maskTextSelector,
     unmaskTextClass,
     unmaskTextSelector,
     false,
-    cache && (cache.region ||= createMaskCache()),
+    region,
+    true,
   );
 }
 
@@ -569,6 +592,7 @@ export function needMaskingText(
   unmaskTextClass: string | RegExp | null,
   unmaskTextSelector: string | null,
   maskAllText: boolean,
+  failure: boolean = !!maskAllText,
 ): boolean {
   try {
     let el: Node | null =
@@ -627,7 +651,7 @@ export function needMaskingText(
   } catch (e) {
     //
   }
-  return !!maskAllText;
+  return failure;
 }
 
 // https://stackoverflow.com/a/36155560
@@ -836,6 +860,11 @@ function getRootId(doc: Document, mirror: Mirror): number | undefined {
   return docId === 1 ? undefined : docId;
 }
 
+const isCheckable = (el: HTMLElement) => {
+  const type = getInputType(el);
+  return type === 'radio' || type === 'checkbox';
+};
+
 /** The elements whose value or selection the input rules decide. */
 function isFieldTag(nodeName: string): boolean {
   return (
@@ -1004,7 +1033,6 @@ function serializeElementNode(
         maskInputFn,
         unmaskInputSelector,
         inMaskRegion: () => inMaskRegion,
-        maskAttributeFn,
       });
     } else if (isValueField) {
       // The live value is empty (the user cleared the field), so the copied `value` ATTRIBUTE is the
@@ -1012,7 +1040,8 @@ function serializeElementNode(
       // field (a password included) replays its default in the clear.
       delete attributes.value;
     } else {
-      // a radio or checkbox keeps its `value` attribute: masked like any value
+      // A radio or checkbox keeps its `value` ATTRIBUTE (author data, not typed): masked like any value, and by the
+      // attribute rule. The attribute rule is NOT applied to what the user types (see `resolveInputValue`).
       if (typeof attributes.value === 'string' && attributes.value) {
         attributes.value = resolveInputValue({
           element: n,
@@ -1030,6 +1059,17 @@ function serializeElementNode(
     }
   }
   if (tagName === 'option') {
+    // The options of a masked select do not say which one is chosen (a value's length would): a fixed token
+    if (
+      typeof attributes.value === 'string' &&
+      attributes.value &&
+      shouldMaskOptionSelection({
+        option: n,
+        maskInputOptions,
+        inMaskRegion: () => inMaskRegion,
+      })
+    )
+      attributes.value = MASKED_CHOICE;
     if (
       (n as HTMLOptionElement).selected &&
       !shouldMaskOptionSelection({
@@ -1906,6 +1946,17 @@ export function revalidateSerialized(
       )
         delete meta.attributes.selected;
     }
+    if (
+      tagName === 'option' &&
+      typeof meta.attributes.value === 'string' &&
+      meta.attributes.value &&
+      shouldMaskOptionSelection({
+        option: el,
+        maskInputOptions,
+        inMaskRegion: inRegion,
+      })
+    )
+      meta.attributes.value = MASKED_CHOICE;
     if (isField && typeof meta.attributes.value === 'string') {
       // Only tightens, as above: a value masked when serialized stays masked if an opt-out matches now.
       const live = (el as HTMLInputElement).value;
@@ -1918,7 +1969,8 @@ export function revalidateSerialized(
         maskInputFn,
         unmaskInputSelector,
         inMaskRegion: inRegion,
-        maskAttributeFn,
+        // the attribute rule reads a radio's or checkbox's `value` attribute, never what the user typed
+        maskAttributeFn: isCheckable(el) ? maskAttributeFn : undefined,
       });
       // An emptied field has no value, as the serializer gives it; a value is otherwise replaced only to redact.
       if (!live) delete meta.attributes.value;

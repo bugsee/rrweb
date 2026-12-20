@@ -14,6 +14,7 @@ export {
   maskInputValue,
   resolveInputValue,
   shouldMaskOptionSelection,
+  MASKED_CHOICE,
   isNativeShadowDom,
   stringifyStylesheet,
   getInputType,

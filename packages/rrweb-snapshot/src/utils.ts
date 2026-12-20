@@ -325,6 +325,9 @@ export function shouldMaskInput({
   );
 }
 
+/** What a masked `<select>` value (and an option's value) is recorded as, whatever its length. */
+export const MASKED_CHOICE = '***';
+
 export function maskInputValue({
   element,
   maskInputOptions,
@@ -348,7 +351,10 @@ export function maskInputValue({
     shouldMaskInput({ maskInputOptions, tagName, type, element }) ||
     (text && inMaskRegion?.())
   ) {
-    if (maskInputFn) {
+    if (/^(select|option)$/i.test(tagName)) {
+      // a choice masked to its length still tells (`**` is "no" among yes/no): a fixed token
+      text = text && MASKED_CHOICE;
+    } else if (maskInputFn) {
       text = maskInputFn(text, element);
     } else {
       text = '*'.repeat(text.length);
@@ -418,7 +424,11 @@ export function resolveInputValue({
   unmaskInputSelector?: string | null;
   /** Is the input in a text-mask region? Asked only when the options do not mask it and it has a value. */
   inMaskRegion?: () => boolean;
-  /** The attribute rule for `value`, applied last (not passed by a caller that applies it itself). */
+  /**
+   * The attribute rule for `value`, applied last. For the `value` ATTRIBUTE of a radio or checkbox only: a rule
+   * written for attributes (the SDK's stars everything but an allowlist, `value` included) must not redact what the
+   * user typed, or `unmaskInputSelector` and `maskAllInputs: false` stop working.
+   */
   maskAttributeFn?: MaskAttributeFn;
 }): string {
   let text: string | undefined;
