@@ -34,7 +34,9 @@ export function workerSourcePlugin({
       if (!id.endsWith(WORKER_SOURCE_QUERY)) return null;
       const file = id.slice(0, -WORKER_SOURCE_QUERY.length);
       if (!inline) {
-        return `import Worker from ${JSON.stringify(file + '?worker')};\nexport default Worker;`;
+        return `import Worker from ${JSON.stringify(
+          file + '?worker',
+        )};\nexport default Worker;`;
       }
       const result = await build({
         entryPoints: [file],

@@ -195,7 +195,9 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     it('as a function: used', () => {
       installTrustedTypes();
       createImageBitmapWorker((u) => new Trusted('fn:' + u));
-      expect((made[0].arg as Trusted).value).toBe('fn:blob:https://page.test/1');
+      expect((made[0].arg as Trusted).value).toBe(
+        'fn:blob:https://page.test/1',
+      );
     });
 
     it('works on a page that refuses the named policy (the strict allowlist case)', () => {
@@ -204,7 +206,9 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
       });
       createImageBitmapWorker((u) => new Trusted('app:' + u));
       expect(made).toHaveLength(1);
-      expect((made[0].arg as Trusted).value).toBe('app:blob:https://page.test/1');
+      expect((made[0].arg as Trusted).value).toBe(
+        'app:blob:https://page.test/1',
+      );
     });
 
     it('also wraps the data: fallback', () => {
@@ -316,11 +320,15 @@ describe('P30: the non-inline (web store) build', () => {
       '../../src/record/workers/image-bitmap-data-url-worker?worker-source',
       () => ({ default: Plain }),
     );
-    const mod = await import('../../src/record/observers/canvas/image-bitmap-worker');
+    const mod = await import(
+      '../../src/record/observers/canvas/image-bitmap-worker'
+    );
     const w = mod.createImageBitmapWorker();
     expect(w).toBeInstanceOf(Plain);
     expect(ctor).toHaveBeenCalledTimes(1);
     expect(URL.createObjectURL).not.toHaveBeenCalled();
-    vi.doUnmock('../../src/record/workers/image-bitmap-data-url-worker?worker-source');
+    vi.doUnmock(
+      '../../src/record/workers/image-bitmap-data-url-worker?worker-source',
+    );
   });
 });

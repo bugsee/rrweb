@@ -117,7 +117,8 @@ export function createImageBitmapWorker(
   } catch {
     return make(
       toWorkerURL(
-        'data:text/javascript;charset=utf-8,' + encodeURIComponent(workerSource),
+        'data:text/javascript;charset=utf-8,' +
+          encodeURIComponent(workerSource),
         injected,
       ),
     );
