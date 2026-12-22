@@ -8,6 +8,7 @@ import { umdWrapper } from 'esbuild-plugin-umd-wrapper';
 import * as fs from 'node:fs';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { bundleToWebpackStats } from 'rollup-plugin-webpack-stats/transform';
+import { workerSourcePlugin } from './vite-plugin-worker-source';
 
 // don't empty out dir if --watch flag is passed
 const emptyOutDir = !process.argv.includes('--watch');
@@ -237,19 +238,7 @@ export default function (
         filename: resolve(__dirname, name + '-bundle-analysis.html'), // Path for the HTML report
         open: false, // don't Automatically open the report in the browser
       }),
-      {
-        name: 'remove-worker-inline',
-        enforce: 'pre',
-        transform(code, id) {
-          if (!disableWorkerInlining) return;
-          if (/\.(js|ts|jsx|tsx)$/.test(id)) {
-            return {
-              code: code.replace(/\?worker&inline/g, '?worker'),
-              map: null,
-            };
-          }
-        },
-      },
+      workerSourcePlugin({ inline: !disableWorkerInlining }),
       ...plugins,
       ...(process.env.RELATIVE_CI_STATS === 'true' && bundleStats
         ? [relativeCIStatsPlugin(outDir)]

@@ -58,6 +58,10 @@ import { IframeManager } from './iframe-manager';
 import { yieldToPage } from './yield';
 import { ShadowDomManager } from './shadow-dom-manager';
 import { CanvasManager } from './observers/canvas/canvas-manager';
+import {
+  canCreateImageBitmapWorker,
+  type WorkerScriptURLPolicy,
+} from './observers/canvas/image-bitmap-worker';
 import { StylesheetManager } from './stylesheet-manager';
 import ProcessedNodeManager from './processed-node-manager';
 import { MutationStormManager } from './mutation-storm';
@@ -160,6 +164,7 @@ function record<T = eventWithTime>(
     packFn,
     sampling = {},
     dataURLOptions = {},
+    workerScriptURLPolicy,
     mousemoveWait,
     recordDOM = true,
     recordCanvas = false,
@@ -519,6 +524,7 @@ function record<T = eventWithTime>(
     mirror,
     sampling: sampling.canvas,
     dataURLOptions,
+    workerScriptURLPolicy,
   });
 
   const shadowDomManager = new ShadowDomManager({
@@ -1581,6 +1587,13 @@ record.flush = () => {
   if (!kept) releaseInteractions();
   if (failures.length) throw failures[0];
 };
+
+/**
+ * P30: whether the canvas snapshot worker can be built on this page (see `canCreateImageBitmapWorker`); `policy` is the
+ * `workerScriptURLPolicy` the recording would get.
+ */
+record.canBuildCanvasWorker = (policy?: WorkerScriptURLPolicy): boolean =>
+  canCreateImageBitmapWorker(policy);
 
 /**
  * Bugsee P26: ms the recorder spent in the last full snapshot (slices, Meta incl. the sink's handling of it, no yields),

@@ -21,7 +21,10 @@ import { CanvasContext } from '@rrweb/types';
 import initCanvas2DMutationObserver from './2d';
 import initCanvasContextObserver from './canvas';
 import initCanvasWebGLMutationObserver from './webgl';
-import ImageBitmapDataURLWorker from '../../workers/image-bitmap-data-url-worker?worker&inline';
+import {
+  createImageBitmapWorker,
+  type WorkerScriptURLPolicy,
+} from './image-bitmap-worker';
 import type { ImageBitmapDataURLRequestWorker } from '../../workers/image-bitmap-data-url-worker';
 
 export type RafStamps = { latestId: number; invokeId: number | null };
@@ -98,6 +101,7 @@ export class CanvasManager {
     mirror: Mirror;
     sampling?: 'all' | number;
     dataURLOptions: DataURLOptions;
+    workerScriptURLPolicy?: WorkerScriptURLPolicy;
   }) {
     const {
       sampling = 'all',
@@ -107,6 +111,7 @@ export class CanvasManager {
       unblockSelector = null,
       recordCanvas,
       dataURLOptions,
+      workerScriptURLPolicy,
     } = options;
     this.mutationCb = options.mutationCb;
     this.mirror = options.mirror;
@@ -135,6 +140,7 @@ export class CanvasManager {
         unblockSelector,
         {
           dataURLOptions,
+          workerScriptURLPolicy,
         },
       );
   }
@@ -165,6 +171,7 @@ export class CanvasManager {
     unblockSelector: string | null,
     options: {
       dataURLOptions: DataURLOptions;
+      workerScriptURLPolicy?: WorkerScriptURLPolicy;
     },
   ) {
     const canvasContextReset = initCanvasContextObserver(
@@ -178,8 +185,9 @@ export class CanvasManager {
     // canvases that could not be read, with their size then: resizing resets the bitmap, which clears the taint
     const unreadable = new WeakMap<HTMLCanvasElement, string>();
     const sizeOf = (c: HTMLCanvasElement) => `${c.width}x${c.height}`;
-    const worker =
-      new ImageBitmapDataURLWorker() as ImageBitmapDataURLRequestWorker;
+    const worker: ImageBitmapDataURLRequestWorker = createImageBitmapWorker(
+      options.workerScriptURLPolicy,
+    );
     // P22: untainted (Zone.js wraps `onmessage` of workers and runs change detection per message)
     const onWorkerMessage = (
       e: Parameters<ImageBitmapDataURLRequestWorker['onmessage']>[0],

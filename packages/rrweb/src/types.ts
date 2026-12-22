@@ -7,6 +7,7 @@ import type {
   MaskAttributeFn,
   ScrollTracker,
 } from 'rrweb-snapshot';
+import type { WorkerScriptURLPolicy } from './record/observers/canvas/image-bitmap-worker';
 import type { IframeManager } from './record/iframe-manager';
 import type { BlockedSizeTracker } from './record/blocked-size';
 import type { ShadowDomManager } from './record/shadow-dom-manager';
@@ -146,6 +147,14 @@ export type recordOptions<T> = {
   packFn?: PackFn;
   sampling?: SamplingStrategy;
   dataURLOptions?: DataURLOptions;
+  /**
+   * A Trusted Types policy (an object with `createScriptURL`) or a function `(url) => TrustedScriptURL` that the canvas
+   * snapshot worker's URL is passed through, for a page whose `trusted-types` CSP allowlist does not include the recorder's own
+   * policy, `bugsee-rrweb`. Without it the recorder creates that one private policy per page (it only ever passes its own
+   * worker URL). A page that refuses both keeps the old behaviour: building the worker throws. Used only by the canvas
+   * snapshot mode (`recordCanvas` with a numeric `sampling.canvas`), and has no effect in the non-inline (web store) build.
+   */
+  workerScriptURLPolicy?: WorkerScriptURLPolicy;
   recordDOM?: boolean;
   recordCanvas?: boolean;
   recordCrossOriginIframes?: boolean;
