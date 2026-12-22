@@ -160,6 +160,7 @@ function record<T = eventWithTime>(
     packFn,
     sampling = {},
     dataURLOptions = {},
+    workerScriptURLPolicy,
     mousemoveWait,
     recordDOM = true,
     recordCanvas = false,
@@ -519,6 +520,7 @@ function record<T = eventWithTime>(
     mirror,
     sampling: sampling.canvas,
     dataURLOptions,
+    workerScriptURLPolicy,
   });
 
   const shadowDomManager = new ShadowDomManager({

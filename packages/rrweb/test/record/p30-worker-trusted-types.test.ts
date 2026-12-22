@@ -1,0 +1,326 @@
+/**
+ * @vitest-environment jsdom
+ */
+// Bugsee P30: the canvas snapshot worker's URL goes through a Trusted Types policy (an injected one, else the private
+// `bugsee-rrweb`), so a page that enforces `require-trusted-types-for 'script'` keeps its canvas snapshots.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Mirror } from 'rrweb-snapshot';
+import {
+  createImageBitmapWorker,
+  resetNamedPolicyForTests,
+  TRUSTED_TYPES_POLICY_NAME,
+} from '../../src/record/observers/canvas/image-bitmap-worker';
+import { CanvasManager } from '../../src/record/observers/canvas/canvas-manager';
+
+type G = Record<string, any>;
+const g = globalThis as unknown as G;
+
+/** A TrustedScriptURL stand-in, so a test can tell the wrapped value from the raw string. */
+class Trusted {
+  constructor(public readonly value: string) {}
+}
+
+let made: { arg: unknown; worker: FakeWorker }[];
+let listeners: Map<string, () => void>;
+let revoked: string[];
+let workerThrows: (arg: unknown) => boolean;
+
+class FakeWorker {
+  onmessage: unknown = null;
+  constructor(public arg: unknown) {
+    if (workerThrows(arg)) throw new TypeError('requires a TrustedScriptURL');
+    made.push({ arg, worker: this });
+  }
+  addEventListener(type: string, fn: () => void) {
+    listeners.set(type, fn);
+  }
+  removeEventListener() {}
+  postMessage() {}
+  terminate() {}
+}
+
+/** A fake `window.trustedTypes` that records its policies; `enforce` makes the Worker refuse a plain string. */
+function installTrustedTypes(
+  createPolicy?: (name: string, rules: any) => any,
+): { created: { name: string; rules: any }[] } {
+  const created: { name: string; rules: any }[] = [];
+  g.trustedTypes = {
+    createPolicy:
+      createPolicy ??
+      ((name: string, rules: any) => {
+        created.push({ name, rules });
+        return {
+          createScriptURL: (u: string) => new Trusted(rules.createScriptURL(u)),
+        };
+      }),
+  };
+  return { created };
+}
+
+beforeEach(() => {
+  made = [];
+  listeners = new Map();
+  revoked = [];
+  workerThrows = (arg) => typeof arg === 'string';
+  resetNamedPolicyForTests();
+  vi.stubGlobal('Worker', FakeWorker);
+  let n = 0;
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(
+    () => `blob:https://page.test/${++n}`,
+  );
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => {
+    revoked.push(u);
+  });
+});
+afterEach(() => {
+  delete g.trustedTypes;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('P30: the canvas snapshot worker and Trusted Types', () => {
+  it('a page without Trusted Types gets the blob string, as before', () => {
+    workerThrows = () => false;
+    const w = createImageBitmapWorker();
+    expect(made).toHaveLength(1);
+    expect(made[0].arg).toBe('blob:https://page.test/1');
+    expect(made[0].worker).toBe(w);
+  });
+
+  it('wraps the blob URL in ONE private policy named bugsee-rrweb', () => {
+    const { created } = installTrustedTypes();
+    createImageBitmapWorker();
+    expect(created).toHaveLength(1);
+    expect(created[0].name).toBe('bugsee-rrweb');
+    expect(TRUSTED_TYPES_POLICY_NAME).toBe('bugsee-rrweb');
+    expect(made[0].arg).toBeInstanceOf(Trusted);
+    expect((made[0].arg as Trusted).value).toBe('blob:https://page.test/1');
+  });
+
+  it('caches the policy: a second worker creates no second policy', () => {
+    const { created } = installTrustedTypes();
+    createImageBitmapWorker();
+    createImageBitmapWorker();
+    expect(created).toHaveLength(1);
+    expect(made.map((m) => (m.arg as Trusted).value)).toEqual([
+      'blob:https://page.test/1',
+      'blob:https://page.test/2',
+    ]);
+  });
+
+  it('the policy refuses every URL but the one being handed to the Worker', () => {
+    const { created } = installTrustedTypes();
+    createImageBitmapWorker();
+    const rules = created[0].rules;
+    // outside a worker build nothing is allowed
+    expect(() => rules.createScriptURL('blob:https://page.test/1')).toThrow(
+      TypeError,
+    );
+    expect(() => rules.createScriptURL('https://evil.test/x.js')).toThrow(
+      TypeError,
+    );
+  });
+
+  it('the policy is closed again even when the Worker constructor throws', () => {
+    const { created } = installTrustedTypes();
+    workerThrows = () => true;
+    expect(() => createImageBitmapWorker()).toThrow(TypeError);
+    expect(() => created[0].rules.createScriptURL('data:x')).toThrow(TypeError);
+    expect(() =>
+      created[0].rules.createScriptURL('blob:https://page.test/1'),
+    ).toThrow(TypeError);
+  });
+
+  it('falls back to the data: URL, also through the policy, when the blob Worker throws', () => {
+    const { created } = installTrustedTypes();
+    workerThrows = (arg) =>
+      arg instanceof Trusted && arg.value.startsWith('blob:');
+    createImageBitmapWorker();
+    expect(created).toHaveLength(1);
+    expect(made).toHaveLength(1);
+    const arg = made[0].arg as Trusted;
+    expect(arg).toBeInstanceOf(Trusted);
+    expect(arg.value.startsWith('data:text/javascript;charset=utf-8,')).toBe(
+      true,
+    );
+  });
+
+  it('uses the data: URL when no blob URL can be made', () => {
+    installTrustedTypes();
+    (URL.createObjectURL as any).mockImplementation(() => '');
+    createImageBitmapWorker();
+    expect((made[0].arg as Trusted).value).toMatch(/^data:text\/javascript/);
+  });
+
+  it('behaves as today when the page refuses the policy name (allowlist): strings, which the page rejects', () => {
+    const createPolicy = vi.fn(() => {
+      throw new TypeError('Policy "bugsee-rrweb" disallowed');
+    });
+    installTrustedTypes(createPolicy);
+    expect(() => createImageBitmapWorker()).toThrow(TypeError);
+    // blob string, then data string: both refused by the page, as before
+    expect(made).toHaveLength(0);
+    // the refusal is remembered: no further createPolicy (each one is a CSP violation report)
+    expect(() => createImageBitmapWorker()).toThrow(TypeError);
+    expect(createPolicy).toHaveBeenCalledTimes(1);
+  });
+
+  it('createPolicy returning nothing usable is a refusal too', () => {
+    installTrustedTypes(() => ({ createScriptURL: () => null }));
+    expect(() => createImageBitmapWorker()).toThrow(TypeError);
+  });
+
+  it('a trustedTypes object without createPolicy is no policy', () => {
+    g.trustedTypes = {};
+    expect(() => createImageBitmapWorker()).toThrow(TypeError);
+  });
+
+  describe('an injected policy', () => {
+    it('as an object with createScriptURL: used, and the named policy is never created', () => {
+      const { created } = installTrustedTypes();
+      const seen: string[] = [];
+      createImageBitmapWorker({
+        createScriptURL: (u) => {
+          seen.push(u);
+          return new Trusted('app:' + u);
+        },
+      });
+      expect(created).toHaveLength(0);
+      expect(seen).toEqual(['blob:https://page.test/1']);
+      expect((made[0].arg as Trusted).value).toBe(
+        'app:blob:https://page.test/1',
+      );
+    });
+
+    it('as a function: used', () => {
+      installTrustedTypes();
+      createImageBitmapWorker((u) => new Trusted('fn:' + u));
+      expect((made[0].arg as Trusted).value).toBe('fn:blob:https://page.test/1');
+    });
+
+    it('works on a page that refuses the named policy (the strict allowlist case)', () => {
+      installTrustedTypes(() => {
+        throw new TypeError('disallowed');
+      });
+      createImageBitmapWorker((u) => new Trusted('app:' + u));
+      expect(made).toHaveLength(1);
+      expect((made[0].arg as Trusted).value).toBe('app:blob:https://page.test/1');
+    });
+
+    it('also wraps the data: fallback', () => {
+      workerThrows = (arg) =>
+        arg instanceof Trusted && arg.value.includes('blob:');
+      createImageBitmapWorker((u) => new Trusted('app:' + u));
+      expect((made[0].arg as Trusted).value).toMatch(
+        /^app:data:text\/javascript/,
+      );
+    });
+
+    it('one that throws or answers null falls through to the named policy', () => {
+      const { created } = installTrustedTypes();
+      createImageBitmapWorker(() => {
+        throw new Error('no');
+      });
+      createImageBitmapWorker(() => null);
+      expect(created).toHaveLength(1);
+      expect(made).toHaveLength(2);
+      for (const m of made) expect(m.arg).toBeInstanceOf(Trusted);
+    });
+
+    it('one that fails on a page that also refuses the named policy passes the string through, as before', () => {
+      installTrustedTypes(() => {
+        throw new TypeError('disallowed');
+      });
+      expect(() =>
+        createImageBitmapWorker(() => {
+          throw new Error('no');
+        }),
+      ).toThrow(TypeError);
+    });
+  });
+
+  it('revokes the blob URL when the worker reports an error', () => {
+    installTrustedTypes();
+    createImageBitmapWorker();
+    expect(revoked).toEqual([]);
+    listeners.get('error')!();
+    expect(revoked).toEqual(['blob:https://page.test/1']);
+  });
+
+  it('the worker source is the bundled worker (a self-contained script, not a module import)', () => {
+    let blobText = '';
+    let blobType: string | undefined;
+    const Blob0 = globalThis.Blob;
+    vi.stubGlobal(
+      'Blob',
+      class extends Blob0 {
+        constructor(parts: BlobPart[], opts?: BlobPropertyBag) {
+          super(parts, opts);
+          blobText = String(parts[0]);
+          blobType = opts?.type;
+        }
+      },
+    );
+    workerThrows = () => false;
+    createImageBitmapWorker();
+    expect(blobType).toBe('text/javascript;charset=utf-8');
+    expect(blobText).toContain('onmessage');
+    expect(blobText).not.toMatch(/^\s*import[\s{]/m);
+  });
+
+  it('the CanvasManager builds its snapshot worker through the injected policy (record option plumbing)', () => {
+    installTrustedTypes();
+    const win = window as any;
+    const manager = new CanvasManager({
+      recordCanvas: true,
+      mutationCb: () => {},
+      win,
+      blockClass: 'rr-block',
+      blockSelector: null,
+      mirror: new Mirror(),
+      sampling: 1,
+      dataURLOptions: {},
+      workerScriptURLPolicy: (u) => new Trusted('app:' + u),
+    });
+    expect(made).toHaveLength(1);
+    expect((made[0].arg as Trusted).value).toBe('app:blob:https://page.test/1');
+    manager.reset();
+  });
+
+  it('no canvas recording builds no worker', () => {
+    installTrustedTypes();
+    new CanvasManager({
+      recordCanvas: false,
+      mutationCb: () => {},
+      win: window as any,
+      blockClass: 'rr-block',
+      blockSelector: null,
+      mirror: new Mirror(),
+      sampling: 1,
+      dataURLOptions: {},
+    }).reset();
+    expect(made).toHaveLength(0);
+  });
+});
+
+describe('P30: the non-inline (web store) build', () => {
+  it('constructs the plain worker class, without building any URL', async () => {
+    vi.resetModules();
+    const ctor = vi.fn();
+    class Plain {
+      constructor() {
+        ctor();
+      }
+    }
+    vi.doMock(
+      '../../src/record/workers/image-bitmap-data-url-worker?worker-source',
+      () => ({ default: Plain }),
+    );
+    const mod = await import('../../src/record/observers/canvas/image-bitmap-worker');
+    const w = mod.createImageBitmapWorker();
+    expect(w).toBeInstanceOf(Plain);
+    expect(ctor).toHaveBeenCalledTimes(1);
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    vi.doUnmock('../../src/record/workers/image-bitmap-data-url-worker?worker-source');
+  });
+});
