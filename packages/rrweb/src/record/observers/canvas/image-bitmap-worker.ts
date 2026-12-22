@@ -1,4 +1,5 @@
 import workerSource from '../../workers/image-bitmap-data-url-worker?worker-source';
+import { untaintedAddEventListener } from '@rrweb/utils';
 import type { ImageBitmapDataURLRequestWorker } from '../../workers/image-bitmap-data-url-worker';
 
 /**
@@ -122,37 +123,60 @@ function constructWorker(
 export function createImageBitmapWorker(
   injected?: WorkerScriptURLPolicy,
 ): ImageBitmapDataURLRequestWorker {
+  return buildWorker(injected).worker;
+}
+
+type Built = {
+  worker: ImageBitmapDataURLRequestWorker;
+  /** The `blob:` URL the worker was started from, when it was (its own prefix frees it once it runs). */
+  free?: () => void;
+};
+
+function buildWorker(injected?: WorkerScriptURLPolicy): Built {
   if (typeof workerSource !== 'string') {
     // the web-store build: Vite's own non-inline worker, no URL is built here
-    return new (workerSource as unknown as new () => ImageBitmapDataURLRequestWorker)();
+    return {
+      worker:
+        new (workerSource as unknown as new () => ImageBitmapDataURLRequestWorker)(),
+    };
   }
+  const urlApi = ((self as unknown as Host).URL ||
+    (self as unknown as Host).webkitURL)!;
+  const revoke = (url: string) => {
+    try {
+      urlApi.revokeObjectURL(url);
+    } catch {
+      // nothing to free
+    }
+  };
   let objURL: string | undefined;
-  const host = self as unknown as Host;
-  const urlApi = host.URL || host.webkitURL;
   try {
-    objURL = urlApi!.createObjectURL(
+    objURL = urlApi.createObjectURL(
       new Blob([REVOKE_SELF + workerSource], {
         type: 'text/javascript;charset=utf-8',
       }),
     );
     if (!objURL) throw new Error('no blob URL');
-    return constructWorker(
-      objURL,
+    const blobURL = objURL;
+    const worker = constructWorker(
+      blobURL,
       injected,
     ) as unknown as ImageBitmapDataURLRequestWorker;
+    // a worker that never runs its script (a CSP refusing blob: reports asynchronously) cannot free the URL itself
+    untaintedAddEventListener(worker as unknown as EventTarget, 'error', () =>
+      revoke(blobURL),
+    );
+    return { worker, free: () => revoke(blobURL) };
   } catch {
     // nothing started from the blob URL, so nothing would free it
-    if (objURL) {
-      try {
-        urlApi!.revokeObjectURL(objURL);
-      } catch {
-        // nothing to free
-      }
-    }
-    return constructWorker(
-      'data:text/javascript;charset=utf-8,' + encodeURIComponent(workerSource),
-      injected,
-    ) as unknown as ImageBitmapDataURLRequestWorker;
+    if (objURL) revoke(objURL);
+    return {
+      worker: constructWorker(
+        'data:text/javascript;charset=utf-8,' +
+          encodeURIComponent(workerSource),
+        injected,
+      ) as unknown as ImageBitmapDataURLRequestWorker,
+    };
   }
 }
 
@@ -160,18 +184,20 @@ export function createImageBitmapWorker(
  * Whether the canvas snapshot worker can be built on this page, by building the real one through the same path
  * (`injected`, then `bugsee-rrweb`, then the strings) and terminating it at once. A host reads this before it turns canvas
  * snapshots on, so a page that refuses every way (an allowlist) is known up front. The named policy this creates is the
- * cached one a later real worker reuses: nothing else ever calls `createPolicy` with the name.
+ * cached one a later real worker reuses: nothing else ever calls `createPolicy` with the name. A worker terminated before it
+ * ran cannot free its own `blob:` URL, so this does.
  */
 export function canCreateImageBitmapWorker(
   injected?: WorkerScriptURLPolicy,
 ): boolean {
   try {
-    const worker = createImageBitmapWorker(injected);
+    const { worker, free } = buildWorker(injected);
     try {
       worker.terminate();
     } catch {
       // built, which is what is asked
     }
+    free?.();
     return true;
   } catch {
     return false;

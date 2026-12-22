@@ -277,6 +277,20 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     expect(revoked).toEqual([]);
   });
 
+  it('frees the blob URL when the worker reports an error (a CSP refusing blob: reports asynchronously, the prefix never runs)', () => {
+    installTrustedTypes();
+    createImageBitmapWorker();
+    expect(revoked).toEqual([]);
+    listeners.get('error')!();
+    expect(revoked).toEqual(['blob:https://page.test/1']);
+  });
+
+  it('the probe frees the blob URL of the worker it terminated before it ran', () => {
+    installTrustedTypes();
+    expect(canCreateImageBitmapWorker()).toBe(true);
+    expect(revoked).toEqual(['blob:https://page.test/1']);
+  });
+
   it('frees the blob URL when no worker could start from it (the fallback goes on with the data: URL)', () => {
     installTrustedTypes();
     workerThrows = (arg) => valueOf(arg).startsWith('blob:');
