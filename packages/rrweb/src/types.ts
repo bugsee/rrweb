@@ -152,7 +152,7 @@ export type recordOptions<T> = {
    * snapshot worker's URL is passed through, for a page whose `trusted-types` CSP allowlist does not include the recorder's own
    * policy, `bugsee-rrweb`. Without it the recorder creates that one private policy per page (it only ever passes its own
    * worker URL). A page that refuses both keeps the old behaviour: building the worker throws. Used only by the canvas
-   * snapshot mode (`recordCanvas` with a numeric `sampling.canvas`).
+   * snapshot mode (`recordCanvas` with a numeric `sampling.canvas`), and has no effect in the non-inline (web store) build.
    */
   workerScriptURLPolicy?: WorkerScriptURLPolicy;
   recordDOM?: boolean;

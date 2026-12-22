@@ -25,6 +25,8 @@ let made: { arg: unknown; worker: FakeWorker }[];
 let listeners: Map<string, () => void>;
 let revoked: string[];
 let workerThrows: (arg: unknown) => boolean;
+const valueOf = (arg: unknown): string =>
+  arg instanceof Trusted ? arg.value : String(arg);
 
 class FakeWorker {
   onmessage: unknown = null;
@@ -134,8 +136,7 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
 
   it('falls back to the data: URL, also through the policy, when the blob Worker throws', () => {
     const { created } = installTrustedTypes();
-    workerThrows = (arg) =>
-      arg instanceof Trusted && arg.value.startsWith('blob:');
+    workerThrows = (arg) => valueOf(arg).startsWith('blob:');
     createImageBitmapWorker();
     expect(created).toHaveLength(1);
     expect(made).toHaveLength(1);
@@ -213,12 +214,20 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     });
 
     it('also wraps the data: fallback', () => {
-      workerThrows = (arg) =>
-        arg instanceof Trusted && arg.value.includes('blob:');
+      workerThrows = (arg) => valueOf(arg).includes('blob:');
       createImageBitmapWorker((u) => new Trusted('app:' + u));
       expect((made[0].arg as Trusted).value).toMatch(
         /^app:data:text\/javascript/,
       );
+    });
+
+    it('one whose answer the page then REFUSES at the Worker constructor falls through to the named policy', () => {
+      const { created } = installTrustedTypes();
+      // `(u) => u` answers the plain string, which an enforcing page refuses
+      createImageBitmapWorker((u) => u);
+      expect(created).toHaveLength(1);
+      expect(made).toHaveLength(1);
+      expect(made[0].arg).toBeInstanceOf(Trusted);
     });
 
     it('one that throws or answers null falls through to the named policy', () => {
@@ -244,12 +253,46 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     });
   });
 
-  it('revokes the blob URL when the worker reports an error', () => {
-    installTrustedTypes();
+  it('the blob carries its own release: the worker frees its URL as its first act, so the page holds no blob after it starts', () => {
+    let blobText = '';
+    const Blob0 = globalThis.Blob;
+    vi.stubGlobal(
+      'Blob',
+      class extends Blob0 {
+        constructor(parts: BlobPart[], opts?: BlobPropertyBag) {
+          super(parts, opts);
+          blobText = String(parts[0]);
+        }
+      },
+    );
+    workerThrows = () => false;
     createImageBitmapWorker();
+    // the prefix runs in the worker, before the worker code, and is no sink
+    expect(
+      blobText.startsWith(
+        'try{(self.URL||self.webkitURL).revokeObjectURL(self.location.href)}catch(e){}\n',
+      ),
+    ).toBe(true);
+    // the page side frees nothing while the worker is alive
     expect(revoked).toEqual([]);
-    listeners.get('error')!();
+  });
+
+  it('frees the blob URL when no worker could start from it (the fallback goes on with the data: URL)', () => {
+    installTrustedTypes();
+    workerThrows = (arg) => valueOf(arg).startsWith('blob:');
+    createImageBitmapWorker();
     expect(revoked).toEqual(['blob:https://page.test/1']);
+  });
+
+  it('a refusing revokeObjectURL never breaks the fallback', () => {
+    installTrustedTypes();
+    workerThrows = (arg) => valueOf(arg).startsWith('blob:');
+    (URL.revokeObjectURL as any).mockImplementation(() => {
+      throw new Error('x');
+    });
+    createImageBitmapWorker();
+    expect(made).toHaveLength(1);
+    expect(valueOf(made[0].arg)).toMatch(/^data:/);
   });
 
   it('the worker source is the bundled worker (a self-contained script, not a module import)', () => {
@@ -369,5 +412,35 @@ describe('P30: canCreateImageBitmapWorker (the host probe)', () => {
     const { record } = await import('../../src/index');
     installTrustedTypes();
     expect(record.canBuildCanvasWorker()).toBe(true);
+  });
+});
+
+describe('P30: through record()', () => {
+  it('record() hands workerScriptURLPolicy to the snapshot worker, and canBuildCanvasWorker(policy) uses it', async () => {
+    vi.resetModules(); // a fresh recorder: no cached named policy
+    const { record } = await import('../../src/index');
+    installTrustedTypes(() => {
+      throw new TypeError('disallowed');
+    });
+    // refused everywhere but through the app's policy
+    expect(record.canBuildCanvasWorker()).toBe(false);
+    const seen: string[] = [];
+    const policy = (u: string) => {
+      seen.push(u);
+      return new Trusted('app:' + u);
+    };
+    expect(record.canBuildCanvasWorker(policy)).toBe(true);
+    expect(seen).toHaveLength(1);
+    made.length = 0;
+    document.body.innerHTML = '<canvas></canvas>';
+    const stop = record({
+      emit: () => {},
+      recordCanvas: true,
+      sampling: { canvas: 1 },
+      workerScriptURLPolicy: policy,
+    });
+    expect(made).toHaveLength(1);
+    expect(valueOf(made[0].arg)).toMatch(/^app:blob:/);
+    stop?.();
   });
 });

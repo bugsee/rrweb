@@ -239,19 +239,6 @@ export default function (
         open: false, // don't Automatically open the report in the browser
       }),
       workerSourcePlugin({ inline: !disableWorkerInlining }),
-      {
-        name: 'remove-worker-inline',
-        enforce: 'pre',
-        transform(code, id) {
-          if (!disableWorkerInlining) return;
-          if (/\.(js|ts|jsx|tsx)$/.test(id)) {
-            return {
-              code: code.replace(/\?worker&inline/g, '?worker'),
-              map: null,
-            };
-          }
-        },
-      },
       ...plugins,
       ...(process.env.RELATIVE_CI_STATS === 'true' && bundleStats
         ? [relativeCIStatsPlugin(outDir)]

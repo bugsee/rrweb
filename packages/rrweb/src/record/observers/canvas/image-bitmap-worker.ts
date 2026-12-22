@@ -1,4 +1,3 @@
-import { untaintedAddEventListener } from '@rrweb/utils';
 import workerSource from '../../workers/image-bitmap-data-url-worker?worker-source';
 import type { ImageBitmapDataURLRequestWorker } from '../../workers/image-bitmap-data-url-worker';
 
@@ -54,34 +53,62 @@ function getNamedPolicy(): PolicyLike | null {
 }
 
 /**
- * The value to give `new Worker()` for the recorder's own `url`: from the injected policy, else from the named one, else
- * the string itself (a page without Trusted Types, or one that refuses both, where it fails exactly as before).
+ * A worker blob's own first act: free the `blob:` URL it was started from (a worker that started has no more use for it, and
+ * the page would otherwise hold the whole worker source in memory until it unloads). The `data:` fallback has no such URL.
  */
-function toWorkerURL(url: string, injected?: WorkerScriptURLPolicy): unknown {
-  if (injected) {
+const REVOKE_SELF =
+  'try{(self.URL||self.webkitURL).revokeObjectURL(self.location.href)}catch(e){}\n';
+
+/**
+ * `new Worker()` for the recorder's own `url`, trying in order: what the injected policy makes of it, what the named one makes
+ * of it, the string itself. A candidate that the policy refuses (throws or answers nothing) or that the browser then refuses
+ * at the constructor is skipped for the next one, so an app policy the page does not accept still leaves `bugsee-rrweb`; the
+ * string comes last and throws the page's own error (a page without Trusted Types accepts it; one that refuses everything
+ * fails exactly as before).
+ */
+function constructWorker(
+  url: string,
+  injected?: WorkerScriptURLPolicy,
+): Worker {
+  const attempt = (arg: unknown): Worker | undefined => {
     try {
-      const out =
+      return new Worker(arg as string);
+    } catch {
+      return undefined;
+    }
+  };
+  if (injected) {
+    let arg: unknown;
+    try {
+      arg =
         typeof injected === 'function'
           ? injected(url)
           : injected.createScriptURL(url);
-      if (out != null) return out;
     } catch {
       // the app's policy refused it: try the named one
+    }
+    if (arg != null) {
+      const worker = attempt(arg);
+      if (worker) return worker;
     }
   }
   const policy = getNamedPolicy();
   if (policy) {
+    let arg: unknown;
     allowed.add(url);
     try {
-      const out = policy.createScriptURL(url);
-      if (out != null) return out;
+      arg = policy.createScriptURL(url);
     } catch {
       // refused
     } finally {
       allowed.delete(url);
     }
+    if (arg != null) {
+      const worker = attempt(arg);
+      if (worker) return worker;
+    }
   }
-  return url;
+  return new Worker(url);
 }
 
 /**
@@ -89,7 +116,8 @@ function toWorkerURL(url: string, injected?: WorkerScriptURLPolicy): unknown {
  * `blob:` URL and then a `data:` one; that is a Trusted Types sink and a page that enforces
  * `require-trusted-types-for 'script'` throws on both, so the whole recorder failed to start. The same two attempts, in the
  * same order, now pass the URL through `injected` or the private `bugsee-rrweb` policy first. A page without Trusted Types
- * gets the strings, as before, and one that refuses the policy name keeps failing as before.
+ * gets the strings, as before, and one that refuses the policy name keeps failing as before. In the non-inline (web store)
+ * build the worker is Vite's own emitted file and `injected` has no effect.
  */
 export function createImageBitmapWorker(
   injected?: WorkerScriptURLPolicy,
@@ -98,30 +126,33 @@ export function createImageBitmapWorker(
     // the web-store build: Vite's own non-inline worker, no URL is built here
     return new (workerSource as unknown as new () => ImageBitmapDataURLRequestWorker)();
   }
-  const make = (url: unknown) =>
-    new Worker(url as string) as unknown as ImageBitmapDataURLRequestWorker;
   let objURL: string | undefined;
+  const host = self as unknown as Host;
+  const urlApi = host.URL || host.webkitURL;
   try {
-    const host = self as unknown as Host;
-    const urlApi = host.URL || host.webkitURL;
     objURL = urlApi!.createObjectURL(
-      new Blob([workerSource], { type: 'text/javascript;charset=utf-8' }),
+      new Blob([REVOKE_SELF + workerSource], {
+        type: 'text/javascript;charset=utf-8',
+      }),
     );
     if (!objURL) throw new Error('no blob URL');
-    const blobURL = objURL;
-    const worker = make(toWorkerURL(blobURL, injected));
-    untaintedAddEventListener(worker as unknown as EventTarget, 'error', () => {
-      urlApi!.revokeObjectURL(blobURL);
-    });
-    return worker;
+    return constructWorker(
+      objURL,
+      injected,
+    ) as unknown as ImageBitmapDataURLRequestWorker;
   } catch {
-    return make(
-      toWorkerURL(
-        'data:text/javascript;charset=utf-8,' +
-          encodeURIComponent(workerSource),
-        injected,
-      ),
-    );
+    // nothing started from the blob URL, so nothing would free it
+    if (objURL) {
+      try {
+        urlApi!.revokeObjectURL(objURL);
+      } catch {
+        // nothing to free
+      }
+    }
+    return constructWorker(
+      'data:text/javascript;charset=utf-8,' + encodeURIComponent(workerSource),
+      injected,
+    ) as unknown as ImageBitmapDataURLRequestWorker;
   }
 }
 
