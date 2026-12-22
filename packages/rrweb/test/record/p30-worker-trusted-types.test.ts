@@ -187,6 +187,18 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     expect(revoked).toEqual([]);
   });
 
+  it('a named policy whose createScriptURL throws still leaves the string path (a page that accepts strings)', () => {
+    installTrustedTypes(() => ({
+      createScriptURL: () => {
+        throw new TypeError('policy refuses');
+      },
+    }));
+    workerThrows = () => false;
+    createImageBitmapWorker();
+    expect(made).toHaveLength(1);
+    expect(made[0].arg).toBe('blob:https://page.test/1');
+  });
+
   it('createPolicy returning nothing usable is a refusal too', () => {
     installTrustedTypes(() => ({ createScriptURL: () => null }));
     expect(() => createImageBitmapWorker()).toThrow(TypeError);
