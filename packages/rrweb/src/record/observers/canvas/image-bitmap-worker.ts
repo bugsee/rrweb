@@ -27,20 +27,41 @@ type Host = {
   webkitURL?: typeof URL;
 };
 
-/** The URLs the named policy may pass at this moment: only the one the recorder is about to hand to `new Worker`. */
-const allowed = new Set<string>();
-/** `undefined` until the first attempt; `null` when the page refused the policy (an allowlist), which is not retried. */
-let named: PolicyLike | null | undefined;
+type State = {
+  /** The URLs the named policy may pass at this moment: only the one the recorder is about to hand to `new Worker`. */
+  allowed: Set<string>;
+  /** `undefined` until the first attempt; `null` when the page refused the policy (an allowlist), which is not retried. */
+  named: PolicyLike | null | undefined;
+};
+
+/**
+ * The state is kept on the page's global, not in this module: a policy name can be created once per page, and a second copy of
+ * the recorder (a double SDK init, two bundles, a re-evaluated script) must reuse the first copy's policy instead of being
+ * refused the name as a duplicate. The policy's own closure reads the shared `allowed` set, so any copy can use it.
+ */
+const SLOT = Symbol.for('bugsee.rrweb.trustedTypes');
+let own: State = { allowed: new Set(), named: undefined };
+
+function state(): State {
+  try {
+    const host = self as unknown as { [SLOT]?: State };
+    return (host[SLOT] ??= own);
+  } catch {
+    // a frozen or hostile global: this copy's own state
+    return own;
+  }
+}
 
 function getNamedPolicy(): PolicyLike | null {
-  if (named !== undefined) return named;
-  named = null;
+  const shared = state();
+  if (shared.named !== undefined) return shared.named;
+  shared.named = null;
   try {
     const tt = (self as unknown as Host).trustedTypes;
     if (tt && typeof tt.createPolicy === 'function') {
-      named = tt.createPolicy(TRUSTED_TYPES_POLICY_NAME, {
+      shared.named = tt.createPolicy(TRUSTED_TYPES_POLICY_NAME, {
         createScriptURL: (url) => {
-          if (!allowed.has(url))
+          if (!shared.allowed.has(url))
             throw new TypeError('bugsee-rrweb: only the recorder worker URL');
           return url;
         },
@@ -48,9 +69,9 @@ function getNamedPolicy(): PolicyLike | null {
     }
   } catch {
     // an allowlist (`trusted-types` CSP directive) that lacks the name, or a duplicate: as if there were no policy
-    named = null;
+    shared.named = null;
   }
-  return named;
+  return shared.named;
 }
 
 /**
@@ -96,6 +117,7 @@ function constructWorker(
   const policy = getNamedPolicy();
   if (policy) {
     let arg: unknown;
+    const { allowed } = state();
     allowed.add(url);
     try {
       arg = policy.createScriptURL(url);
@@ -184,8 +206,10 @@ function buildWorker(injected?: WorkerScriptURLPolicy): Built {
  * Whether the canvas snapshot worker can be built on this page, by building the real one through the same path
  * (`injected`, then `bugsee-rrweb`, then the strings) and terminating it at once. A host reads this before it turns canvas
  * snapshots on, so a page that refuses every way (an allowlist) is known up front. The named policy this creates is the
- * cached one a later real worker reuses: nothing else ever calls `createPolicy` with the name. A worker terminated before it
- * ran cannot free its own `blob:` URL, so this does.
+ * cached one a later real worker reuses (shared page-wide, so a second copy of the recorder reuses it too). A worker terminated
+ * before it ran cannot free its own `blob:` URL, so this does. It answers what a SYNCHRONOUS refusal shows (Trusted Types, an
+ * unusable policy): a failure that only arrives later as the worker's `error` event (a `worker-src` CSP block under some engines,
+ * a script that fails to load) is not seen here.
  */
 export function canCreateImageBitmapWorker(
   injected?: WorkerScriptURLPolicy,
@@ -206,6 +230,10 @@ export function canCreateImageBitmapWorker(
 
 /** Test seam: forget the cached named policy (a fresh page). */
 export function resetNamedPolicyForTests(): void {
-  named = undefined;
-  allowed.clear();
+  try {
+    delete (self as unknown as { [SLOT]?: State })[SLOT];
+  } catch {
+    // nothing shared to forget
+  }
+  own = { allowed: new Set(), named: undefined };
 }

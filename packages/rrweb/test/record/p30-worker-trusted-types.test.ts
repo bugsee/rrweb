@@ -397,6 +397,63 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
   });
 });
 
+describe('P30: one policy per PAGE, not per copy of the recorder', () => {
+  const MODULE = '../../src/record/observers/canvas/image-bitmap-worker';
+
+  it("a second copy of the recorder on the same page reuses the first copy's policy (a duplicate name would be refused)", async () => {
+    const { created } = installTrustedTypes();
+    const first = await import(MODULE);
+    first.createImageBitmapWorker();
+    vi.resetModules();
+    const second = await import(MODULE);
+    expect(second).not.toBe(first); // really another copy
+    second.createImageBitmapWorker();
+    expect(created).toHaveLength(1);
+    expect(made).toHaveLength(2);
+    for (const m of made) expect(m.arg).toBeInstanceOf(Trusted);
+    // and the shared policy still refuses every URL but the one being handed over
+    expect(() =>
+      created[0].rules.createScriptURL('https://evil.test/x.js'),
+    ).toThrow(TypeError);
+  });
+
+  it('a duplicate-name refusal elsewhere on the page is cached once for every copy', async () => {
+    const createPolicy = vi.fn(() => {
+      throw new TypeError('duplicate');
+    });
+    installTrustedTypes(createPolicy);
+    workerThrows = () => false;
+    const first = await import(MODULE);
+    first.resetNamedPolicyForTests();
+    first.createImageBitmapWorker();
+    vi.resetModules();
+    const second = await import(MODULE);
+    second.createImageBitmapWorker();
+    expect(createPolicy).toHaveBeenCalledTimes(1);
+  });
+
+  it('a page global that cannot hold the shared state (a throwing slot) leaves each copy its own', () => {
+    const { created } = installTrustedTypes();
+    Object.defineProperty(self, Symbol.for('bugsee.rrweb.trustedTypes'), {
+      configurable: true,
+      get() {
+        throw new Error('hostile global');
+      },
+    });
+    try {
+      createImageBitmapWorker();
+      createImageBitmapWorker();
+    } finally {
+      delete (self as unknown as Record<symbol, unknown>)[
+        Symbol.for('bugsee.rrweb.trustedTypes')
+      ];
+    }
+    expect(created).toHaveLength(1);
+    expect(made).toHaveLength(2);
+    expect((made[1].arg as Trusted).value).toBe('blob:https://page.test/2');
+  });
+});
+
 describe('P30: the non-inline (web store) build', () => {
   it('constructs the plain worker class, without building any URL', async () => {
     vi.resetModules();
