@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Mirror } from 'rrweb-snapshot';
 import {
+  canCreateImageBitmapWorker,
   createImageBitmapWorker,
   resetNamedPolicyForTests,
   TRUSTED_TYPES_POLICY_NAME,
@@ -330,5 +331,43 @@ describe('P30: the non-inline (web store) build', () => {
     vi.doUnmock(
       '../../src/record/workers/image-bitmap-data-url-worker?worker-source',
     );
+  });
+});
+
+describe('P30: canCreateImageBitmapWorker (the host probe)', () => {
+  it('is true and terminates the probe worker when the worker can be built', () => {
+    installTrustedTypes();
+    const term = vi.spyOn(FakeWorker.prototype, 'terminate');
+    expect(canCreateImageBitmapWorker()).toBe(true);
+    expect(made).toHaveLength(1);
+    expect(term).toHaveBeenCalledTimes(1);
+  });
+
+  it('is false when every way is refused (an allowlist without bugsee-rrweb)', () => {
+    installTrustedTypes(() => {
+      throw new TypeError('disallowed');
+    });
+    expect(canCreateImageBitmapWorker()).toBe(false);
+  });
+
+  it('is true with an injected policy on such a page', () => {
+    installTrustedTypes(() => {
+      throw new TypeError('disallowed');
+    });
+    expect(canCreateImageBitmapWorker((u) => new Trusted(u))).toBe(true);
+  });
+
+  it('a Worker whose terminate throws still counts as built', () => {
+    workerThrows = () => false;
+    vi.spyOn(FakeWorker.prototype, 'terminate').mockImplementation(() => {
+      throw new Error('x');
+    });
+    expect(canCreateImageBitmapWorker()).toBe(true);
+  });
+
+  it('is exposed as record.canBuildCanvasWorker', async () => {
+    const { record } = await import('../../src/index');
+    installTrustedTypes();
+    expect(record.canBuildCanvasWorker()).toBe(true);
   });
 });

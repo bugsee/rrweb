@@ -125,6 +125,28 @@ export function createImageBitmapWorker(
   }
 }
 
+/**
+ * Whether the canvas snapshot worker can be built on this page, by building the real one through the same path
+ * (`injected`, then `bugsee-rrweb`, then the strings) and terminating it at once. A host reads this before it turns canvas
+ * snapshots on, so a page that refuses every way (an allowlist) is known up front. The named policy this creates is the
+ * cached one a later real worker reuses: nothing else ever calls `createPolicy` with the name.
+ */
+export function canCreateImageBitmapWorker(
+  injected?: WorkerScriptURLPolicy,
+): boolean {
+  try {
+    const worker = createImageBitmapWorker(injected);
+    try {
+      worker.terminate();
+    } catch {
+      // built, which is what is asked
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Test seam: forget the cached named policy (a fresh page). */
 export function resetNamedPolicyForTests(): void {
   named = undefined;
