@@ -176,6 +176,17 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     expect(createPolicy).toHaveBeenCalledTimes(1);
   });
 
+  it('a refused policy name on a page that still accepts strings: the blob string worker starts, no blob wasted', () => {
+    installTrustedTypes(() => {
+      throw new TypeError('Policy "bugsee-rrweb" disallowed');
+    });
+    workerThrows = () => false;
+    createImageBitmapWorker();
+    expect(made).toHaveLength(1);
+    expect(made[0].arg).toBe('blob:https://page.test/1');
+    expect(revoked).toEqual([]);
+  });
+
   it('createPolicy returning nothing usable is a refusal too', () => {
     installTrustedTypes(() => ({ createScriptURL: () => null }));
     expect(() => createImageBitmapWorker()).toThrow(TypeError);
