@@ -424,6 +424,31 @@ describe('P30: the non-inline (web store) build', () => {
 });
 
 describe('P30: canCreateImageBitmapWorker (the host probe)', () => {
+  it('a probe that ends on the data: fallback (no blob URL to free) is still true', () => {
+    installTrustedTypes();
+    workerThrows = (arg) => valueOf(arg).startsWith('blob:');
+    expect(canCreateImageBitmapWorker()).toBe(true);
+    expect(valueOf(made[0].arg)).toMatch(/^data:/);
+  });
+
+  it('uses webkitURL where URL is absent', () => {
+    workerThrows = () => false;
+    const create = vi.fn(() => 'blob:https://page.test/webkit');
+    const URL0 = globalThis.URL;
+    vi.stubGlobal('URL', undefined);
+    vi.stubGlobal('webkitURL', {
+      createObjectURL: create,
+      revokeObjectURL: () => {},
+    });
+    try {
+      createImageBitmapWorker();
+    } finally {
+      vi.stubGlobal('URL', URL0);
+    }
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(made[0].arg).toBe('blob:https://page.test/webkit');
+  });
+
   it('is true and terminates the probe worker when the worker can be built', () => {
     installTrustedTypes();
     const term = vi.spyOn(FakeWorker.prototype, 'terminate');
