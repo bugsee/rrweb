@@ -147,6 +147,15 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     );
   });
 
+  it('a named-policy URL the page then REFUSES at the Worker constructor falls through to the plain string (a page that accepts strings but not this policy)', () => {
+    installTrustedTypes();
+    // the page refuses a TrustedScriptURL here but accepts the plain string
+    workerThrows = (arg) => arg instanceof Trusted;
+    createImageBitmapWorker();
+    expect(made).toHaveLength(1);
+    expect(made[0].arg).toBe('blob:https://page.test/1');
+  });
+
   it('uses the data: URL when no blob URL can be made', () => {
     installTrustedTypes();
     (URL.createObjectURL as any).mockImplementation(() => '');
