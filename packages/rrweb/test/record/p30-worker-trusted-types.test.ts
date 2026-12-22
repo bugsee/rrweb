@@ -204,6 +204,35 @@ describe('P30: the canvas snapshot worker and Trusted Types', () => {
     expect(() => createImageBitmapWorker()).toThrow(TypeError);
   });
 
+  it('a page without createPolicy is checked once, not on every worker build', () => {
+    let reads = 0;
+    Object.defineProperty(g, 'trustedTypes', {
+      configurable: true,
+      get() {
+        reads++;
+        return {};
+      },
+    });
+    workerThrows = () => false;
+    createImageBitmapWorker();
+    createImageBitmapWorker();
+    expect(reads).toBe(1);
+  });
+
+  it('what the policy accepts does not depend on anything a page can patch (Set.prototype)', () => {
+    const { created } = installTrustedTypes();
+    createImageBitmapWorker();
+    const has = Set.prototype.has;
+    Set.prototype.has = () => true; // a hostile page script
+    try {
+      expect(() =>
+        created[0].rules.createScriptURL('https://evil.test/x.js'),
+      ).toThrow(TypeError);
+    } finally {
+      Set.prototype.has = has;
+    }
+  });
+
   it('a trustedTypes object without createPolicy is no policy', () => {
     g.trustedTypes = {};
     expect(() => createImageBitmapWorker()).toThrow(TypeError);
