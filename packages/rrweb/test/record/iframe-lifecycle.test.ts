@@ -200,14 +200,38 @@ describe('same-origin iframe observers', function (this: ISuite) {
     // the src next to the srcdoc of the readable iframe is not recorded either (replay would load it: #2103)
     expect(events).not.toContain('about:blank#1');
     // the src of an iframe is recorded when keepIframeSrcFn keeps it (about: only)
-    expect(new Set(events.match(/"src":"[^"]*"/g))).toEqual(
-      new Set(['"src":"about:blank#"', '"src":"about:blank#used"']),
-    );
+    // two iframes end with that src: the readable one once its srcdoc is removed, and the sandboxed one
+    expect(events.match(/"src":"[^"]*"/g)).toEqual([
+      '"src":"about:blank#"',
+      '"src":"about:blank#used"',
+      '"src":"about:blank#used"',
+    ]);
     expect(events).not.toContain('secret');
     // the document it shows is recorded instead, its masked element masked
     expect(events).toContain('in iframe');
     expect(events).toContain('"textContent":"******"');
   });
+  it('records no src when the srcdoc of an iframe without one is removed', async () => {
+    await ctx.page.evaluate(() => {
+      document.querySelector('iframe')!.removeAttribute('srcdoc');
+    });
+    await waitForRAF(ctx.page);
+    expect(JSON.stringify(ctx.events)).not.toContain('"src"');
+  });
+
+  it('records neither src nor rr_src when keepIframeSrcFn refuses the src of an iframe whose srcdoc is removed', async () => {
+    await ctx.page.evaluate(() => {
+      const iframe = document.querySelector('iframe')!;
+      iframe.setAttribute('src', 'https://refused.example/page');
+    });
+    await waitForRAF(ctx.page);
+    await ctx.page.evaluate(() => {
+      document.querySelector('iframe')!.removeAttribute('srcdoc');
+    });
+    await waitForRAF(ctx.page);
+    expect(JSON.stringify(ctx.events)).not.toContain('refused.example');
+  });
+
   it('records the src of an iframe it could not see until its srcdoc is removed (#2103)', async () => {
     await ctx.page.evaluate(() => {
       // hidden while the srcdoc is shown: the browser ignores it, and replay would load it
@@ -222,5 +246,53 @@ describe('same-origin iframe observers', function (this: ISuite) {
     const events = JSON.stringify(ctx.events);
     expect(events).toContain('"src":"about:blank#kept"');
     expect(events).not.toContain('srcdoc');
+  });
+});
+
+describe('src of an iframe whose srcdoc is removed, with maskAttributeFn', function (this: ISuite) {
+  vi.setConfig({ testTimeout: 100_000 });
+  const ctx = {} as ISuite;
+
+  beforeAll(async () => {
+    ctx.browser = await launchPuppeteer();
+    ctx.code = fs.readFileSync(
+      path.resolve(__dirname, '../../dist/rrweb.umd.cjs'),
+      'utf8',
+    );
+  });
+  afterAll(async () => {
+    await ctx.browser.close();
+  });
+
+  it('masks it as any other src (P19)', async () => {
+    ctx.page = await ctx.browser.newPage();
+    await ctx.page.goto('about:blank');
+    await ctx.page.setContent(
+      `<!DOCTYPE html><html><body><iframe src="about:blank#secret" srcdoc="<p>in iframe</p>"></iframe></body></html>`,
+    );
+    await ctx.page.evaluate(ctx.code);
+    ctx.events = [];
+    await ctx.page.exposeFunction('emit', (e: eventWithTime) => {
+      ctx.events.push(e);
+    });
+    await ctx.page.evaluate(() => {
+      const win = window as unknown as IWindow;
+      win.rrweb.record({
+        emit: win.emit,
+        keepIframeSrcFn: () => true,
+        maskAttributeFn: (name: string, value: string) =>
+          name === 'src' ? 'MASKED' : value,
+      });
+    });
+    await waitForRAF(ctx.page);
+    await ctx.page.evaluate(() => {
+      document.querySelector('iframe')!.removeAttribute('srcdoc');
+    });
+    await waitForRAF(ctx.page);
+    const events = JSON.stringify(ctx.events);
+    expect(events).toContain('"src":"MASKED"');
+    expect(events).not.toContain('about:blank#secret');
+    expect(events).not.toContain('srcdoc');
+    await ctx.page.close();
   });
 });

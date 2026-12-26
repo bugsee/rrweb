@@ -1969,7 +1969,7 @@ export default class MutationBuffer {
           attributeName === 'srcdoc' &&
           value === null &&
           target.hasAttribute('src') &&
-          (target as HTMLIFrameElement).contentDocument
+          contentDocumentOf(target as HTMLIFrameElement)
         ) {
           // the browser loads src now, which we left out until here (as the attribute, like any other `src`: the
           // absolute URL, `keepIframeSrcFn` and `maskAttributeFn` (P19) all follow from it below)

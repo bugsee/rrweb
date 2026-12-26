@@ -649,7 +649,7 @@ export function isNodeMetaEqual(a: serializedNode, b: serializedNode): boolean {
 export function canSeeIntoSrcdoc(iframe: HTMLIFrameElement): boolean {
   return (
     iframe.hasAttribute('srcdoc') &&
-    !!iframe.contentDocument &&
+    !!contentDocumentOf(iframe) &&
     !iframe.matches('[sandbox]:not([sandbox~="allow-same-origin" i])')
   );
 }
