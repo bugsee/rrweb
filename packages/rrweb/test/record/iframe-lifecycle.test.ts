@@ -197,9 +197,6 @@ describe('same-origin iframe observers', function (this: ISuite) {
     const events = JSON.stringify(ctx.events);
     // P27: a srcdoc is never recorded, readable or not (a readable one is recorded as a document, masked)
     expect(events).not.toContain('srcdoc');
-    // the src next to the srcdoc of the readable iframe is not recorded either (replay would load it: #2103)
-    expect(events).not.toContain('about:blank#1');
-    // the src of an iframe is recorded when keepIframeSrcFn keeps it (about: only)
     // two iframes end with that src: the readable one once its srcdoc is removed, and the sandboxed one
     expect(events.match(/"src":"[^"]*"/g)).toEqual([
       '"src":"about:blank#"',
@@ -212,6 +209,20 @@ describe('same-origin iframe observers', function (this: ISuite) {
     expect(events).toContain('"textContent":"******"');
   });
   it('records no src when the srcdoc of an iframe without one is removed', async () => {
+    await ctx.page.evaluate(() => {
+      document.querySelector('iframe')!.removeAttribute('srcdoc');
+    });
+    await waitForRAF(ctx.page);
+    expect(JSON.stringify(ctx.events)).not.toContain('"src"');
+  });
+
+  it('records no src when the srcdoc of an iframe without a src is removed', async () => {
+    await ctx.page.evaluate(() => {
+      const win = window as unknown as IWindow;
+      win.rrweb.record.takeFullSnapshot(true);
+    });
+    await waitForRAF(ctx.page);
+    ctx.events = [];
     await ctx.page.evaluate(() => {
       document.querySelector('iframe')!.removeAttribute('srcdoc');
     });

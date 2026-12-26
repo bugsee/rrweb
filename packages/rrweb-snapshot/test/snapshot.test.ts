@@ -14,7 +14,7 @@ import snapshot, {
 } from '../src/snapshot';
 import { elementNode, serializedNodeWithId } from '../src/types';
 import type { serializedElementNodeWithId } from '@rrweb/types';
-import { Mirror, absolutifyURLs } from '../src/utils';
+import { Mirror, absolutifyURLs, canSeeIntoSrcdoc } from '../src/utils';
 
 const serializeNode = (
   node: Node,
@@ -1349,6 +1349,39 @@ describe('P20: a canvas that cannot be read does not abort the snapshot', () => 
     const read = taint(doc.getElementById('b')!);
     snapshot(doc, { recordCanvas: true, blockClass: 'blk' });
     expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('canSeeIntoSrcdoc()', () => {
+  const frame = (attrs: Record<string, string>, attach = true) => {
+    const iframe = document.createElement('iframe');
+    for (const [k, v] of Object.entries(attrs)) iframe.setAttribute(k, v);
+    if (attach) document.body.append(iframe);
+    return iframe;
+  };
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('needs a srcdoc and a document', () => {
+    expect(canSeeIntoSrcdoc(frame({ srcdoc: 'x' }))).toBe(true);
+    expect(canSeeIntoSrcdoc(frame({}))).toBe(false);
+    expect(canSeeIntoSrcdoc(frame({ srcdoc: 'x' }, false))).toBe(false);
+  });
+
+  it('refuses a sandbox that lacks allow-same-origin (any case, as a token)', () => {
+    expect(canSeeIntoSrcdoc(frame({ srcdoc: 'x', sandbox: '' }))).toBe(false);
+    expect(
+      canSeeIntoSrcdoc(frame({ srcdoc: 'x', sandbox: 'allow-scripts' })),
+    ).toBe(false);
+    expect(
+      canSeeIntoSrcdoc(frame({ srcdoc: 'x', sandbox: 'allow-same-originx' })),
+    ).toBe(false);
+    expect(
+      canSeeIntoSrcdoc(
+        frame({ srcdoc: 'x', sandbox: 'allow-scripts ALLOW-SAME-ORIGIN' }),
+      ),
+    ).toBe(true);
   });
 });
 
