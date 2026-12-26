@@ -63,7 +63,10 @@ describe('same-origin iframe observers', function (this: ISuite) {
     await ctx.page.evaluate(() => {
       const win = window as unknown as IWindow;
       win.iframeDocument = document.querySelector('iframe')!.contentDocument!;
-      win.rrweb.record({ emit: win.emit });
+      win.rrweb.record({
+        emit: win.emit,
+        keepIframeSrcFn: (src) => !!src && src.startsWith('about:'),
+      });
     });
     await waitForRAF(ctx.page);
   });
@@ -141,5 +144,83 @@ describe('same-origin iframe observers', function (this: ISuite) {
     });
     await waitForRAF(ctx.page);
     expect(attributeMutations()).toHaveLength(1);
+  });
+
+  it('never records srcdoc, and its src only when it cannot see into the iframe', async () => {
+    // an iframe with both: the browser shows its srcdoc, which holds a masked element
+    await ctx.page.evaluate(() => {
+      document.querySelector('iframe')!.remove();
+      const iframe = document.createElement('iframe');
+      iframe.setAttribute('src', 'about:blank#1');
+      iframe.setAttribute('sandbox', 'allow-same-origin');
+      iframe.setAttribute(
+        'srcdoc',
+        "<p>in iframe</p><p class='rr-mask'>secret</p>",
+      );
+      document.body.append(iframe);
+      return new Promise((resolve) => (iframe.onload = resolve));
+    });
+    await waitForRAF(ctx.page);
+    await ctx.page.evaluate(() => {
+      const iframe = document.createElement('iframe');
+      document.body.append(iframe);
+      // we can still see into the empty page it has now, but not into srcdoc
+      iframe.setAttribute('sandbox', '');
+      iframe.srcdoc = 'sandboxed';
+    });
+    await waitForRAF(ctx.page);
+    await ctx.page.evaluate(() =>
+      Promise.all(
+        Array.from(document.querySelectorAll('iframe'), (iframe) => {
+          iframe.src = `about:blank#${iframe.sandbox}`;
+          iframe.srcdoc += ' changed';
+          return new Promise((resolve) => (iframe.onload = resolve));
+        }),
+      ),
+    );
+    await waitForRAF(ctx.page);
+    await ctx.page.evaluate(() =>
+      document.querySelectorAll('iframe').forEach((iframe) => {
+        // keepIframeSrcFn should get the full url, which has a lowercase about:
+        iframe.src = 'ABOUT:blank#used';
+        iframe.removeAttribute('srcdoc');
+      }),
+    );
+    await waitForRAF(ctx.page);
+    await ctx.page.evaluate(() => {
+      const iframe = document.querySelector('iframe')!;
+      iframe.setAttribute('sandbox', '');
+      iframe.srcdoc = 'now sandboxed';
+    });
+    await waitForRAF(ctx.page);
+
+    const events = JSON.stringify(ctx.events);
+    // P27: a srcdoc is never recorded, readable or not (a readable one is recorded as a document, masked)
+    expect(events).not.toContain('srcdoc');
+    // the src next to the srcdoc of the readable iframe is not recorded either (replay would load it: #2103)
+    expect(events).not.toContain('about:blank#1');
+    // the src of an iframe is recorded when keepIframeSrcFn keeps it (about: only)
+    expect(new Set(events.match(/"src":"[^"]*"/g))).toEqual(
+      new Set(['"src":"about:blank#"', '"src":"about:blank#used"']),
+    );
+    expect(events).not.toContain('secret');
+    // the document it shows is recorded instead, its masked element masked
+    expect(events).toContain('in iframe');
+    expect(events).toContain('"textContent":"******"');
+  });
+  it('records the src of an iframe it could not see until its srcdoc is removed (#2103)', async () => {
+    await ctx.page.evaluate(() => {
+      // hidden while the srcdoc is shown: the browser ignores it, and replay would load it
+      document.querySelector('iframe')!.setAttribute('src', 'about:blank#kept');
+    });
+    await waitForRAF(ctx.page);
+    expect(JSON.stringify(ctx.events)).not.toContain('about:blank#kept');
+    await ctx.page.evaluate(() => {
+      document.querySelector('iframe')!.removeAttribute('srcdoc');
+    });
+    await waitForRAF(ctx.page);
+    const events = JSON.stringify(ctx.events);
+    expect(events).toContain('"src":"about:blank#kept"');
+    expect(events).not.toContain('srcdoc');
   });
 });

@@ -16,7 +16,10 @@ import { elementNode, serializedNodeWithId } from '../src/types';
 import type { serializedElementNodeWithId } from '@rrweb/types';
 import { Mirror, absolutifyURLs } from '../src/utils';
 
-const serializeNode = (node: Node): serializedNodeWithId | null => {
+const serializeNode = (
+  node: Node,
+  options?: Partial<Parameters<typeof serializeNodeWithId>[1]>,
+): serializedNodeWithId | null => {
   return serializeNodeWithId(node, {
     doc: document,
     mirror: new Mirror(),
@@ -29,6 +32,7 @@ const serializeNode = (node: Node): serializedNodeWithId | null => {
     maskTextFn: undefined,
     maskInputFn: undefined,
     slimDOMOptions: {},
+    ...options,
   });
 };
 
@@ -57,6 +61,51 @@ describe('absolute url to stylesheet', () => {
     expect(absolutifyURLs('url("../a.jpg#c/d")', href + '#e/f')).toEqual(
       `url("http://localhost/a.jpg#c/d")`,
     );
+  });
+
+  it('can handle brackets in filename', () => {
+    expect(absolutifyURLs('url( "aa().css" )', href)).toEqual(
+      `url("http://localhost/css/aa().css")`,
+    );
+  });
+
+  it.each(['"', "'", ''])(
+    'ignores surrounding CSS whitespace with quote %j',
+    (quote) => {
+      const padding = ' \t\n\r\f';
+      const url = `url(${padding}${quote}a.jpg${quote}${padding})`;
+      expect(absolutifyURLs(url, href)).toEqual(
+        `url(${quote}http://localhost/css/a.jpg${quote})`,
+      );
+    },
+  );
+
+  it('preserves whitespace inside quotes and non-breaking spaces in paths', () => {
+    expect(absolutifyURLs('url(" a.jpg ")', href)).toEqual(
+      'url("http://localhost/css/ a.jpg ")',
+    );
+    expect(absolutifyURLs('url(\u00a0a.jpg\u00a0)', href)).toEqual(
+      'url(http://localhost/css/\u00a0a.jpg\u00a0)',
+    );
+    expect(absolutifyURLs('url(\u00a0"a.jpg")', href)).toEqual(
+      'url(\u00a0"a.jpg")',
+    );
+  });
+
+  it.each([
+    ['url(  "../a.jpg"  )', 'url("http://localhost/a.jpg")'],
+    ["url(\n  '/a.jpg'\n)", "url('http://localhost/a.jpg')"],
+    ['url( ./a.jpg )', 'url(http://localhost/css/a.jpg)'],
+    ["url( 'http://example.com/a.jpg' )", "url('http://example.com/a.jpg')"],
+    ["url( '' )", "url( '' )"],
+    ['url( )', 'url( )'],
+  ])('handles whitespace in %j', (input, expected) => {
+    expect(absolutifyURLs(input, href)).toBe(expected);
+  });
+
+  it('leaves an unterminated url with long padding unchanged', () => {
+    const input = 'url(' + ' '.repeat(5000);
+    expect(absolutifyURLs(input, href)).toBe(input);
   });
 
   it('leaves fragment-only references alone', () => {
@@ -349,6 +398,21 @@ describe('ignoreAttribute()', () => {
   it('does not ignore other attributes or other elements', () => {
     expect(ignoreAttribute('video', 'src', '')).toEqual(false);
     expect(ignoreAttribute('div', 'autoplay', '')).toEqual(false);
+  });
+});
+
+describe('style attributes', () => {
+  it('absolutifies urls with whitespace inside url()', () => {
+    const el = document.createElement('div');
+    el.setAttribute('style', "background-image: url( 'img/a.png' );");
+    expect(serializeNode(el)).toMatchObject({
+      attributes: {
+        style: `background-image: url('${new URL(
+          'img/a.png',
+          document.baseURI,
+        )}');`,
+      },
+    });
   });
 });
 
@@ -1285,5 +1349,67 @@ describe('P20: a canvas that cannot be read does not abort the snapshot', () => 
     const read = taint(doc.getElementById('b')!);
     snapshot(doc, { recordCanvas: true, blockClass: 'blk' });
     expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('iframe srcdoc', () => {
+  const frame = (attrs: Record<string, string>) => {
+    const iframe = document.createElement('iframe');
+    for (const [k, v] of Object.entries(attrs)) iframe.setAttribute(k, v);
+    return iframe;
+  };
+
+  it('is never recorded (P27), whether or not its document is recorded', () => {
+    const iframe = frame({ srcdoc: '<p class="rr-mask">secret</p>' });
+    // it has no document
+    expect(
+      serializeNode(iframe, { onIframeLoad: vi.fn() })!.attributes,
+    ).not.toHaveProperty('srcdoc');
+    // it has one, and it is asked for
+    document.body.append(iframe);
+    expect(
+      serializeNode(iframe, { onIframeLoad: vi.fn() })!.attributes,
+    ).not.toHaveProperty('srcdoc');
+    // it has one, but nobody asked for it
+    expect(serializeNode(iframe)!.attributes).not.toHaveProperty('srcdoc');
+    iframe.remove();
+  });
+
+  it('records neither srcdoc nor src when the document it shows is recorded (#2103)', () => {
+    const iframe = frame({ src: 'about:blank#a', srcdoc: 'secret' });
+    document.body.append(iframe);
+    const attributes = serializeNode(iframe, {
+      onIframeLoad: vi.fn(),
+      keepIframeSrcFn: () => true,
+    })!.attributes;
+    expect(attributes).not.toHaveProperty('srcdoc');
+    expect(attributes).not.toHaveProperty('src');
+    expect(attributes).not.toHaveProperty('rr_src');
+    iframe.remove();
+  });
+
+  it('keeps a src that keepIframeSrcFn keeps, masked by maskAttributeFn (P19), next to a srcdoc it cannot record', () => {
+    const iframe = frame({ src: 'about:blank#a', srcdoc: 'secret' });
+    // nobody asked for its document: `onIframeLoad` is not given
+    document.body.append(iframe);
+    const attributes = serializeNode(iframe, {
+      keepIframeSrcFn: () => true,
+      maskAttributeFn: (name, value) => (name === 'src' ? '***' : value),
+    })!.attributes;
+    expect(attributes).not.toHaveProperty('srcdoc');
+    expect(attributes.src).toBe('***');
+    iframe.remove();
+  });
+
+  it('does not affect the src of other iframes', () => {
+    const iframe = frame({ src: 'about:blank' });
+    document.body.append(iframe);
+    expect(
+      serializeNode(iframe, {
+        onIframeLoad: vi.fn(),
+        keepIframeSrcFn: () => true,
+      }),
+    ).toMatchObject({ attributes: { src: 'about:blank' } });
+    iframe.remove();
   });
 });

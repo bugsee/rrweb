@@ -29,6 +29,7 @@ import {
   isNativeShadowDom,
   stringifyStylesheet,
   getInputType,
+  canSeeIntoSrcdoc,
   toLowerCase,
   extractFileExtension,
   absolutifyURLs,
@@ -2565,6 +2566,12 @@ export function serializeNodeWithId(
     serializedNode.tagName === 'iframe' &&
     !isBlockedNode
   ) {
+    if (onIframeLoad && canSeeIntoSrcdoc(n as HTMLIFrameElement)) {
+      // we record its document instead, with blocking and masking applied (its `srcdoc` itself is never recorded:
+      // P27, `ignoreAttribute`)
+      // the browser ignores src next to srcdoc, but replay would load it
+      delete serializedNode.attributes.src;
+    }
     onceIframeLoaded(
       n as HTMLIFrameElement,
       () => {
