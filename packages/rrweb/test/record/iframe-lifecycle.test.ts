@@ -207,6 +207,8 @@ describe('same-origin iframe observers', function (this: ISuite) {
     // the document it shows is recorded instead, its masked element masked
     expect(events).toContain('in iframe');
     expect(events).toContain('"textContent":"******"');
+    // and the document of its changed srcdoc too
+    expect(events).toContain('"textContent":" changed"');
   });
   it('records no src when the srcdoc of an iframe without one is removed', async () => {
     await ctx.page.evaluate(() => {

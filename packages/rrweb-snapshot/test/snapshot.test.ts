@@ -1385,6 +1385,24 @@ describe('canSeeIntoSrcdoc()', () => {
   });
 });
 
+describe('canSeeIntoSrcdoc() on a page where the document read throws (P20)', () => {
+  it('answers false instead of throwing', () => {
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('srcdoc', 'x');
+    document.body.append(iframe);
+    Object.defineProperty(iframe, 'contentDocument', {
+      get() {
+        throw new DOMException('blocked', 'SecurityError');
+      },
+    });
+    expect(canSeeIntoSrcdoc(iframe)).toBe(false);
+    expect(() =>
+      serializeNode(iframe, { onIframeLoad: vi.fn() }),
+    ).not.toThrow();
+    iframe.remove();
+  });
+});
+
 describe('iframe srcdoc', () => {
   const frame = (attrs: Record<string, string>) => {
     const iframe = document.createElement('iframe');

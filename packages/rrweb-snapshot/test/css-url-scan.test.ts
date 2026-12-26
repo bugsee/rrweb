@@ -93,6 +93,14 @@ describe('absolutifyURLs url() scan', () => {
     ['url()', 'url()'],
     ['url("a\nb")', 'url("a\nb")'],
     ['url(a\\', 'url(a\\'],
+    // an escape cannot take a line terminator, an unquoted url holds no quote, `.` stops at any line terminator
+    ['url(a\\\n)', 'url(a\\\n)'],
+    ["url(a'b)", "url(a'b)"],
+    ['url("a\u2028b")', 'url("a\u2028b")'],
+    ['url("a\u2029b")', 'url("a\u2029b")'],
+    // a double-quoted url ends at the first `")`, not at a later one, and a line break before it ends the scan
+    ['url("\nurl(")x")', 'url("\nurl("http://h/d/)x")'],
+    ['url("a")x")', 'url("http://h/d/a")x")'],
   ])('%j -> %j', (input, expected) => {
     expect(absolutifyURLs(input, 'http://h/d/s.css')).toBe(expected);
   });
