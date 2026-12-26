@@ -8,6 +8,8 @@
 
 - [#2103](https://github.com/rrweb-io/rrweb/pull/2103) [`1c018e6`](https://github.com/rrweb-io/rrweb/commit/1c018e652a41fdb8232e7d8c2e8e35d2981e9422) Thanks [@roggernaut](https://github.com/roggernaut)! - Don't record the `srcdoc` of iframes whose document is recorded, as it ignored blocking and masking inside the iframe
 
+  Bugsee fork: P27 already never recorded `srcdoc`; this adds the `src` handling (the `src` of an iframe whose `srcdoc` document is recorded is dropped, and recorded when the `srcdoc` is removed) and the `url()` grammar. See `BUGSEE_PORT.md` P31.
+
 ## 2.4.1
 
 ### Patch Changes
