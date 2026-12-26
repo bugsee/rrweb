@@ -13,6 +13,7 @@ import {
   resolveInputValue,
   isNativeShadowDom,
   getInputType,
+  canSeeIntoSrcdoc,
   toLowerCase,
   getValidTagName,
   createMaskCache,
@@ -1909,7 +1910,7 @@ export default class MutationBuffer {
         const tagNameLower = getValidTagName(target);
         let attributeName = m.attributeName as string;
         let value = (m.target as HTMLElement).getAttribute(attributeName);
-        const rawValue = value;
+        let rawValue = value;
 
         if (attributeName === 'value' && tagNameLower === 'option') {
           // an option's value follows its select, as in the snapshot (one rule: `shouldMaskOptionSelection`)
@@ -1952,6 +1953,28 @@ export default class MutationBuffer {
           // The change itself is not recorded, but it may be the one that blocks an iframe (or its container).
           this.iframeManager.releaseBlockedIframes(m.target);
           return;
+        }
+
+        if (
+          tagNameLower === 'iframe' &&
+          (attributeName === 'srcdoc' || attributeName === 'src') &&
+          canSeeIntoSrcdoc(target as HTMLIFrameElement)
+        ) {
+          // we record its document instead, with blocking and masking applied
+          // the browser ignores src next to srcdoc, but replay would load it
+          return;
+        }
+        if (
+          tagNameLower === 'iframe' &&
+          attributeName === 'srcdoc' &&
+          value === null &&
+          target.hasAttribute('src') &&
+          contentDocumentOf(target as HTMLIFrameElement)
+        ) {
+          // the browser loads src now, which we left out until here (as the attribute, like any other `src`: the
+          // absolute URL, `keepIframeSrcFn` and `maskAttributeFn` (P19) all follow from it below)
+          attributeName = 'src';
+          value = rawValue = target.getAttribute('src');
         }
 
         let item = this.attributeMap.get(m.target);

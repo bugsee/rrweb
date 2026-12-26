@@ -5,7 +5,9 @@
 import { describe, it, expect } from 'vitest';
 import { absolutifyURLs } from '../src/utils';
 
-const REFERENCE = /url\((?:(')([^']*)'|(")(.*?)"|([^)]*))\)/gm;
+// rrweb 2.4.2 (#2088): CSS whitespace around the url, and an unquoted url holds no parenthesis, quote or whitespace
+const REFERENCE =
+  /url\([ \t\n\r\f]*(?:(')([^']*)'|(")(.*?)"|((?:\\.|[^\\()"'\t\n\r\f ])+))[ \t\n\r\f]*\)/g;
 
 const viaRegexAbsolutify = (css: string) =>
   css.replace(
@@ -19,21 +21,8 @@ const viaRegexAbsolutify = (css: string) =>
       path2: string,
       path3: string,
     ) => {
-      let filePath = path1 || path2 || path3;
-      let maybeQuote = quote1 || quote2 || '';
-      if (path3) {
-        // P23: spaces and quotes inside `url( 'a' )`
-        filePath = path3.trim();
-        const q = filePath[0];
-        if (
-          (q === "'" || q === '"') &&
-          filePath.length > 1 &&
-          filePath[filePath.length - 1] === q
-        ) {
-          maybeQuote = q;
-          filePath = filePath.slice(1, -1);
-        }
-      }
+      const filePath = path1 || path2 || path3;
+      const maybeQuote = quote1 || quote2 || '';
       if (!filePath) return origin;
       if (/^(?:[a-z+-]+:)?\/\//i.test(filePath) || /^www\..*/i.test(filePath))
         return `url(${maybeQuote}${filePath}${maybeQuote})`;
@@ -71,7 +60,12 @@ const PIECES = [
   '\n',
   '\r',
   '\u2028',
+  '\u00a0',
+  '\t',
+  '\f',
+  '\\',
   ' ',
+  '\\)',
   'data:x,y',
   '//c/',
   'www.',
@@ -81,6 +75,36 @@ const PIECES = [
 ];
 
 describe('absolutifyURLs url() scan', () => {
+  it.each([
+    // #2088: whitespace and parentheses
+    ['url( "aa().css" )', 'url("http://h/d/aa().css")'],
+    ["url(\t'a(b).css'\f)", "url('http://h/d/a(b).css')"],
+    ['url(\n"a" \r\n)', 'url("http://h/d/a")'],
+    ['url( a\\)b.png )', 'url(http://h/d/a\\)b.png)'],
+    ['url(" a.jpg ")', 'url("http://h/d/ a.jpg ")'],
+    // P23: the older whitespace handling stays
+    ["url( 'a.jpg' )", "url('http://h/d/a.jpg')"],
+    ['url(  "/a.jpg"  )', 'url("http://h/a.jpg")'],
+    ['url( a.jpg )', 'url(http://h/d/a.jpg)'],
+    // not CSS whitespace, not a url this scan rewrites
+    ['url(\u00a0"a.jpg")', 'url(\u00a0"a.jpg")'],
+    ['url(a b)', 'url(a b)'],
+    ['url( )', 'url( )'],
+    ['url()', 'url()'],
+    ['url("a\nb")', 'url("a\nb")'],
+    ['url(a\\', 'url(a\\'],
+    // an escape cannot take a line terminator, an unquoted url holds no quote, `.` stops at any line terminator
+    ['url(a\\\n)', 'url(a\\\n)'],
+    ["url(a'b)", "url(a'b)"],
+    ['url("a\u2028b")', 'url("a\u2028b")'],
+    ['url("a\u2029b")', 'url("a\u2029b")'],
+    // a double-quoted url ends at the first `")`, not at a later one, and a line break before it ends the scan
+    ['url("\nurl(")x")', 'url("\nurl("http://h/d/)x")'],
+    ['url("a")x")', 'url("http://h/d/a")x")'],
+  ])('%j -> %j', (input, expected) => {
+    expect(absolutifyURLs(input, 'http://h/d/s.css')).toBe(expected);
+  });
+
   it('matches the regular expression it replaced on random CSS', () => {
     let seed = 1;
     const rand = (n: number) => (
@@ -97,7 +121,14 @@ describe('absolutifyURLs url() scan', () => {
   });
 
   it('stays linear on CSS with many unclosed url(', () => {
-    for (const unit of ['url("a', 'url((', "url('a"]) {
+    for (const unit of [
+      'url("a',
+      'url((',
+      "url('a",
+      'url(  "a',
+      'url(a ',
+      'url(a\\',
+    ]) {
       const css = unit.repeat(100_000);
       const t0 = performance.now();
       expect(absolutifyURLs(css, 'http://h/d/s.css')).toBe(css);

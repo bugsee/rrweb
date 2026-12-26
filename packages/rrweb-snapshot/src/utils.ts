@@ -643,6 +643,18 @@ export function isNodeMetaEqual(a: serializedNode, b: serializedNode): boolean {
 }
 
 /**
+ * Whether an iframe has `srcdoc` that we can see into, and so record as a document.
+ * An empty iframe can still be visible when `sandbox` was only just added.
+ */
+export function canSeeIntoSrcdoc(iframe: HTMLIFrameElement): boolean {
+  return (
+    iframe.hasAttribute('srcdoc') &&
+    !!contentDocumentOf(iframe) &&
+    !iframe.matches('[sandbox]:not([sandbox~="allow-same-origin" i])')
+  );
+}
+
+/**
  * Get the type of an input element.
  * This takes care of the case where a password input is changed to a text input.
  * In this case, we continue to consider this of type password, in order to avoid leaking sensitive data
@@ -711,14 +723,21 @@ function forwardFinder(s: string, test: (code: number) => boolean) {
 
 const SINGLE_QUOTE = 39;
 const DOUBLE_QUOTE = 34;
+const OPEN_PAREN = 40;
 const CLOSE_PAREN = 41;
+const BACKSLASH = 92;
 const isLineTerminator = (c: number) =>
   c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+// CSS whitespace: space, tab, line feed, carriage return, form feed (not a non-breaking space)
+const isCssWhitespace = (c: number) =>
+  c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
 
 /**
- * Calls `replace` for each `url(...)` in `cssText`, as `cssText.replace(/url\((?:(')([^']*)'|(")(.*?)"|([^)]*))\)/gm,
- * replace)` would, with the same matches and groups, in linear time: that regular expression is quadratic on CSS
- * with many unclosed `url(` (each one re-scans to the end).
+ * Calls `replace` for each `url(...)` in `cssText`, as `cssText.replace(URL_IN_CSS_REF, replace)` would (the regular
+ * expression of rrweb 2.4.2, #2088):
+ * `/url\([ \t\n\r\f]*(?:(')([^']*)'|(")(.*?)"|((?:\\.|[^\\()"'\t\n\r\f ])+))[ \t\n\r\f]*\)/g`,
+ * with the same matches and groups, in linear time: that regular expression is quadratic on CSS with many unclosed
+ * `url(` (each one re-scans to the end).
  */
 function replaceCssUrls(
   cssText: string,
@@ -732,14 +751,31 @@ function replaceCssUrls(
   ) => string,
 ): string {
   const nextSingleQuote = forwardFinder(cssText, (c) => c === SINGLE_QUOTE);
-  const nextCloseParen = forwardFinder(cssText, (c) => c === CLOSE_PAREN);
   const nextLineTerminator = forwardFinder(cssText, isLineTerminator);
-  // `"` then `)`: the end of a double-quoted url (`.*?"` then `\)`)
-  let quoteParen = -2;
+  const skipWhitespace = (from: number): number => {
+    let k = from;
+    while (isCssWhitespace(cssText.charCodeAt(k))) k++;
+    return k;
+  };
+  // the first `"` at or after `from` that CSS whitespace and `)` follow: the end of a double-quoted url
+  // (`.*?"` then `[ \t\n\r\f]*\)`), and where the match ends. Remembers its answer, so a scan whose `from` only
+  // grows reads each character once.
+  let quoteParen = -2; // not searched yet
+  let quoteParenEnd = -1;
   const nextQuoteParen = (from: number) => {
     if (quoteParen === -1 || (quoteParen !== -2 && quoteParen >= from))
       return quoteParen;
-    return (quoteParen = cssText.indexOf('")', from));
+    let k = from;
+    for (;;) {
+      k = cssText.indexOf('"', k);
+      if (k === -1) return (quoteParen = -1);
+      const e = skipWhitespace(k + 1);
+      if (cssText.charCodeAt(e) === CLOSE_PAREN) {
+        quoteParenEnd = e + 1;
+        return (quoteParen = k);
+      }
+      k++;
+    }
   };
   let out = '';
   let last = 0;
@@ -747,34 +783,59 @@ function replaceCssUrls(
   for (;;) {
     const i = cssText.indexOf('url(', pos);
     if (i === -1) break;
-    const p = i + 4; // after `url(`
+    pos = i + 4; // after `url(`; no `url(` can start inside this one
+    const p = skipWhitespace(pos);
     const c = cssText.charCodeAt(p);
     let end = -1;
     let groups: [string, string, string, string, string] = ['', '', '', '', ''];
     if (c === SINGLE_QUOTE) {
-      // '([^']*)' then `)`
+      // '([^']*)', whitespace, then `)`
       const q = nextSingleQuote(p + 1);
-      if (q !== -1 && cssText.charCodeAt(q + 1) === CLOSE_PAREN) {
-        end = q + 2;
-        groups = ["'", cssText.slice(p + 1, q), '', '', ''];
+      if (q !== -1) {
+        const e = skipWhitespace(q + 1);
+        if (cssText.charCodeAt(e) === CLOSE_PAREN) {
+          end = e + 1;
+          groups = ["'", cssText.slice(p + 1, q), '', '', ''];
+        }
       }
-    }
-    if (end === -1 && c === DOUBLE_QUOTE) {
-      // "(.*?)" then `)`: the first `")`, with no line terminator before it (`.` matches none)
+    } else if (c === DOUBLE_QUOTE) {
+      // "(.*?)", whitespace, then `)`: the first such `"`, with no line terminator before it (`.` matches none)
       const q = nextQuoteParen(p + 1);
       const lt = nextLineTerminator(p + 1);
       if (q !== -1 && (lt === -1 || lt > q)) {
-        end = q + 2;
+        end = quoteParenEnd;
         groups = ['', '', '"', cssText.slice(p + 1, q), ''];
       }
+    } else {
+      // an unquoted url: one or more of `\` + any character (but a line terminator), or a character that is not
+      // `\`, a parenthesis, a quote or whitespace; then whitespace and `)`
+      let k = p;
+      for (;;) {
+        const ch = cssText.charCodeAt(k);
+        if (ch === BACKSLASH) {
+          const next = cssText.charCodeAt(k + 1);
+          if (k + 1 >= cssText.length || isLineTerminator(next)) break;
+          k += 2;
+        } else if (
+          k >= cssText.length ||
+          ch === OPEN_PAREN ||
+          ch === CLOSE_PAREN ||
+          ch === DOUBLE_QUOTE ||
+          ch === SINGLE_QUOTE ||
+          isCssWhitespace(ch)
+        )
+          break;
+        else k++;
+      }
+      if (k > p) {
+        const e = skipWhitespace(k);
+        if (cssText.charCodeAt(e) === CLOSE_PAREN) {
+          end = e + 1;
+          groups = ['', '', '', '', cssText.slice(p, k)];
+        }
+      }
     }
-    if (end === -1) {
-      // ([^)]*) then `)`; with no `)` left, no later `url(` can match either
-      const q = nextCloseParen(p);
-      if (q === -1) break;
-      end = q + 1;
-      groups = ['', '', '', '', cssText.slice(p, q)];
-    }
+    if (end === -1) continue;
     out += cssText.slice(last, i) + replace(cssText.slice(i, end), ...groups);
     last = pos = end;
   }
@@ -792,21 +853,8 @@ export function absolutifyURLs(cssText: string | null, href: string): string {
       path2: string,
       path3: string,
     ) => {
-      let filePath = path1 || path2 || path3;
-      let maybeQuote = quote1 || quote2 || '';
-      if (path3) {
-        // `url( 'a.jpg' )`: the spaces and the quotes belong to the syntax, not to the path
-        filePath = path3.trim();
-        const q = filePath[0];
-        if (
-          (q === "'" || q === '"') &&
-          filePath.length > 1 &&
-          filePath[filePath.length - 1] === q
-        ) {
-          maybeQuote = q;
-          filePath = filePath.slice(1, -1);
-        }
-      }
+      const filePath = path1 || path2 || path3;
+      const maybeQuote = quote1 || quote2 || '';
       if (!filePath) {
         return origin;
       }
