@@ -341,7 +341,7 @@ describe('Utilities for other modules', () => {
           scrollHeight: 1100,
           clientHeight: 600,
         },
-      }) as unknown as Document;
+      } as unknown as Document);
     expect(isScrolledTo(at(20, 400), { left: 20, top: 400 })).toBe(true);
     expect(isScrolledTo(at(20, 399.5), { left: 20.4, top: 400 })).toBe(true);
     expect(isScrolledTo(at(20, 398), { left: 20, top: 400 })).toBe(false);
