@@ -317,6 +317,61 @@ describe('seeking over many scroll events (RP4)', () => {
     expect(result.recorded.late).toEqual([0, 50]);
   });
 
+  it('a target removed, or replaced by a new node with its id, after its last scroll', async () => {
+    const result = (await page.evaluate(`(async () => {
+      const events = [
+        meta(0), snap(0, [box(10, 100, [fill(11, 900)]), box(20, 100, [fill(21, 900)]), box(30, 100, [fill(31, 900)])]),
+        scroll(50, 10, 100), scroll(51, 20, 100), scroll(52, 30, 100),
+        scroll(60, 10, 300), scroll(61, 20, 300), scroll(62, 30, 300),
+        mut(100, {
+          removes: [{ parentId: 4, id: 10 }, { parentId: 4, id: 20 }],
+          adds: [{ parentId: 4, nextId: null, node: box(20, 100, []) }, { parentId: 20, nextId: null, node: fill(21, 900) }],
+        }),
+        end(400),
+      ];
+      const o = { useVirtualDom: false };
+      return [await jump(events, 300, o), await walk(events, 300, o)];
+    })()`)) as Positions[];
+    expect(result[0]).toEqual(result[1]);
+    expect(result[0].n10).toBeUndefined();
+    expect(result[0].n20).toEqual([0, 0]);
+    expect(result[0].n30).toEqual([0, 300]);
+  });
+
+  it('is at the end positions at once, without a smooth scroll', async () => {
+    const at = (await page.evaluate(`(async () => {
+      const events = [
+        meta(0), snap(0, [box(10, 100, [fill(11, 900)]), fill(14, 3000)], 'html, div { scroll-behavior: smooth }'),
+        scroll(50, 10, 300), scroll(60, 1, 500), scroll(70, 10, 200), scroll(80, 1, 700), end(400),
+      ];
+      const r = await make(events, { useVirtualDom: false });
+      r.pause(300);
+      return positions(r);
+    })()`)) as Positions;
+    expect(at.n10).toEqual([0, 200]);
+    expect(at.window).toEqual([0, 700]);
+  });
+
+  it('a jump during a smooth scroll of live playback', async () => {
+    const at = (await page.evaluate(`(async () => {
+      const events = [
+        meta(0), snap(0, [box(10, 100, [fill(11, 900)]), box(20, 100, [fill(21, 9000)]), fill(14, 9000)]),
+        scroll(50, 1, 5000), scroll(51, 20, 5000),
+        scroll(1000, 10, 300), scroll(1010, 10, 200), end(2000),
+      ];
+      const r = await make(events, { useVirtualDom: false });
+      await new Promise((resolve) => {
+        r.on('event-cast', (e) => { if (e === events[3]) setTimeout(resolve, 60); });
+        r.play();
+      });
+      r.pause(1500);
+      return settled(r);
+    })()`)) as Positions;
+    expect(at.window).toEqual([0, 5000]);
+    expect(at.n20).toEqual([0, 5000]);
+    expect(at.n10).toEqual([0, 200]);
+  });
+
   it('applies one scroll per target and still casts every event', async () => {
     const result = (await page.evaluate(`(async () => {
       const events = [meta(0), snap(0, [box(10, 100, [fill(11, 9000)]), box(20, 100, [fill(21, 9000)])])];

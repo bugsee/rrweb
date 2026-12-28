@@ -1,0 +1,115 @@
+/**
+ * RP7: a jump over several scrolls must not lose a scroll position. WebKit
+ * loses the one of a short page when other elements scroll and change after it.
+ *
+ * Run with:  yarn test:webkit  (in packages/rrweb)
+ */
+import * as fs from 'fs';
+import * as path from 'path';
+import { chromium, webkit, type Browser, type Page } from 'playwright';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+const browserType = process.env.BROWSER === 'webkit' ? webkit : chromium;
+
+describe('a jump keeps the scroll position of a short page', () => {
+  vi.setConfig({ testTimeout: 30_000 });
+  let browser: Browser;
+  let page: Page;
+
+  beforeAll(async () => {
+    browser = await browserType.launch({ headless: true });
+    page = await browser.newPage();
+    await page.goto('about:blank');
+    await page.addScriptTag({
+      content: fs.readFileSync(
+        path.resolve(__dirname, '../../dist/rrweb.umd.cjs'),
+        'utf8',
+      ),
+    });
+    await page.evaluate(`
+      var T = 1700000000000;
+      var el = (id, tagName, style, childNodes, more) => Object.assign({ type: 2, id, tagName, attributes: { style }, childNodes: childNodes || [] }, more);
+      // a document 400px high; the block of the height given makes it a little longer
+      var doc = (id, block, where) => {
+        const box = el(id + 10, 'div', 'height:150px;width:200px;overflow:auto', [el(id + 11, 'div', 'height:3900px;width:900px')], where === 'shadow' ? { isShadow: true } : {});
+        const first = where === 'shadow' ? el(id + 9, 'div', '', [box], { isShadowHost: true }) : box;
+        return { type: 0, id, childNodes: [el(id + 1, 'html', '', [el(id + 2, 'head', ''), el(id + 3, 'body', '', [first, el(id + 12, 'div', 'height:' + block + 'px')])])] };
+      };
+      // the page scrolls, a box scrolls, a block is added, the box scrolls again, the block changes
+      var recording = (block, top, how, where) => {
+        const inFrame = where === 'frame';
+        const id = inFrame ? 100 : 1;
+        const inner = doc(id, block, where);
+        const outer = inFrame ? { type: 0, id: 1, childNodes: [el(2, 'html', '', [el(3, 'head', ''), el(4, 'body', 'margin:0', [el(5, 'iframe', 'border:0;width:1280px;height:400px')])])] } : inner;
+        const events = [
+          { type: 4, timestamp: T, data: { href: 'http://localhost', width: 1280, height: 400 } },
+          { type: 2, timestamp: T, data: { initialOffset: { left: 0, top: how === 'snapshot' ? top : 0 }, node: outer } },
+        ];
+        let t = T;
+        const add = (data) => events.push({ type: 3, timestamp: (t += 50), data });
+        const mut = (d) => add(Object.assign({ source: 0, texts: [], attributes: [], removes: [], adds: [] }, d));
+        if (inFrame) mut({ isAttachIframe: true, adds: [{ parentId: 5, nextId: null, node: inner }] });
+        if (how === 'scroll') add({ source: 3, id, x: 0, y: top });
+        const scrolled = t - T;
+        add({ source: 3, id: id + 10, x: 157, y: 2597 });
+        mut({ adds: [
+          { parentId: id + 3, nextId: null, node: el(id + 20, 'div', 'height:100px;overflow:auto') },
+          { parentId: id + 20, nextId: null, node: el(id + 21, 'div', 'height:2000px') },
+        ] });
+        add({ source: 3, id: id + 10, x: 192, y: 3437 });
+        mut({ attributes: [{ id: id + 21, attributes: { style: 'height:5050px;width:900px' } }] });
+        const end = t - T + 1;
+        events.push({ type: 5, timestamp: t + 500, data: { tag: 'end', payload: {} } });
+        return { events, scrolled: scrolled + 1, end };
+      };
+      var tops = async (block, top, how, where, jumps) => {
+        const { events, scrolled, end } = recording(block, top, how, where);
+        const root = document.body.appendChild(document.createElement('div'));
+        const r = new rrweb.Replayer(events, { root, useVirtualDom: false, showWarning: false });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        for (const to of jumps) {
+          r.pause({ start: 0, scrolled, end }[to]);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const top0 = r.iframe.contentDocument;
+        const d = where === 'frame' ? top0.querySelector('iframe').contentDocument : top0;
+        const box = (where === 'shadow' ? d.querySelector('body > div').shadowRoot : d.body).firstElementChild;
+        const result = { page: d.defaultView.scrollY, box: box.scrollTop };
+        r.destroy();
+        root.remove();
+        return result;
+      };
+    `);
+  });
+
+  afterAll(async () => {
+    await browser.close();
+  });
+
+  for (const where of ['page', 'frame', 'shadow'])
+    for (const [block, top] of [
+      [310, 45], // 476px high in Safari's engine
+      [335, 101], // 501px
+      [3000, 1000],
+    ])
+      for (const how of ['snapshot', 'scroll'])
+        for (const jumps of [
+          ['end'],
+          ['start', 'end'],
+          ['scrolled', 'end'],
+          ['end', 'start', 'end'],
+        ]) {
+          if (where === 'frame' && how === 'snapshot') continue;
+          it(`${where}, block ${block}, scrolled to ${top} by the ${how}: ${jumps.join(
+            ' > ',
+          )}`, async () => {
+            expect(
+              await page.evaluate(
+                `tops(${block}, ${top}, '${how}', '${where}', ${JSON.stringify(
+                  jumps,
+                )})`,
+              ),
+            ).toEqual({ page: top, box: 3437 });
+          });
+        }
+});

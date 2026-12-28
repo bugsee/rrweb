@@ -575,6 +575,25 @@ export function parentNodeOf(n: Node | RRNode): Node | RRNode | null {
   return 'RRNodeType' in n ? n.parentNode : dom.parentNode(n);
 }
 
+/** Scroll position of an element, or of the window of a document. */
+export function scrollPosition(n: Node): [x: number, y: number] | null {
+  if (nodeTypeOf(n) !== Node.DOCUMENT_NODE)
+    return [(n as Element).scrollLeft, (n as Element).scrollTop];
+  const win = (n as Document).defaultView;
+  return win && [win.scrollX, win.scrollY];
+}
+
+export function scrollNode(n: Node, options: ScrollToOptions) {
+  try {
+    (nodeTypeOf(n) === Node.DOCUMENT_NODE
+      ? (n as Document).defaultView
+      : (n as Element)
+    )?.scrollTo(options);
+  } catch (error) {
+    // Seldomly the target of a scroll was removed before its last scroll event.
+  }
+}
+
 /**
  * Whether a node can contain children, i.e. is an Element, Document or
  * DocumentFragment which properly support appendChild or removeChild.
