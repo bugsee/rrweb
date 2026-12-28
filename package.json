@@ -82,7 +82,9 @@
     "**/jest-config/glob": "^14.0.6",
     "**/jest-runtime/glob": "^14.0.6",
     "**/@jest/reporters/glob": "^14.0.6",
-    "**/test-exclude/glob": "^14.0.6"
+    "**/test-exclude/glob": "^14.0.6",
+    "**/vite-plugin-web-extension/linkedom": "0.18.13",
+    "**/linkedom/htmlparser2": "^12.0.0"
   },
   "browserslist": [
     "defaults",
