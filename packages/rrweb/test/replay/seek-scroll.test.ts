@@ -367,8 +367,9 @@ describe('seeking over many scroll events (RP4)', () => {
             box(20, 100, [fill(21, 900)]),
             el(30, 'iframe', [], { id: 'n30' }),
           ]),
-          mut(20, { isAttachIframe: true, adds: [{ parentId: 30, nextId: null, node: { id: 40, type: 0, childNodes: html(41, [fill(50, 2000)]) } }] }),
-          scroll(50, 10, 300), scroll(51, 40, 300), style(100, 'display:none'),
+          mut(20, { isAttachIframe: true, adds: [{ parentId: 30, nextId: null, node: { id: 40, type: 0, childNodes: html(41, [el(50, 'iframe', [], { id: 'n50' }), fill(51, 2000)]) } }] }),
+          mut(30, { isAttachIframe: true, adds: [{ parentId: 50, nextId: null, node: { id: 60, type: 0, childNodes: html(61, [fill(70, 2000)]) } }] }),
+          scroll(50, 10, 300), scroll(51, 40, 300), scroll(52, 60, 200), style(100, 'display:none'),
           scroll(200, 20, 50), scroll(210, 20, 80), style(300, ''), end(600),
         ];
         const o = { useVirtualDom: false };
