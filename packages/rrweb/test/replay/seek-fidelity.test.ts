@@ -657,4 +657,43 @@ describe('replay fidelity on seek (RP2)', () => {
       expect(casts).toEqual(['move', 'custom']);
     });
   });
+
+  describe('a form with fields named like DOM properties', () => {
+    // inside a form, form.<name> is the field and not the DOM property
+    for (const how of ['liveAt', 'seekAt']) {
+      it(`is changed, filled and removed as recorded (${how})`, async () => {
+        const result = (await page.evaluate(`(async () => {
+          const form = (id) => el(id, 'form', [
+            el(id + 1, 'input', [], { name: 'parentNode' }),
+            el(id + 2, 'input', [], { name: 'nodeType' }),
+          ], { id: 'form' + id });
+          const events = [
+            meta(0), snap(0, page([form(10), form(20)])),
+            mut(100, {
+              attributes: [{ id: 10, attributes: { class: 'changed' } }],
+              adds: [{ parentId: 10, nextId: null, node: el(30, 'b', []) }],
+            }),
+            mut(200, { removes: [{ parentId: 5, id: 20 }] }),
+            mut(300, { removes: [{ parentId: 10, id: 30 }] }),
+            mut(1000, {}),
+          ];
+          const at = async (t) => {
+            const r = await ${how}(events, t, { useVirtualDom: false });
+            const d = r.iframe.contentDocument;
+            return {
+              changed: !!d.querySelector('#form10.changed'),
+              added: !!d.querySelector('#form10 b'),
+              other: !!d.querySelector('#form20'),
+            };
+          };
+          return [await at(150), await at(250), await at(350)];
+        })()`)) as unknown[];
+        expect(result).toEqual([
+          { changed: true, added: true, other: true },
+          { changed: true, added: true, other: false },
+          { changed: true, added: false, other: false },
+        ]);
+      });
+    }
+  });
 });

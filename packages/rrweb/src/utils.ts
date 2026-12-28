@@ -561,16 +561,32 @@ export function hasShadowRoot<T extends Node | RRNode>(
 }
 
 /**
+ * `nodeType` and `parentNode` of a replayed node. In a form, `form.nodeType` is
+ * the field with that name if there is one, so they are not read from the node.
+ */
+export function nodeTypeOf(n: Node | RRNode): number {
+  if ('RRNodeType' in n) return n.nodeType;
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const get = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType')?.get;
+  return get ? (get.call(n) as number) : n.nodeType;
+}
+
+export function parentNodeOf(n: Node | RRNode): Node | RRNode | null {
+  return 'RRNodeType' in n ? n.parentNode : dom.parentNode(n);
+}
+
+/**
  * Whether a node can contain children, i.e. is an Element, Document or
  * DocumentFragment which properly support appendChild or removeChild.
  * Duck typing against those methods won't work as they are in fact present
  * on leaf nodes, but throw a HierarchyRequestError/DOMException when used
  */
 export function canContainChildren(node: Node | RRNode): boolean {
+  const nodeType = nodeTypeOf(node);
   return (
-    node.nodeType === Node.ELEMENT_NODE ||
-    node.nodeType === Node.DOCUMENT_NODE ||
-    node.nodeType === Node.DOCUMENT_FRAGMENT_NODE
+    nodeType === Node.ELEMENT_NODE ||
+    nodeType === Node.DOCUMENT_NODE ||
+    nodeType === Node.DOCUMENT_FRAGMENT_NODE
   );
 }
 
