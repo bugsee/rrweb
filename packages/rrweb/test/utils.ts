@@ -16,6 +16,7 @@ import * as path from 'path';
 import * as http from 'http';
 import * as url from 'url';
 import * as fs from 'fs';
+import { readMhtml } from './mhtml';
 
 export async function launchPuppeteer(
   options?: Parameters<(typeof puppeteer)['launch']>[0],
@@ -268,23 +269,16 @@ function stripBlobURLsFromAttributes(node: {
 }
 
 function stringifyDomSnapshot(mhtml: string): string {
-  const { Parser } = require('fast-mhtml');
   const resources: string[] = [];
-  const p = new Parser({
-    rewriteFn: (filename: string): string => {
-      const index = resources.indexOf(filename);
-      const prefix = /^\w+/.exec(filename);
-      if (index !== -1) {
-        return `file-${prefix}-${index}`;
-      } else {
-        return `file-${prefix}-${resources.push(filename) - 1}`;
-      }
-    },
+  const result = readMhtml(mhtml, (filename) => {
+    const index = resources.indexOf(filename);
+    const prefix = /^\w+/.exec(filename);
+    if (index !== -1) {
+      return `file-${prefix}-${index}`;
+    } else {
+      return `file-${prefix}-${resources.push(filename) - 1}`;
+    }
   });
-  const result = p
-    .parse(mhtml) // parse file
-    .rewrite() // rewrite all links
-    .spit(); // return all contents
 
   const newResult: { filename: string; content: string }[] = result.map(
     (asset: { filename: string; content: string }) => {
