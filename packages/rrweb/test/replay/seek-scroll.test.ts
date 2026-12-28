@@ -372,12 +372,16 @@ describe('seeking over many scroll events (RP4)', () => {
           scroll(50, 10, 300), scroll(51, 40, 300), scroll(52, 60, 200), style(100, 'display:none'),
           scroll(200, 20, 50), scroll(210, 20, 80), style(300, ''), end(600),
         ];
-        const o = { useVirtualDom: false };
-        const r = await make(events, o);
-        r.pause(150);
-        await wait(30);
-        r.pause(500);
-        return [await settled(r), await walk(events, 500, o)];
+        const twoJumps = async (list) => {
+          const r = await make(list, { useVirtualDom: false });
+          r.pause(150);
+          await wait(30);
+          r.pause(500);
+          return settled(r);
+        };
+        // The second time without a scroll to skip. Whether a frame keeps its
+        // position while it is hidden depends on the browser: Chrome 115 does not.
+        return [await twoJumps(events), await twoJumps(events.filter((e) => e.timestamp !== T + 200))];
       })()`)) as Positions[];
       expect(at[0]).toEqual(at[1]);
       expect(at[0].n10).toEqual([0, 300]);
