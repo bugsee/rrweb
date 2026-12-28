@@ -42,6 +42,7 @@ import dom, {
   untaintedClearTimeout,
   untaintedAddEventListener,
   untaintedRemoveEventListener,
+  arrayFrom,
 } from '@rrweb/utils';
 import type { ScrollPass } from './scroll-tracker';
 
@@ -1149,7 +1150,7 @@ function serializeElementNode(
   // remote css
   if (tagName === 'link' && inlineStylesheet) {
     //TODO: maybe replace this `.styleSheets` with original one
-    const stylesheet = Array.from(doc.styleSheets).find((s) => {
+    const stylesheet = arrayFrom(doc.styleSheets).find((s) => {
       return s.href === (n as HTMLLinkElement).href;
     });
     let cssText: string | null = null;
@@ -1627,7 +1628,7 @@ function serializeChildList(
   if (!slice) {
     // Not sliced: the child list as it is now, as before slicing existed (a callback that removes a sibling while
     // the walk runs must not end it early)
-    for (const childN of Array.from(dom.childNodes(parent))) {
+    for (const childN of arrayFrom(dom.childNodes(parent))) {
       const serializedChildNode = serializeNodeWithId(childN, options);
       if (serializedChildNode) {
         if (shadow && isNativeShadowDom(parent as ShadowRoot))
@@ -1835,7 +1836,7 @@ export function ruleReadsChange(
     );
   const a = tokens(from);
   const b = tokens(to);
-  for (const t of Array.from(a).concat(Array.from(b))) {
+  for (const t of arrayFrom(a).concat(arrayFrom(b))) {
     if (a.has(t) && b.has(t)) continue;
     if (refs.classes.has(t)) return true;
     for (const re of refs.classPatterns) {
@@ -1893,11 +1894,11 @@ export function currentRuleRoots(
   try {
     for (const scope of [doc, ...scopes]) {
       for (const sel of selectors)
-        if (sel) out.push(...Array.from(scope.querySelectorAll(sel)));
+        if (sel) out.push(...arrayFrom(scope.querySelectorAll(sel)));
       for (const c of classes)
         out.push(
           // `[class~=...]` is `.class` without needing `CSS.escape`
-          ...Array.from(
+          ...arrayFrom(
             scope.querySelectorAll(`[class~="${c.replace(/["\\]/g, '\\$&')}"]`),
           ),
         );
@@ -2259,11 +2260,11 @@ export function revalidateSerialized(
     } else if (!serialized && isBlockedEl(n)) {
       blocksBelow = true;
     }
-    for (const child of Array.from(dom.childNodes(n)))
+    for (const child of arrayFrom(dom.childNodes(n)))
       stack.push([child, blocksBelow]);
     const shadowRootEl = isElement(n) ? dom.shadowRoot(n) : null;
     if (shadowRootEl)
-      for (const child of Array.from(dom.childNodes(shadowRootEl)))
+      for (const child of arrayFrom(dom.childNodes(shadowRootEl)))
         stack.push([child, blocksBelow]);
   }
 }

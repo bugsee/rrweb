@@ -1,3 +1,90 @@
+/*
+P32 (bugsee-javascript#970): the recorder never reads the page's current `Array.from`; it calls `arrayFrom`, taken at
+load. Libraries replace it (Prototype.js 1.6 / 1.7 answers [] for a Set and drops the mapper), also after the recorder
+loaded, and a sliced snapshot would then find no changed node to re-mask. One that was there first is told apart by
+behaviour: our own loop is used instead, until the recorder takes a new frame's native one (`repairArrayFrom`).
+Importing this changes nothing on the page.
+*/
+const arrayFromAnswers = (from: typeof Array.from): boolean => {
+  try {
+    return from(new Set([1]), (x) => x + 1)[0] === 2;
+  } catch {
+    return false;
+  }
+};
+
+const reflectApply = Reflect.apply;
+const setPrototype = Object.setPrototypeOf;
+const arrayPrototype = Object.getPrototypeOf([]) as object;
+
+// The list has no prototype while it is filled: no setter (or read-only index) the page put on one takes a value. The
+// method of `@bugsee/util`'s `listFrom` in the SDK.
+function listFrom(
+  source: Iterable<unknown> | ArrayLike<unknown>,
+  map?: (value: unknown, index: number) => unknown,
+  thisArg?: unknown,
+): unknown[] {
+  const out: unknown[] = [];
+  setPrototype(out, null);
+  let index = 0;
+  const add = (value: unknown) => {
+    out[index] =
+      map === undefined
+        ? value
+        : thisArg === undefined
+        ? map(value, index)
+        : reflectApply(map, thisArg, [value, index]);
+    index++;
+  };
+  const iterate = (source as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+  if (iterate !== undefined && iterate !== null) {
+    // the method as read, not read again (and a `TypeError` for one that is no function)
+    const iterable = {
+      [Symbol.iterator]: () =>
+        reflectApply(iterate as () => Iterator<unknown>, source, []),
+    };
+    for (const value of iterable) add(value);
+  } else {
+    const list = source as ArrayLike<unknown>;
+    const { length } = list;
+    // not `i < length`: a fraction counts down, as natively
+    for (let i = 0; i + 1 <= length; i++) add(list[i]);
+  }
+  setPrototype(out, arrayPrototype);
+  return out;
+}
+
+/* eslint-disable @typescript-eslint/unbound-method -- Array.from is static and doesn't rely on binding */
+export let arrayFrom: typeof Array.from = arrayFromAnswers(Array.from)
+  ? Array.from
+  : (listFrom as typeof Array.from);
+
+/**
+ * For the recorder, when it loads: where `Array.from` was already replaced, take a new frame's native one, and put it
+ * back on the page too (tools on the page rely on it). Nothing changes where the page's own answers correctly, or no
+ * frame gives one that does.
+ */
+export function repairArrayFrom(): void {
+  if (arrayFrom !== listFrom) return;
+  try {
+    const cleanFrame = document.createElement('iframe');
+    document.body.appendChild(cleanFrame);
+    try {
+      const win = cleanFrame.contentWindow as typeof globalThis | null;
+      const clean = win?.Array.from;
+      if (clean && arrayFromAnswers(clean)) {
+        arrayFrom = clean;
+        Array.from = clean;
+      }
+    } finally {
+      cleanFrame.remove();
+    }
+  } catch (err) {
+    console.debug('Unable to override Array.from', err);
+  }
+}
+/* eslint-enable @typescript-eslint/unbound-method */
+
 type PrototypeOwner = Node | ShadowRoot | MutationObserver | Element;
 type TypeofPrototypeOwner =
   | typeof Node

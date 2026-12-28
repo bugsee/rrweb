@@ -28,7 +28,7 @@ import type {
   textNode,
   elementNode,
 } from '@rrweb/types';
-import dom from '@rrweb/utils';
+import dom, { arrayFrom } from '@rrweb/utils';
 
 export function isElement(n: Node): n is Element {
   return n.nodeType === n.ELEMENT_NODE;
@@ -135,7 +135,7 @@ export function stringifyStylesheet(s: CSSStyleSheet): string | null {
       // an inline <style> element
       sheetHref = s.ownerNode.baseURI;
     }
-    const stringifiedRules = Array.from(rules, (rule: CSSRule) =>
+    const stringifiedRules = arrayFrom(rules, (rule: CSSRule) =>
       stringifyRule(rule, sheetHref),
     ).join('');
     return fixBrowserCompatibilityIssuesInCSS(stringifiedRules);
@@ -295,7 +295,7 @@ export class Mirror implements IMirror<Node> {
   }
 
   getIds(): number[] {
-    return Array.from(this.idNodeMap.keys());
+    return arrayFrom(this.idNodeMap.keys());
   }
 
   getMeta(n: Node): serializedNodeWithId | null {
@@ -928,7 +928,7 @@ export function splitCssText(
   style: HTMLStyleElement,
   _testNoPxNorm = false,
 ): string[] {
-  const childNodes = Array.from(style.childNodes);
+  const childNodes = arrayFrom(style.childNodes);
   const splits: string[] = [];
   let iterCount = 0;
   if (childNodes.length > 1 && cssText && typeof cssText === 'string') {

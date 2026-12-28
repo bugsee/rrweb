@@ -1,3 +1,4 @@
+import { arrayFrom } from '@rrweb/utils';
 import { stringifyRule } from 'rrweb-snapshot';
 import type {
   elementNode,
@@ -72,7 +73,7 @@ export class StylesheetManager {
         styleId = this.styleMirror.add(sheet);
         styles.push({
           styleId,
-          rules: Array.from(sheet.rules || CSSRule, (r, index) => ({
+          rules: arrayFrom(sheet.rules || CSSRule, (r, index) => ({
             rule: stringifyRule(r, sheet.href),
             index,
           })),
