@@ -85,6 +85,7 @@ import {
   canContainChildren,
   nodeTypeOf,
   parentNodeOf,
+  isScrolledTo,
   scrollNode,
   scrollPosition,
   isSerializedIframe,
@@ -215,8 +216,8 @@ export class Replayer {
   // The last scroll event of each target, only while a seek applies its events.
   private lastScrolls: Map<number, eventWithTime> | null = null;
 
-  // Everything scrolled since the last FullSnapshot, with the data of a scroll
-  // that live playback applied, which can still be on its way (smooth).
+  // The document and everything scrolled since the last FullSnapshot, with the
+  // data of a scroll of live playback, which can still be on its way (smooth).
   private scrolled = new Map<Node, scrollData | null>();
 
   // Where the scrolled nodes are, only during a seek that skips scrolls.
@@ -917,14 +918,10 @@ export class Replayer {
     this.keptScrolls = null;
     if (scrolls > lastScrolls.size && !this.usingVirtualDom) {
       this.keptScrolls = new Map();
-      if (this.iframe.contentDocument)
-        this.keepScroll(this.iframe.contentDocument);
       this.scrolled.forEach((data, node) => {
-        if (data) {
-          scrollNode(node, { left: data.x, top: data.y, behavior: 'instant' });
-          this.scrolled.set(node, null);
-        }
-        this.keepScroll(node);
+        // A smooth scroll that is still on its way reaches its target by
+        // itself, and putting the node back would stop it before that.
+        if (!data || isScrolledTo(node, data)) this.keepScroll(node);
       });
     }
     for (const event of events) {
@@ -954,10 +951,9 @@ export class Replayer {
     this.keptScrolls = null;
     // The skipped scrolls also made the browser lay out the page. Without that
     // WebKit can lose a position while later events are applied, so put back
-    // what has moved. A removed node, or one replaced under its id, is not
-    // connected any more.
+    // what has moved. For a removed node this does nothing.
     keptScrolls?.forEach(([x, y], node) => {
-      const now = node.isConnected && scrollPosition(node);
+      const now = scrollPosition(node);
       if (now && (now[0] !== x || now[1] !== y))
         scrollNode(node, { left: x, top: y, behavior: 'instant' });
     });
@@ -991,13 +987,10 @@ export class Replayer {
         break;
       case EventType.FullSnapshot:
         castFn = () => {
-          this.scrolled.clear();
-          this.keptScrolls?.clear();
           if (this.firstFullSnapshot === event) {
             // we've already built this exact FullSnapshot when the player was mounted, and haven't built any other FullSnapshot since
             this.firstFullSnapshot = true; // forget as we might need to re-execute this FullSnapshot later e.g. to rebuild after scrubbing
-            if (this.iframe.contentDocument)
-              this.keepScroll(this.iframe.contentDocument);
+            this.resetScrolled();
             return;
           }
           // Building any other FullSnapshot replaces the poster, so forget it;
@@ -1010,8 +1003,7 @@ export class Replayer {
           this.pendingAdoptedStyles.clear();
           this.rebuildFullSnapshotSafe(event, isSync);
           this.iframe.contentWindow?.scrollTo(event.data.initialOffset);
-          if (this.iframe.contentDocument)
-            this.keepScroll(this.iframe.contentDocument);
+          this.resetScrolled();
         };
         break;
       case EventType.IncrementalSnapshot:
@@ -2293,6 +2285,13 @@ export class Replayer {
     });
     this.scrolled.set(target, isSync ? null : d);
     this.keepScroll(target);
+  }
+
+  private resetScrolled() {
+    this.scrolled.clear();
+    if (!this.iframe.contentDocument) return;
+    this.scrolled.set(this.iframe.contentDocument, null);
+    this.keepScroll(this.iframe.contentDocument);
   }
 
   /** Remembers where a node is, during a seek that skips scrolls. */

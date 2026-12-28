@@ -583,6 +583,18 @@ export function scrollPosition(n: Node): [x: number, y: number] | null {
   return win && [win.scrollX, win.scrollY];
 }
 
+/** Whether a node is at a position, or as near to it as its content allows. */
+export function isScrolledTo(n: Node, to: { x: number; y: number }): boolean {
+  const el =
+    nodeTypeOf(n) === Node.DOCUMENT_NODE
+      ? (n as Document).scrollingElement
+      : (n as Element);
+  if (!el) return false;
+  const x = Math.min(to.x, el.scrollWidth - el.clientWidth);
+  const y = Math.min(to.y, el.scrollHeight - el.clientHeight);
+  return Math.abs(el.scrollLeft - x) < 1 && Math.abs(el.scrollTop - y) < 1;
+}
+
 export function scrollNode(n: Node, options: ScrollToOptions) {
   try {
     (nodeTypeOf(n) === Node.DOCUMENT_NODE

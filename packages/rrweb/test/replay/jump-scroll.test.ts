@@ -36,7 +36,7 @@ describe('a jump keeps the scroll position of a short page', () => {
         return { type: 0, id, childNodes: [el(id + 1, 'html', '', [el(id + 2, 'head', ''), el(id + 3, 'body', '', [first, el(id + 12, 'div', 'height:' + block + 'px')])])] };
       };
       // the page scrolls, a box scrolls, a block is added, the box scrolls again, the block changes
-      var recording = (block, top, how, where) => {
+      var recording = (block, top, how, where, gap) => {
         const inFrame = where === 'frame';
         const id = inFrame ? 100 : 1;
         const inner = doc(id, block, where);
@@ -51,6 +51,7 @@ describe('a jump keeps the scroll position of a short page', () => {
         if (inFrame) mut({ isAttachIframe: true, adds: [{ parentId: 5, nextId: null, node: inner }] });
         if (how === 'scroll') add({ source: 3, id, x: 0, y: top });
         const scrolled = t - T;
+        t += gap || 0;
         add({ source: 3, id: id + 10, x: 157, y: 2597 });
         mut({ adds: [
           { parentId: id + 3, nextId: null, node: el(id + 20, 'div', 'height:100px;overflow:auto') },
@@ -81,6 +82,51 @@ describe('a jump keeps the scroll position of a short page', () => {
       };
     `);
   });
+
+  it('a jump over a later full snapshot', async () => {
+    const at = await page.evaluate(`(async () => {
+      const first = recording(310, 0, 'snapshot', 'page').events.slice(0, 2);
+      const { events, end } = recording(310, 45, 'snapshot', 'page');
+      events.forEach((e) => { e.timestamp += 1000; });
+      const root = document.body.appendChild(document.createElement('div'));
+      const r = new rrweb.Replayer([...first, ...events], { root, useVirtualDom: false, showWarning: false });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      r.pause(1000 + end);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const at = r.iframe.contentWindow.scrollY;
+      r.destroy();
+      root.remove();
+      return at;
+    })()`);
+    expect(at).toBe(45);
+  });
+
+  for (const [top, expected] of [
+    [45, 45],
+    [90, 76], // further than the page can scroll at that time
+  ])
+    it(`a page that live playback scrolled to ${top} before the jump`, async () => {
+      const at = await page.evaluate(`(async () => {
+        const { events, end } = recording(310, ${top}, 'scroll', 'page', 3000);
+        const root = document.body.appendChild(document.createElement('div'));
+        const r = new rrweb.Replayer(events, { root, useVirtualDom: false, showWarning: false });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        r.play();
+        const { contentWindow } = r.iframe;
+        for (let i = 0, last = -1; i < 100 && (last <= 0 || last !== contentWindow.scrollY); i++) {
+          last = contentWindow.scrollY;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        const played = contentWindow.scrollY;
+        r.pause(end);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const jumped = contentWindow.scrollY;
+        r.destroy();
+        root.remove();
+        return { played, jumped };
+      })()`);
+      expect(at).toEqual({ played: expected, jumped: expected });
+    });
 
   afterAll(async () => {
     await browser.close();

@@ -372,6 +372,28 @@ describe('seeking over many scroll events (RP4)', () => {
     expect(at.n10).toEqual([0, 200]);
   });
 
+  it('content added above during a jump, while live playback still scrolls', async () => {
+    const at = (await page.evaluate(`(async () => {
+      const events = [
+        meta(0), snap(0, [box(10, 100, [fill(11, 900)]), box(20, 100, [fill(21, 9000)]), fill(14, 9000)]),
+        scroll(50, 1, 5000), scroll(51, 20, 5000),
+        scroll(1000, 10, 300), scroll(1010, 10, 200),
+        mut(1100, { adds: [{ parentId: 4, nextId: 10, node: fill(60, 100) }, { parentId: 20, nextId: 21, node: fill(61, 100) }] }),
+        end(2000),
+      ];
+      const r = await make(events, { useVirtualDom: false });
+      await new Promise((resolve) => {
+        r.on('event-cast', (e) => { if (e === events[3]) setTimeout(resolve, 60); });
+        r.play();
+      });
+      r.pause(1500);
+      return settled(r);
+    })()`)) as Positions;
+    expect(at.window).toEqual([0, 5000]);
+    expect(at.n20).toEqual([0, 5000]);
+    expect(at.n10).toEqual([0, 200]);
+  });
+
   it('applies one scroll per target and still casts every event', async () => {
     const result = (await page.evaluate(`(async () => {
       const events = [meta(0), snap(0, [box(10, 100, [fill(11, 9000)]), box(20, 100, [fill(21, 9000)])])];
