@@ -63,10 +63,10 @@ describe('a jump keeps the scroll position of a short page', () => {
         events.push({ type: 5, timestamp: t + 500, data: { tag: 'end', payload: {} } });
         return { events, scrolled: scrolled + 1, end };
       };
-      var tops = async (block, top, how, where, jumps) => {
+      var tops = async (useVirtualDom, block, top, how, where, jumps) => {
         const { events, scrolled, end } = recording(block, top, how, where);
         const root = document.body.appendChild(document.createElement('div'));
-        const r = new rrweb.Replayer(events, { root, useVirtualDom: false, showWarning: false });
+        const r = new rrweb.Replayer(events, { root, useVirtualDom, showWarning: false });
         await new Promise((resolve) => setTimeout(resolve, 40));
         for (const to of jumps) {
           r.pause({ start: 0, scrolled, end }[to]);
@@ -83,13 +83,14 @@ describe('a jump keeps the scroll position of a short page', () => {
     `);
   });
 
-  it('a jump over a later full snapshot', async () => {
-    const at = await page.evaluate(`(async () => {
+  for (const useVirtualDom of [false, true]) {
+    it(`a jump over a later full snapshot (virtual DOM: ${useVirtualDom})`, async () => {
+      const at = await page.evaluate(`(async () => {
       const first = recording(310, 0, 'snapshot', 'page').events.slice(0, 2);
       const { events, end } = recording(310, 45, 'snapshot', 'page');
       events.forEach((e) => { e.timestamp += 1000; });
       const root = document.body.appendChild(document.createElement('div'));
-      const r = new rrweb.Replayer([...first, ...events], { root, useVirtualDom: false, showWarning: false });
+      const r = new rrweb.Replayer([...first, ...events], { root, useVirtualDom: ${useVirtualDom}, showWarning: false });
       await new Promise((resolve) => setTimeout(resolve, 40));
       r.pause(1000 + end);
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -98,18 +99,18 @@ describe('a jump keeps the scroll position of a short page', () => {
       root.remove();
       return at;
     })()`);
-    expect(at).toBe(45);
-  });
+      expect(at).toBe(45);
+    });
 
-  for (const [top, expected] of [
-    [45, 45],
-    [90, 76], // further than the page can scroll at that time
-  ])
-    it(`a page that live playback scrolled to ${top} before the jump`, async () => {
-      const at = await page.evaluate(`(async () => {
+    for (const [top, expected] of [
+      [45, 45],
+      [90, 76], // further than the page can scroll at that time
+    ])
+      it(`a page that live playback scrolled to ${top} before the jump (virtual DOM: ${useVirtualDom})`, async () => {
+        const at = await page.evaluate(`(async () => {
         const { events, end } = recording(310, ${top}, 'scroll', 'page', 3000);
         const root = document.body.appendChild(document.createElement('div'));
-        const r = new rrweb.Replayer(events, { root, useVirtualDom: false, showWarning: false });
+        const r = new rrweb.Replayer(events, { root, useVirtualDom: ${useVirtualDom}, showWarning: false });
         await new Promise((resolve) => setTimeout(resolve, 40));
         r.play();
         const { contentWindow } = r.iframe;
@@ -125,37 +126,41 @@ describe('a jump keeps the scroll position of a short page', () => {
         root.remove();
         return { played, jumped };
       })()`);
-      expect(at).toEqual({ played: expected, jumped: expected });
-    });
+        expect(at).toEqual({ played: expected, jumped: expected });
+      });
+  }
 
   afterAll(async () => {
     await browser.close();
   });
 
-  for (const where of ['page', 'frame', 'shadow'])
-    for (const [block, top] of [
-      [310, 45], // 476px high in Safari's engine
-      [335, 101], // 501px
-      [3000, 1000],
-    ])
-      for (const how of ['snapshot', 'scroll'])
-        for (const jumps of [
-          ['end'],
-          ['start', 'end'],
-          ['scrolled', 'end'],
-          ['end', 'start', 'end'],
-        ]) {
-          if (where === 'frame' && how === 'snapshot') continue;
-          it(`${where}, block ${block}, scrolled to ${top} by the ${how}: ${jumps.join(
-            ' > ',
-          )}`, async () => {
-            expect(
-              await page.evaluate(
-                `tops(${block}, ${top}, '${how}', '${where}', ${JSON.stringify(
-                  jumps,
-                )})`,
-              ),
-            ).toEqual({ page: top, box: 3437 });
-          });
-        }
+  for (const useVirtualDom of [false, true])
+    for (const where of ['page', 'frame', 'shadow'])
+      for (const [block, top] of [
+        [310, 45], // 476px high in Safari's engine
+        [335, 101], // 501px
+        [3000, 1000],
+      ])
+        for (const how of ['snapshot', 'scroll'])
+          for (const jumps of [
+            ['end'],
+            ['start', 'end'],
+            ['scrolled', 'end'],
+            ['end', 'start', 'end'],
+          ]) {
+            if (where === 'frame' && how === 'snapshot') continue;
+            it(`${
+              useVirtualDom ? 'virtual DOM, ' : ''
+            }${where}, block ${block}, scrolled to ${top} by the ${how}: ${jumps.join(
+              ' > ',
+            )}`, async () => {
+              expect(
+                await page.evaluate(
+                  `tops(${useVirtualDom}, ${block}, ${top}, '${how}', '${where}', ${JSON.stringify(
+                    jumps,
+                  )})`,
+                ),
+              ).toEqual({ page: top, box: 3437 });
+            });
+          }
 });

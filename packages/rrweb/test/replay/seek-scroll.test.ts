@@ -338,39 +338,71 @@ describe('seeking over many scroll events (RP4)', () => {
     expect(result[0].n30).toEqual([0, 300]);
   });
 
-  it('is at the end positions at once, without a smooth scroll', async () => {
+  it('scrolls the page at once, also with scroll-behavior: smooth', async () => {
     const at = (await page.evaluate(`(async () => {
+      const css = 'html { scroll-behavior: smooth }';
+      const nodes = () => [box(10, 100, [fill(11, 900)]), fill(14, 3000)];
       const events = [
-        meta(0), snap(0, [box(10, 100, [fill(11, 900)]), fill(14, 3000)], 'html, div { scroll-behavior: smooth }'),
-        scroll(50, 10, 300), scroll(60, 1, 500), scroll(70, 10, 200), scroll(80, 1, 700), end(400),
+        meta(0), snap(0, nodes(), css), scroll(50, 1, 300), scroll(60, 1, 700), end(90),
+        meta(100), snap(100, nodes(), css, 800), scroll(150, 10, 50), scroll(160, 10, 75), end(400),
       ];
-      const r = await make(events, { useVirtualDom: false });
-      r.pause(300);
-      return positions(r);
+      const out = {};
+      for (const t of [80, 300]) {
+        const r = await make(events, { useVirtualDom: false });
+        r.pause(t);
+        out[t] = positions(r).window;
+      }
+      return out;
     })()`)) as Positions;
-    expect(at.n10).toEqual([0, 200]);
-    expect(at.window).toEqual([0, 700]);
+    expect(at).toEqual({ 80: [0, 700], 300: [0, 800] });
   });
 
-  it('a jump during a smooth scroll of live playback', async () => {
-    const at = (await page.evaluate(`(async () => {
-      const events = [
-        meta(0), snap(0, [box(10, 100, [fill(11, 900)]), box(20, 100, [fill(21, 9000)]), fill(14, 9000)]),
-        scroll(50, 1, 5000), scroll(51, 20, 5000),
-        scroll(1000, 10, 300), scroll(1010, 10, 200), end(2000),
-      ];
-      const r = await make(events, { useVirtualDom: false });
-      await new Promise((resolve) => {
-        r.on('event-cast', (e) => { if (e === events[3]) setTimeout(resolve, 60); });
-        r.play();
-      });
-      r.pause(1500);
-      return settled(r);
-    })()`)) as Positions;
-    expect(at.window).toEqual([0, 5000]);
-    expect(at.n20).toEqual([0, 5000]);
-    expect(at.n10).toEqual([0, 200]);
-  });
+  for (const hidden of [10, 9, 30])
+    it(`shows a hidden box or frame during a jump: ${hidden}`, async () => {
+      const at = (await page.evaluate(`(async () => {
+        const style = (t, s) => mut(t, { attributes: [{ id: ${hidden}, attributes: { style: ${hidden} === 9 ? s : 'height:100px;overflow:auto;' + s } }] });
+        const events = [
+          meta(0), snap(0, [
+            el(9, 'div', [box(10, 100, [fill(11, 900)])], { id: 'n9', style: '' }),
+            box(20, 100, [fill(21, 900)]),
+            el(30, 'iframe', [], { id: 'n30' }),
+          ]),
+          mut(20, { isAttachIframe: true, adds: [{ parentId: 30, nextId: null, node: { id: 40, type: 0, childNodes: html(41, [fill(50, 2000)]) } }] }),
+          scroll(50, 10, 300), scroll(51, 40, 300), style(100, 'display:none'),
+          scroll(200, 20, 50), scroll(210, 20, 80), style(300, ''), end(600),
+        ];
+        const o = { useVirtualDom: false };
+        const r = await make(events, o);
+        r.pause(150);
+        await wait(30);
+        r.pause(500);
+        return [await settled(r), await walk(events, 500, o)];
+      })()`)) as Positions[];
+      expect(at[0]).toEqual(at[1]);
+      expect(at[0].n10).toEqual([0, 300]);
+      expect(at[0].n20).toEqual([0, 80]);
+    });
+
+  for (const how of ['scroll', 'snapshot'])
+    it(`a second jump during the smooth scroll of the first (${how})`, async () => {
+      const at = (await page.evaluate(`(async () => {
+        const snapshot = '${how}' === 'snapshot';
+        const events = [
+          meta(0), snap(0, [box(10, 100, [fill(11, 900)]), fill(14, 9000)], 'html { scroll-behavior: smooth }', snapshot ? 5000 : 0),
+          ...(snapshot ? [] : [scroll(50, 1, 5000)]),
+          scroll(1000, 10, 300), scroll(1010, 10, 200),
+          mut(1100, { adds: [{ parentId: 4, nextId: 10, node: fill(60, 100) }] }),
+          end(2000),
+        ];
+        const r = await make(events, { useVirtualDom: false });
+        r.pause(500);
+        await wait(60);
+        r.pause(1500);
+        return settled(r);
+      })()`)) as Positions;
+      expect(at.window).toEqual([0, 5000]);
+      expect(at.n10).toEqual([0, 200]);
+    });
 
   it('content added above during a jump, while live playback still scrolls', async () => {
     const at = (await page.evaluate(`(async () => {

@@ -575,35 +575,13 @@ export function parentNodeOf(n: Node | RRNode): Node | RRNode | null {
   return 'RRNodeType' in n ? n.parentNode : dom.parentNode(n);
 }
 
-/** Scroll position of an element, or of the window of a document. */
-export function scrollPosition(n: Node): [x: number, y: number] | null {
-  if (nodeTypeOf(n) !== Node.DOCUMENT_NODE)
-    return [(n as Element).scrollLeft, (n as Element).scrollTop];
-  const win = (n as Document).defaultView;
-  return win && [win.scrollX, win.scrollY];
-}
-
-/** Whether a node is at a position, or as near to it as its content allows. */
-export function isScrolledTo(n: Node, to: { x: number; y: number }): boolean {
-  const el =
-    nodeTypeOf(n) === Node.DOCUMENT_NODE
-      ? (n as Document).scrollingElement
-      : (n as Element);
+/** Whether a document is at a position, or as near to it as it can scroll. */
+export function isScrolledTo(doc: Document, to: ScrollToOptions): boolean {
+  const el = doc.scrollingElement;
   if (!el) return false;
-  const x = Math.min(to.x, el.scrollWidth - el.clientWidth);
-  const y = Math.min(to.y, el.scrollHeight - el.clientHeight);
+  const x = Math.min(to.left ?? 0, el.scrollWidth - el.clientWidth);
+  const y = Math.min(to.top ?? 0, el.scrollHeight - el.clientHeight);
   return Math.abs(el.scrollLeft - x) < 1 && Math.abs(el.scrollTop - y) < 1;
-}
-
-export function scrollNode(n: Node, options: ScrollToOptions) {
-  try {
-    (nodeTypeOf(n) === Node.DOCUMENT_NODE
-      ? (n as Document).defaultView
-      : (n as Element)
-    )?.scrollTo(options);
-  } catch (error) {
-    // Seldomly the target of a scroll was removed before its last scroll event.
-  }
 }
 
 /**

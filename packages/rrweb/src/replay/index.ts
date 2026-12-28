@@ -86,8 +86,6 @@ import {
   nodeTypeOf,
   parentNodeOf,
   isScrolledTo,
-  scrollNode,
-  scrollPosition,
   isSerializedIframe,
   getNestedRule,
   getPositionsAndIndex,
@@ -216,12 +214,13 @@ export class Replayer {
   // The last scroll event of each target, only while a seek applies its events.
   private lastScrolls: Map<number, eventWithTime> | null = null;
 
-  // The document and everything scrolled since the last FullSnapshot, with the
-  // data of a scroll of live playback, which can still be on its way (smooth).
-  private scrolled = new Map<Node, scrollData | null>();
+  // The documents scrolled since the last FullSnapshot, by id so that removed
+  // ones are not kept in memory, with where a scroll that can be smooth, and so
+  // still on its way, goes to.
+  private scrolledDocs = new Map<number, ScrollToOptions | null>();
 
-  // Where the scrolled nodes are, only during a seek that skips scrolls.
-  private keptScrolls: Map<Node, [x: number, y: number]> | null = null;
+  // Where these documents are, only during a seek that skips scrolls.
+  private keptScrolls: Map<Document, [x: number, y: number]> | null = null;
 
   // In the fast-forward mode, only the last selection data needs to be applied.
   private lastSelectionData: selectionData | null = null;
@@ -367,6 +366,7 @@ export class Replayer {
           this.applyStyleSheetMutation(data);
         });
         this.constructedStyleMutations = [];
+        this.putBackScrolls();
       }
 
       if (this.mousePos) {
@@ -489,9 +489,7 @@ export class Replayer {
         this.rebuildFullSnapshotSafe(
           firstFullsnapshot as fullSnapshotEvent & { timestamp: number },
         );
-        this.iframe.contentWindow?.scrollTo(
-          (firstFullsnapshot as fullSnapshotEvent).data.initialOffset,
-        );
+        this.scrollToInitialOffset(firstFullsnapshot as fullSnapshotEvent);
       }, 1);
     }
   }
@@ -915,15 +913,15 @@ export class Replayer {
       }
     }
     this.lastScrolls = lastScrolls;
-    this.keptScrolls = null;
-    if (scrolls > lastScrolls.size && !this.usingVirtualDom) {
-      this.keptScrolls = new Map();
-      this.scrolled.forEach((data, node) => {
-        // A smooth scroll that is still on its way reaches its target by
-        // itself, and putting the node back would stop it before that.
-        if (!data || isScrolledTo(node, data)) this.keepScroll(node);
+    this.keptScrolls = scrolls > lastScrolls.size ? new Map() : null;
+    if (this.keptScrolls)
+      this.scrolledDocs.forEach((to, id) => {
+        const doc = this.mirror.getNode(id) as Document | null;
+        if (!doc) this.scrolledDocs.delete(id);
+        // A smooth scroll that is still on its way reaches its target by itself,
+        // and putting the document back would stop it before that.
+        else if (!to || isScrolledTo(doc, to)) this.keepScroll(doc);
       });
-    }
     for (const event of events) {
       switch (event.type) {
         case EventType.DomContentLoaded:
@@ -947,16 +945,8 @@ export class Replayer {
     }
     // events that live mode applies one by one are not part of a seek
     this.lastScrolls = null;
-    const keptScrolls = this.keptScrolls;
-    this.keptScrolls = null;
-    // The skipped scrolls also made the browser lay out the page. Without that
-    // WebKit can lose a position while later events are applied, so put back
-    // what has moved. For a removed node this does nothing.
-    keptScrolls?.forEach(([x, y], node) => {
-      const now = scrollPosition(node);
-      if (now && (now[0] !== x || now[1] !== y))
-        scrollNode(node, { left: x, top: y, behavior: 'instant' });
-    });
+    // the virtual DOM is applied after this, on Flush
+    if (!this.usingVirtualDom) this.putBackScrolls();
   };
 
   private getCastFn = (event: eventWithTime, isSync = false) => {
@@ -990,7 +980,6 @@ export class Replayer {
           if (this.firstFullSnapshot === event) {
             // we've already built this exact FullSnapshot when the player was mounted, and haven't built any other FullSnapshot since
             this.firstFullSnapshot = true; // forget as we might need to re-execute this FullSnapshot later e.g. to rebuild after scrubbing
-            this.resetScrolled();
             return;
           }
           // Building any other FullSnapshot replaces the poster, so forget it;
@@ -1002,8 +991,7 @@ export class Replayer {
           this.styleSheetMap.clear();
           this.pendingAdoptedStyles.clear();
           this.rebuildFullSnapshotSafe(event, isSync);
-          this.iframe.contentWindow?.scrollTo(event.data.initialOffset);
-          this.resetScrolled();
+          this.scrollToInitialOffset(event);
         };
         break;
       case EventType.IncrementalSnapshot:
@@ -2277,27 +2265,78 @@ export class Replayer {
     if (!target) {
       return this.debugNodeNotFound(d, d.id);
     }
-    scrollNode(target, {
-      top: d.y,
-      left: d.x,
-      // 'auto' follows the page's scroll-behavior, which can be smooth
-      behavior: this.keptScrolls ? 'instant' : isSync ? 'auto' : 'smooth',
+    const sn = this.mirror.getMeta(target);
+    if (
+      target === this.iframe.contentDocument ||
+      sn?.type === NodeType.Document
+    ) {
+      this.scrollDocument(
+        target as Document,
+        d.id,
+        { left: d.x, top: d.y },
+        isSync ? 'auto' : 'smooth',
+      );
+    } else {
+      try {
+        (target as Element).scrollTo({
+          top: d.y,
+          left: d.x,
+          behavior: isSync ? 'auto' : 'smooth',
+        });
+      } catch (error) {
+        /**
+         * Seldomly we may found scroll target was removed before
+         * its last scroll event.
+         */
+      }
+    }
+  }
+
+  private scrollToInitialOffset(event: fullSnapshotEvent) {
+    this.scrolledDocs.clear();
+    const { initialOffset, node } = event.data;
+    if (this.iframe.contentDocument)
+      this.scrollDocument(
+        this.iframe.contentDocument,
+        node.id,
+        { ...initialOffset },
+        'auto',
+      );
+  }
+
+  private scrollDocument(
+    doc: Document,
+    id: number,
+    to: ScrollToOptions,
+    behavior: ScrollBehavior,
+  ) {
+    // 'auto' follows the page's scroll-behavior, which can be smooth
+    const kept = this.keptScrolls;
+    doc.defaultView?.scrollTo({ ...to, behavior: kept ? 'instant' : behavior });
+    this.scrolledDocs.set(id, kept ? null : to);
+    this.keepScroll(doc);
+  }
+
+  private keepScroll(doc: Document) {
+    const win = doc.defaultView;
+    // the position of a hidden frame is not known: nothing in it is laid out
+    if (win && doc.documentElement?.getClientRects().length)
+      this.keptScrolls?.set(doc, [win.scrollX, win.scrollY]);
+  }
+
+  /**
+   * The scrolls that a seek skips also made the browser lay out the page.
+   * Without that WebKit can lose the position of a document while later events
+   * are applied. This is the position the browser gave, not the recorded one,
+   * which can have been out of reach.
+   */
+  private putBackScrolls() {
+    this.keptScrolls?.forEach(([left, top], doc) => {
+      const win = doc.defaultView;
+      if (win && (win.scrollX !== left || win.scrollY !== top))
+        win.scrollTo({ left, top, behavior: 'instant' });
     });
-    this.scrolled.set(target, isSync ? null : d);
-    this.keepScroll(target);
-  }
-
-  private resetScrolled() {
-    this.scrolled.clear();
-    if (!this.iframe.contentDocument) return;
-    this.scrolled.set(this.iframe.contentDocument, null);
-    this.keepScroll(this.iframe.contentDocument);
-  }
-
-  /** Remembers where a node is, during a seek that skips scrolls. */
-  private keepScroll(node: Node) {
-    const position = this.keptScrolls && scrollPosition(node);
-    if (position) this.keptScrolls?.set(node, position);
+    this.keptScrolls = null;
   }
 
   private applyInput(d: inputData) {
