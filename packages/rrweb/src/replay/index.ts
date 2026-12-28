@@ -210,9 +210,6 @@ export class Replayer {
   // Keep the rootNode of the last hovered element. So  when hovering a new element, we can remove the last hovered element's :hover style.
   private lastHoveredRootNode: Document | ShadowRoot;
 
-  // The last scroll event of each target, only while a seek applies its events.
-  private lastScrolls: Map<number, eventWithTime> | null = null;
-
   // In the fast-forward mode, only the last selection data needs to be applied.
   private lastSelectionData: selectionData | null = null;
 
@@ -893,15 +890,6 @@ export class Replayer {
   };
 
   private applyEventsSynchronously = (events: Array<eventWithTime>) => {
-    const lastScrolls = new Map<number, eventWithTime>();
-    for (const event of events) {
-      if (
-        event.type === EventType.IncrementalSnapshot &&
-        event.data.source === IncrementalSource.Scroll
-      )
-        lastScrolls.set(event.data.id, event);
-    }
-    this.lastScrolls = lastScrolls;
     for (const event of events) {
       switch (event.type) {
         case EventType.DomContentLoaded:
@@ -923,8 +911,6 @@ export class Replayer {
         this.warn('An event failed to replay', error);
       }
     }
-    // events that live mode applies one by one are not part of a seek
-    this.lastScrolls = null;
   };
 
   private getCastFn = (event: eventWithTime, isSync = false) => {
@@ -1550,13 +1536,6 @@ export class Replayer {
             return this.debugNodeNotFound(d, d.id);
           }
           target.scrollData = d;
-          break;
-        }
-        // A scroll position is absolute, and setting it can make the browser lay
-        // out the page: a seek skips a scroll that is followed by another one of
-        // the same target. The last one is applied at its own place among the
-        // other events, not at the end, so it is clamped as before.
-        if (isSync && this.lastScrolls && this.lastScrolls.get(d.id) !== e) {
           break;
         }
         // Use isSync rather than this.usingVirtualDom because not every fast-forward process uses virtual dom optimization.
