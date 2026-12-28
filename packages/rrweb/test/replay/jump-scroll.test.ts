@@ -38,19 +38,23 @@ describe('scroll positions after a jump', () => {
       var scroll = (t, id, y) => ({ type: 3, timestamp: T + t, data: { source: 3, id, x: 0, y } });
       var change = (t, d) => ({ type: 3, timestamp: T + t, data: Object.assign({ source: 0, texts: [], attributes: [], removes: [], adds: [] }, d) });
       var end = (t) => ({ type: 5, timestamp: T + t, data: { tag: 'end', payload: {} } });
-      // plays the jumps and reads the positions
+      // reads the positions after each jump
       var replay = async (events, useVirtualDom, jumps, read) => {
         const root = document.body.appendChild(document.createElement('div'));
         const r = new rrweb.Replayer(events, { root, useVirtualDom, showWarning: false });
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        for (const to of jumps) {
-          r.pause(to);
+        try {
           await new Promise((resolve) => setTimeout(resolve, 40));
+          const results = [];
+          for (const to of jumps) {
+            r.pause(to);
+            await new Promise((resolve) => setTimeout(resolve, 40));
+            results.push(read(r.iframe.contentDocument));
+          }
+          return results;
+        } finally {
+          r.destroy();
+          root.remove();
         }
-        const result = read(r.iframe.contentDocument);
-        r.destroy();
-        root.remove();
-        return result;
       };
     `);
   });
@@ -76,7 +80,7 @@ describe('scroll positions after a jump', () => {
         page: d.defaultView.scrollY,
         box: d.body.firstElementChild.scrollTop,
       }))`);
-      expect(at).toEqual({ page: 45, box: 3437 });
+      expect(at).toEqual([{ page: 45, box: 3437 }]);
     });
 
     // the ids start again after a reload, so both frames have the same ones
@@ -102,7 +106,10 @@ describe('scroll positions after a jump', () => {
           box: d.body.firstElementChild.scrollTop,
         }));
       })()`);
-      expect(at).toEqual({ frame: 0, box: 200 });
+      expect(at).toEqual([
+        { frame: 300, box: 200 }, // before the reload
+        { frame: 0, box: 200 },
+      ]);
     });
   }
 });
