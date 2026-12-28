@@ -77,6 +77,7 @@ import dom, {
   inNonRootZone,
   runInRootZone,
   arrayFrom,
+  repairArrayFrom,
 } from '@rrweb/utils';
 
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
@@ -114,6 +115,9 @@ let releaseInteractions: () => void = () => undefined;
 
 let canvasManager!: CanvasManager;
 let recording = false;
+
+// Multiple tools (i.e. MooTools, Prototype.js) override Array.from and drop support for the 2nd parameter (P32)
+repairArrayFrom();
 
 const mirror = createMirror();
 function record<T = eventWithTime>(

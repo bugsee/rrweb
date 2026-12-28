@@ -130,9 +130,15 @@ describe('a library replaces Array.from after the recorder loaded', () => {
 });
 
 describe('Array.from already replaced when the recorder loads', () => {
-  const load = async () => {
+  const loadModule = async () => {
     vi.resetModules();
-    return (await import('../../../utils/src/index')).arrayFrom;
+    return await import('../../../utils/src/index');
+  };
+  // what the recorder does when it loads
+  const load = async () => {
+    const utils = await loadModule();
+    utils.repairArrayFrom();
+    return utils.arrayFrom;
   };
   const check = (from: typeof Array.from) => {
     expect(from(new Set([1, 2]))).toEqual([1, 2]);
@@ -185,6 +191,31 @@ describe('Array.from already replaced when the recorder loads', () => {
     ).toEqual(['a']);
   });
 
+  it('reads the iterator method once, and closes the iterator when the mapper throws', async () => {
+    const from = await ownOne();
+    let reads = 0;
+    let closed = 0;
+    const source = {
+      get [Symbol.iterator]() {
+        const read = ++reads;
+        return function* () {
+          try {
+            yield read;
+          } finally {
+            closed++;
+          }
+        };
+      },
+    };
+    expect(from(source as Iterable<number>)).toEqual([1]);
+    expect(() =>
+      from(source as Iterable<number>, () => {
+        throw new Error('stop');
+      }),
+    ).toThrow('stop');
+    expect(closed).toBe(2);
+  });
+
   for (const [name, host] of [
     ['Array', Array.prototype],
     ['Object', Object.prototype],
@@ -210,6 +241,61 @@ describe('Array.from already replaced when the recorder loads', () => {
       expect(Object.getOwnPropertyDescriptor(got, 1)?.value).toBe('b');
     });
   }
+
+  it('leaves the page alone when imported (a replay-only build), with its own loop', async () => {
+    loadPrototype();
+    const append = vi.spyOn(document.body, 'appendChild');
+    const { arrayFrom } = await loadModule();
+    expect(append).not.toHaveBeenCalled();
+    append.mockRestore();
+    expect(Array.from).toBe(prototypeFrom);
+    expect(arrayFrom).not.toBe(prototypeFrom);
+    check(arrayFrom);
+  });
+
+  it('removes its frame when the page refuses the write', async () => {
+    Object.defineProperty(Array, 'from', {
+      configurable: true,
+      writable: false,
+      value: prototypeFrom,
+    });
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    try {
+      const from = await load();
+      expect(document.querySelector('iframe')).toBeNull();
+      expect(debug).toHaveBeenCalled();
+      check(from);
+    } finally {
+      debug.mockRestore();
+      Object.defineProperty(Array, 'from', {
+        configurable: true,
+        writable: true,
+        value: nativeFrom,
+      });
+    }
+  });
+
+  it('does nothing more on a page with a sound one', async () => {
+    const append = vi.spyOn(document.body, 'appendChild');
+    expect(await load()).toBe(nativeFrom);
+    expect(append).not.toHaveBeenCalled();
+    append.mockRestore();
+  });
+
+  it('is repaired by the recorder when it loads', async () => {
+    vi.resetModules();
+    const repair = vi.fn();
+    vi.doMock('@rrweb/utils', async (original) => ({
+      ...(await original<object>()),
+      repairArrayFrom: repair,
+    }));
+    try {
+      await import('../../src/record');
+      expect(repair).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock('@rrweb/utils');
+    }
+  });
 
   it('takes a new frame’s native one and puts it back on the page', async () => {
     loadPrototype();
@@ -259,8 +345,12 @@ describe('Array.from already replaced when the recorder loads', () => {
     Array.from = (() => {
       throw new Error('broken');
     }) as unknown as typeof Array.from;
+    const broken = Array.from;
     const from = await load();
     spy.mockRestore();
+    // a frame's one that fails the check is not put on the page
+    expect(Array.from).toBe(broken);
+    expect(document.querySelector('iframe')).toBeNull();
     check(from);
   });
 

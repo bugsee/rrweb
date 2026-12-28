@@ -2,7 +2,8 @@
 P32 (bugsee-javascript#970): the recorder never reads the page's current `Array.from`; it calls `arrayFrom`, taken at
 load. Libraries replace it (Prototype.js 1.6 / 1.7 answers [] for a Set and drops the mapper), also after the recorder
 loaded, and a sliced snapshot would then find no changed node to re-mask. One that was there first is told apart by
-behaviour: a new frame's native one is used (and put back on the page, as before), else our own.
+behaviour: our own loop is used instead, until the recorder takes a new frame's native one (`repairArrayFrom`).
+Importing this changes nothing on the page.
 */
 const arrayFromAnswers = (from: typeof Array.from): boolean => {
   try {
@@ -37,7 +38,12 @@ function listFrom(
   };
   const iterate = (source as { [Symbol.iterator]?: unknown })[Symbol.iterator];
   if (iterate !== undefined && iterate !== null) {
-    for (const value of source as Iterable<unknown>) add(value);
+    // the method as read, not read again (and a `TypeError` for one that is no function)
+    const iterable = {
+      [Symbol.iterator]: () =>
+        reflectApply(iterate as () => Iterator<unknown>, source, []),
+    };
+    for (const value of iterable) add(value);
   } else {
     const list = source as ArrayLike<unknown>;
     const { length } = list;
@@ -49,24 +55,35 @@ function listFrom(
 }
 
 /* eslint-disable @typescript-eslint/unbound-method -- Array.from is static and doesn't rely on binding */
-function pinArrayFrom(): typeof Array.from {
-  if (arrayFromAnswers(Array.from)) return Array.from;
+export let arrayFrom: typeof Array.from = arrayFromAnswers(Array.from)
+  ? Array.from
+  : (listFrom as typeof Array.from);
+
+/**
+ * For the recorder, when it loads: where `Array.from` was already replaced, take a new frame's native one, and put it
+ * back on the page too (tools on the page rely on it). Nothing changes where the page's own answers correctly, or no
+ * frame gives one that does.
+ */
+export function repairArrayFrom(): void {
+  if (arrayFrom !== listFrom) return;
   try {
     const cleanFrame = document.createElement('iframe');
     document.body.appendChild(cleanFrame);
-    const win = cleanFrame.contentWindow as typeof globalThis | null;
-    Array.from = win?.Array.from || Array.from;
-    document.body.removeChild(cleanFrame);
+    try {
+      const win = cleanFrame.contentWindow as typeof globalThis | null;
+      const clean = win?.Array.from;
+      if (clean && arrayFromAnswers(clean)) {
+        arrayFrom = clean;
+        Array.from = clean;
+      }
+    } finally {
+      cleanFrame.remove();
+    }
   } catch (err) {
     console.debug('Unable to override Array.from', err);
   }
-  return arrayFromAnswers(Array.from)
-    ? Array.from
-    : (listFrom as typeof Array.from);
 }
 /* eslint-enable @typescript-eslint/unbound-method */
-
-export const arrayFrom: typeof Array.from = pinArrayFrom();
 
 type PrototypeOwner = Node | ShadowRoot | MutationObserver | Element;
 type TypeofPrototypeOwner =
