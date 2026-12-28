@@ -2,7 +2,7 @@
  * RP7: a jump over several scrolls must not lose a scroll position. WebKit
  * loses the one of a short page when other elements scroll and change after it.
  *
- * Run with:  yarn test:webkit  (in packages/rrweb)
+ * Run with:  BROWSER=webkit yarn test:webkit  (in packages/rrweb)
  */
 import * as fs from 'fs';
 import * as path from 'path';
