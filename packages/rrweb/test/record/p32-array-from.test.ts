@@ -32,7 +32,12 @@ let stop: (() => void) | undefined;
 
 // Vitest sends results with the `Array.from` that these tests replace: from a timer of 100 ms (at most two in a row) and
 // around its hooks. A result sent meanwhile is lost, or the call throws. So each test first waits until nothing is left
-// to send, and puts the native one back before it ends, not in `afterEach`.
+// to send, and puts the native one back before it ends (`afterEach` does so too, for a test that timed out).
+const restore = () => {
+  Array.from = nativeFrom;
+  stop?.();
+  stop = undefined;
+};
 const RUNNER_IDLE_MS = 250;
 const it = (name: string, run: () => void | Promise<void>) =>
   test(name, async () => {
@@ -40,9 +45,7 @@ const it = (name: string, run: () => void | Promise<void>) =>
     try {
       await run();
     } finally {
-      stop?.();
-      stop = undefined;
-      Array.from = nativeFrom;
+      restore();
     }
   });
 
@@ -54,6 +57,7 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
+  restore();
   delete g.scheduler;
   document.body.innerHTML = '';
 });
