@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import {
+  isScrolledTo,
   getRootShadowHost,
   StyleSheetMirror,
   inDom,
@@ -326,5 +327,32 @@ describe('Utilities for other modules', () => {
 
       document.head.removeChild(style);
     });
+  });
+
+  it('isScrolledTo() allows for how far the document can scroll', () => {
+    // 300 x 500 beyond the window
+    const at = (scrollLeft: number, scrollTop: number) =>
+      ({
+        scrollingElement: {
+          scrollLeft,
+          scrollTop,
+          scrollWidth: 1100,
+          clientWidth: 800,
+          scrollHeight: 1100,
+          clientHeight: 600,
+        },
+      }) as unknown as Document;
+    expect(isScrolledTo(at(20, 400), { left: 20, top: 400 })).toBe(true);
+    expect(isScrolledTo(at(20, 399.5), { left: 20.4, top: 400 })).toBe(true);
+    expect(isScrolledTo(at(20, 398), { left: 20, top: 400 })).toBe(false);
+    expect(isScrolledTo(at(22, 400), { left: 20, top: 400 })).toBe(false);
+    expect(isScrolledTo(at(300, 500), { left: 900, top: 900 })).toBe(true);
+    expect(isScrolledTo(at(0, 0), {})).toBe(true);
+    // a right-to-left page scrolls to negative positions
+    expect(isScrolledTo(at(-300, 0), { left: -900, top: 0 })).toBe(true);
+    expect(isScrolledTo(at(-100, 0), { left: -900, top: 0 })).toBe(false);
+    expect(
+      isScrolledTo({ scrollingElement: null } as Document, { left: 0, top: 0 }),
+    ).toBe(false);
   });
 });

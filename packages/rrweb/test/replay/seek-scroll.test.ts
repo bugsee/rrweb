@@ -347,14 +347,15 @@ describe('seeking over many scroll events (RP4)', () => {
         meta(100), snap(100, nodes(), css, 800), scroll(150, 10, 50), scroll(160, 10, 75), end(400),
       ];
       const out = {};
-      for (const t of [80, 300]) {
+      for (const t of [55, 80, 300]) {
         const r = await make(events, { useVirtualDom: false });
         r.pause(t);
         out[t] = positions(r).window;
       }
       return out;
     })()`)) as Positions;
-    expect(at).toEqual({ 80: [0, 700], 300: [0, 800] });
+    // the jump to 55 skips no scroll, so the page's smooth scroll has only begun
+    expect(at).toEqual({ 55: [0, 0], 80: [0, 700], 300: [0, 800] });
   });
 
   for (const hidden of [10, 9, 30])

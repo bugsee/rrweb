@@ -579,7 +579,9 @@ export function parentNodeOf(n: Node | RRNode): Node | RRNode | null {
 export function isScrolledTo(doc: Document, to: ScrollToOptions): boolean {
   const el = doc.scrollingElement;
   if (!el) return false;
-  const x = Math.min(to.left ?? 0, el.scrollWidth - el.clientWidth);
+  const maxX = el.scrollWidth - el.clientWidth;
+  // negative on a right-to-left page
+  const x = Math.max(-maxX, Math.min(to.left ?? 0, maxX));
   const y = Math.min(to.top ?? 0, el.scrollHeight - el.clientHeight);
   return Math.abs(el.scrollLeft - x) < 1 && Math.abs(el.scrollTop - y) < 1;
 }
