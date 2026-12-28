@@ -3,13 +3,16 @@
  * loses the one of a short page when other elements scroll and change after it.
  *
  * Run with:  BROWSER=webkit yarn test:webkit  (in packages/rrweb)
+ * BROWSER=firefox shows the problem of a frame that loads another page; there
+ * is no CI job for it.
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { chromium, webkit, type Browser, type Page } from 'playwright';
+import { chromium, firefox, webkit, type Browser, type Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const browserType = process.env.BROWSER === 'webkit' ? webkit : chromium;
+const browserType =
+  { webkit, firefox }[process.env.BROWSER as string] ?? chromium;
 
 describe('a jump keeps the scroll position of a short page', () => {
   vi.setConfig({ testTimeout: 30_000 });
@@ -163,6 +166,41 @@ describe('a jump keeps the scroll position of a short page', () => {
         return [await twoJumps(list), await twoJumps(list.filter((e) => e.timestamp !== T + 300))];
       })()`)) as number[][];
       expect(at[0]).toEqual(at[1]);
+    });
+
+  for (const useVirtualDom of [false, true])
+    it(`a frame that loads another page is not put back to where the old page was (virtual DOM: ${useVirtualDom})`, async () => {
+      const at = (await page.evaluate(`(async () => {
+        const add = (t, data) => ({ type: 3, timestamp: T + t, data });
+        const list = [
+          // the frame is there and scrolled to 300
+          ...recording(3000, 300, 'scroll', 'frame').events.slice(0, 4),
+          add(300, { source: 3, id: 110, x: 0, y: 50 }),
+          add(310, { source: 3, id: 110, x: 0, y: 80 }),
+          add(320, { source: 0, texts: [], removes: [], attributes: [], isAttachIframe: true, adds: [{ parentId: 5, nextId: null, node: doc(200, 3000) }] }),
+          { type: 5, timestamp: T + 900, data: { tag: 'end', payload: {} } },
+        ];
+        const at = async (events, jumps) => {
+          const root = document.body.appendChild(document.createElement('div'));
+          const r = new rrweb.Replayer(events, { root, useVirtualDom: ${useVirtualDom}, showWarning: false });
+          for (const to of [null, ...jumps]) {
+            if (to) r.pause(to);
+            await new Promise((resolve) => setTimeout(resolve, 40));
+          }
+          const y = r.iframe.contentDocument.querySelector('iframe').contentWindow.scrollY;
+          r.destroy();
+          root.remove();
+          return y;
+        };
+        const out = [];
+        // the second time without a scroll to skip: what the browser does itself
+        for (const jumps of [[500], [200, 500]])
+          out.push([await at(list, jumps), await at(list.filter((e) => e.timestamp !== T + 300), jumps)]);
+        return out;
+      })()`)) as number[][];
+      for (const [jumped, reference] of at) expect(jumped).toBe(reference);
+      if (process.env.BROWSER === 'firefox')
+        expect(at.map(([jumped]) => jumped)).toEqual([0, 0]);
     });
 
   afterAll(async () => {

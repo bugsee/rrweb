@@ -413,6 +413,30 @@ describe('seeking over many scroll events (RP4)', () => {
       expect(at[0].n20).toEqual([0, 80]);
     });
 
+  it('a jump during the smooth scroll of a page that a frame has just loaded', async () => {
+    const at = (await page.evaluate(`(async () => {
+      const load = (t, id) => mut(t, { isAttachIframe: true, adds: [{ parentId: 30, nextId: null, node: { id, type: 0, childNodes: html(id + 1, [fill(id + 10, 9000)]) } }] });
+      const events = [
+        meta(0), snap(0, [box(20, 100, [fill(21, 900)]), el(30, 'iframe', [], { id: 'n30' })]),
+        load(20, 40), scroll(50, 40, 200), scroll(60, 40, 300), load(100, 60), scroll(400, 60, 6000),
+        scroll(1500, 20, 50), scroll(1510, 20, 80),
+        mut(1520, { adds: [{ parentId: 63, nextId: 70, node: fill(80, 100) }] }),
+        end(2500),
+      ];
+      const r = await make(events, { useVirtualDom: false });
+      r.pause(300);
+      await wait(30);
+      await new Promise((resolve) => {
+        r.on('event-cast', (e) => { if (e === events[6]) setTimeout(resolve, 60); });
+        r.play(300);
+      });
+      r.pause(2000);
+      return settled(r);
+    })()`)) as Positions;
+    expect(at['frame/window']).toEqual([0, 6000]);
+    expect(at.n20).toEqual([0, 80]);
+  });
+
   for (const how of ['scroll', 'snapshot'])
     it(`a second jump during the smooth scroll of the first (${how})`, async () => {
       const at = (await page.evaluate(`(async () => {

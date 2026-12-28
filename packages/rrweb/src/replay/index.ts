@@ -220,7 +220,7 @@ export class Replayer {
   private scrolledDocs = new Map<number, ScrollToOptions | null>();
 
   // Where these documents are, only during a seek that skips scrolls.
-  private keptScrolls: Map<Document, [x: number, y: number]> | null = null;
+  private keptScrolls: Map<number, [x: number, y: number]> | null = null;
 
   // In the fast-forward mode, only the last selection data needs to be applied.
   private lastSelectionData: selectionData | null = null;
@@ -920,7 +920,7 @@ export class Replayer {
         if (!doc) this.scrolledDocs.delete(id);
         // A smooth scroll that is still on its way reaches its target by itself,
         // and putting the document back would stop it before that.
-        else if (!to || isScrolledTo(doc, to)) this.keepScroll(doc);
+        else if (!to || isScrolledTo(doc, to)) this.keepScroll(id, doc);
       });
     for (const event of events) {
       switch (event.type) {
@@ -2314,16 +2314,16 @@ export class Replayer {
     const kept = this.keptScrolls;
     doc.defaultView?.scrollTo({ ...to, behavior: kept ? 'instant' : behavior });
     this.scrolledDocs.set(id, kept ? null : to);
-    this.keepScroll(doc);
+    this.keepScroll(id, doc);
   }
 
-  private keepScroll(doc: Document) {
+  private keepScroll(id: number, doc: Document) {
     const win = doc.defaultView;
     // The position in a hidden frame is not known, and an earlier one can be
     // outdated: leave it to the browser.
     if (win?.frameElement?.getClientRects().length)
-      this.keptScrolls?.set(doc, [win.scrollX, win.scrollY]);
-    else this.keptScrolls?.delete(doc);
+      this.keptScrolls?.set(id, [win.scrollX, win.scrollY]);
+    else this.keptScrolls?.delete(id);
   }
 
   /**
@@ -2333,8 +2333,10 @@ export class Replayer {
    * which can have been out of reach.
    */
   private putBackScrolls() {
-    this.keptScrolls?.forEach(([left, top], doc) => {
-      const win = doc.defaultView;
+    this.keptScrolls?.forEach(([left, top], id) => {
+      const doc = this.mirror.getNode(id) as Document | null;
+      // a frame that loads another page keeps its Document, with a new id
+      const win = this.mirror.getId(doc) === id ? doc?.defaultView : null;
       if (win && (win.scrollX !== left || win.scrollY !== top))
         win.scrollTo({ left, top, behavior: 'instant' });
     });
