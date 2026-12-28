@@ -50,6 +50,11 @@ const mhtml = [
     Buffer.from('png').toString('base64'),
   ),
   '--B',
+  part(
+    ['Content-Type: image/svg+xml', 'Content-Location: http://h/dir/i.svg'],
+    '<svg><a xlink:href="a.png"/><feImage href="cid:note@x"/></svg>',
+  ),
+  '--B',
   part(['Content-Type: text/plain', 'Content-ID: <note@x>'], 'as is'),
   '--B--',
   '',
@@ -60,12 +65,19 @@ describe('readMhtml', () => {
     'http://h/dir/page.html',
     'http://h/dir/a.css',
     'http://h/dir/a.png',
+    'http://h/dir/i.svg',
     'note@x',
   ];
   const assets = readMhtml(mhtml, (filename) => `n${names.indexOf(filename)}`);
 
   it('names the parts', () => {
-    expect(assets.map((a) => a.filename)).toEqual(['n0', 'n1', 'n2', 'n3']);
+    expect(assets.map((a) => a.filename)).toEqual([
+      'n0',
+      'n1',
+      'n2',
+      'n3',
+      'n4',
+    ]);
   });
 
   it('decodes the parts and points their links at each other', () => {
@@ -77,7 +89,7 @@ describe('readMhtml', () => {
         '<svg><image xlink:href="n2"/><use xlink:href="#i"/></svg>',
         "<style>p { background: url('n2') } q { background: url(data:,x) }</style>",
         '<IMG SRC=\'n2\'><img src=n2><img src="blob:http://h/1"><img src="http://[">',
-        '<IMAGE href="n2"/><use xlink:href="n2"/><link href="n3">',
+        '<IMAGE href="n2"/><use xlink:href="n2"/><link href="n4">',
         '<style>r { background: url(http://[) }</STYLE>',
         '<base href=""><img src="http://h/other/c.png">',
         '',
@@ -87,7 +99,10 @@ describe('readMhtml', () => {
       "a { background: url('n2') } b { background: url('blob:x') }\r\n",
     );
     expect(assets[2].content).toBe('png');
-    expect(assets[3].content).toBe('as is\r\n');
+    expect(assets[3].content).toBe(
+      '<svg><a xlink:href="n2"/><feImage href="n4"/></svg>\r\n',
+    );
+    expect(assets[4].content).toBe('as is\r\n');
   });
 
   it('refuses an encoding it does not know', () => {

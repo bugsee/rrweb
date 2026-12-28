@@ -97,6 +97,8 @@ function rewriteHtml(
   html: string,
   names: Map<string, string>,
   location?: string,
+  // in an SVG document every `href` is a link
+  svg = false,
 ): string {
   let base = location;
   const css: Resolve = (link) => {
@@ -120,7 +122,8 @@ function rewriteHtml(
   const rewriteAttributes = (tag: string, attributes: string) =>
     attributes.replace(ATTRIBUTE, (whole, rawName: string, quoted: string) => {
       const name = rawName.toLowerCase();
-      if (name !== 'style' && !isLink(tag, name)) return whole;
+      const svgHref = svg && (name === 'href' || name === 'xlink:href');
+      if (name !== 'style' && !svgHref && !isLink(tag, name)) return whole;
       const quote = /^["']/.test(quoted) ? quoted[0] : '';
       const value = quote ? quoted.slice(1, -1) : quoted;
       let result: string;
@@ -182,8 +185,13 @@ export function readMhtml(
 
   for (const part of parts) {
     const { type, location } = part;
-    if (type === 'text/html') {
-      part.body = rewriteHtml(part.body, names, location);
+    if (type === 'text/html' || type === 'image/svg+xml') {
+      part.body = rewriteHtml(
+        part.body,
+        names,
+        location,
+        type === 'image/svg+xml',
+      );
     } else if (type === 'text/css') {
       part.body = rewriteCss(part.body, (link) => {
         const url = new URL(link, location).toString();
