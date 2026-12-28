@@ -24,6 +24,9 @@ const mhtml = [
       '<div style=3D"content: \'=C3=A9\'; background: url(&quot;a.png&quot;)"></div>',
       '<svg><image xlink:href=3D"a.png"/><use xlink:href=3D"#i"/></svg>',
       '<style>p { background: url(//h/dir/a.png) } q { background: url(data:,x) }</style>',
+      '<IMG SRC=\'a.png\'><img src=a.png><img src=3D"blob:http://h/1"><img src=3D"http://[">',
+      '<IMAGE href=3D"a.png"/><use xlink:href=3D"a.png"/><link href=3D"cid:note@x">',
+      '<style>r { background: url(http://[) }</STYLE>',
       '<base href=3D"/other/"><img src=3D"c.png">',
     ].join('\r\n'),
   ),
@@ -35,7 +38,7 @@ const mhtml = [
       'Content-Transfer-Encoding: 7bit',
       'Content-Location: http://h/dir/a.css',
     ],
-    'a { background: url("http://h/dir/a.png") }',
+    'a { background: url("a.png") } b { background: url(blob:x) }',
   ),
   '--B',
   part(
@@ -46,6 +49,8 @@ const mhtml = [
     ],
     Buffer.from('png').toString('base64'),
   ),
+  '--B',
+  part(['Content-Type: text/plain', 'Content-ID: <note@x>'], 'as is'),
   '--B--',
   '',
 ].join('\r\n');
@@ -55,11 +60,12 @@ describe('readMhtml', () => {
     'http://h/dir/page.html',
     'http://h/dir/a.css',
     'http://h/dir/a.png',
+    'note@x',
   ];
   const assets = readMhtml(mhtml, (filename) => `n${names.indexOf(filename)}`);
 
   it('names the parts', () => {
-    expect(assets.map((a) => a.filename)).toEqual(['n0', 'n1', 'n2']);
+    expect(assets.map((a) => a.filename)).toEqual(['n0', 'n1', 'n2', 'n3']);
   });
 
   it('decodes the parts and points their links at each other', () => {
@@ -70,12 +76,23 @@ describe('readMhtml', () => {
         '<div style="content: \'é\'; background: url(&quot;n2&quot;)"></div>',
         '<svg><image xlink:href="n2"/><use xlink:href="#i"/></svg>',
         "<style>p { background: url('n2') } q { background: url(data:,x) }</style>",
+        '<IMG SRC=\'n2\'><img src=n2><img src="blob:http://h/1"><img src="http://[">',
+        '<IMAGE href="n2"/><use xlink:href="n2"/><link href="n3">',
+        '<style>r { background: url(http://[) }</STYLE>',
         '<base href=""><img src="http://h/other/c.png">',
         '',
       ].join('\r\n'),
     );
-    expect(assets[1].content).toBe("a { background: url('n2') }\r\n");
+    expect(assets[1].content).toBe(
+      "a { background: url('n2') } b { background: url('blob:x') }\r\n",
+    );
     expect(assets[2].content).toBe('png');
+    expect(assets[3].content).toBe('as is\r\n');
+  });
+
+  it('refuses an encoding it does not know', () => {
+    const unknown = mhtml.replace('7bit', 'x-uuencode');
+    expect(() => readMhtml(unknown, (n) => n)).toThrow('x-uuencode');
   });
 
   it('refuses a document without a boundary', () => {

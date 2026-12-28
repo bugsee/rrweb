@@ -15,18 +15,21 @@ type Part = {
 type Resolve = (link: string, base?: string) => string;
 
 const CSS_URL = /url\(['"]?(?!["']?data)(.+?)['"]?\)/g;
-// a comment, or a start tag with quoted-aware attributes
+// a comment, or a start tag (attributes may hold a `>` in quotes), with the
+// content when it is a <style>
 const HTML_TOKEN =
-  /<!--[\s\S]*?-->|<([a-zA-Z][^\s/>]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
+  /<!--[\s\S]*?-->|<([a-zA-Z][^\s/>]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>((?<=<style\b[^<]*>)[\s\S]*?(?=<\/style))?/gi;
 const ATTRIBUTE = /([^\s=/"'>]+)=("[^"]*"|'[^']*'|[^\s>]+)/g;
-const STYLE_CONTENT = /(<style\b[^>]*>)([\s\S]*?)(?=<\/style)/gi;
 
 function decodeBody(encoding: string, body: string): string {
   if (encoding === 'base64') {
     return Buffer.from(body, 'base64').toString();
   }
-  if (encoding !== 'quoted-printable') {
+  if (['', '7bit', '8bit', 'binary'].includes(encoding)) {
     return body;
+  }
+  if (encoding !== 'quoted-printable') {
+    throw new Error(`unknown MHTML encoding: ${encoding}`);
   }
   const bytes = body
     .replace(/=\r?\n/g, '')
@@ -82,13 +85,9 @@ function isLink(tag: string, attribute: string): boolean {
     case 'srcset':
       return true;
     case 'href':
-      return ['link', 'image', 'feimage', 'base'].includes(tag);
+      return ['link', 'image', 'base'].includes(tag);
     case 'xlink:href':
-      return ['image', 'feimage', 'use'].includes(tag);
-    case 'data':
-      return tag === 'object';
-    case 'code':
-      return tag === 'applet';
+      return ['image', 'use'].includes(tag);
     default:
       return false;
   }
@@ -100,13 +99,8 @@ function rewriteHtml(
   location?: string,
 ): string {
   let base = location;
-  const absolute: Resolve = (link) => {
-    // blob: URLs stay as they are
-    if (base?.startsWith('blob:') || link.startsWith('blob:')) return link;
-    return new URL(link, base).toString();
-  };
   const css: Resolve = (link) => {
-    const url = absolute(link);
+    const url = new URL(link, base).toString();
     return names.get(url) || url;
   };
   const attributeLink = (link: string) => {
@@ -123,47 +117,49 @@ function rewriteHtml(
     return { url, hash };
   };
 
-  return html
-    .replace(HTML_TOKEN, (token, tagName?: string, attributes?: string) => {
-      if (!tagName || attributes === undefined) return token;
-      const tag = tagName.toLowerCase();
-      const rewritten = attributes.replace(
-        ATTRIBUTE,
-        (whole, rawName: string, quoted: string) => {
-          const name = rawName.toLowerCase();
-          if (name !== 'style' && !isLink(tag, name)) return whole;
-          const quote = /^["']/.test(quoted) ? quoted[0] : '';
-          const value = quote ? quoted.slice(1, -1) : quoted;
-          let result: string;
-          if (name === 'style') {
-            result = rewriteCss(value, css, '&quot;');
-          } else if (tag === 'base') {
-            base = new URL(value, base).toString();
-            result = '';
-          } else if (value.startsWith('#')) {
-            result = value;
-          } else if (name === 'srcset') {
-            result = value
-              .split(' ')
-              .map((part) => {
-                // `1x`, `200w,` and the like are not links
-                if (/^[\d.]+[wx],?$/.test(part)) return part;
-                const { url } = attributeLink(part);
-                return names.get(url) || url;
-              })
-              .join(' ');
-          } else {
-            const { url, hash } = attributeLink(value);
-            result = (names.get(url) || url) + hash;
-          }
-          return `${rawName}=${quote}${result}${quote}`;
-        },
-      );
-      return `<${tagName}${rewritten}>`;
-    })
-    .replace(STYLE_CONTENT, (_, open: string, content: string) => {
-      return open + rewriteCss(content, css);
+  const rewriteAttributes = (tag: string, attributes: string) =>
+    attributes.replace(ATTRIBUTE, (whole, rawName: string, quoted: string) => {
+      const name = rawName.toLowerCase();
+      if (name !== 'style' && !isLink(tag, name)) return whole;
+      const quote = /^["']/.test(quoted) ? quoted[0] : '';
+      const value = quote ? quoted.slice(1, -1) : quoted;
+      let result: string;
+      if (name === 'style') {
+        result = rewriteCss(value, css, '&quot;');
+      } else if (tag === 'base') {
+        base = new URL(value, base).toString();
+        result = '';
+      } else if (value.startsWith('#')) {
+        result = value;
+      } else if (name === 'srcset') {
+        result = value
+          .split(' ')
+          .map((part) => {
+            // `1x`, `200w,` and the like are not links
+            if (/^[\d.]+[wx],?$/.test(part)) return part;
+            const { url } = attributeLink(part);
+            return names.get(url) || url;
+          })
+          .join(' ');
+      } else {
+        const { url, hash } = attributeLink(value);
+        result = (names.get(url) || url) + hash;
+      }
+      return `${rawName}=${quote}${result}${quote}`;
     });
+
+  // one pass, so that a <base> only applies to what follows it
+  return html.replace(
+    HTML_TOKEN,
+    (token, tagName?: string, attributes?: string, styleContent?: string) => {
+      if (!tagName || attributes === undefined) return token;
+      const start = `<${tagName}${rewriteAttributes(
+        tagName.toLowerCase(),
+        attributes,
+      )}>`;
+      return start + rewriteCss(styleContent || '', css);
+    },
+  );
 }
 
 export function readMhtml(
@@ -186,14 +182,11 @@ export function readMhtml(
 
   for (const part of parts) {
     const { type, location } = part;
-    if (type === 'text/html' || type === 'image/svg+xml') {
+    if (type === 'text/html') {
       part.body = rewriteHtml(part.body, names, location);
     } else if (type === 'text/css') {
       part.body = rewriteCss(part.body, (link) => {
-        const url =
-          location?.startsWith('blob:') || link.startsWith('blob:')
-            ? link
-            : new URL(link, location).toString();
+        const url = new URL(link, location).toString();
         return names.get(url) || url;
       });
     }
