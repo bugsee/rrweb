@@ -599,5 +599,62 @@ describe('replay fidelity on seek (RP2)', () => {
       // the mutation at 300 is before the second page and skipped; the last is later
       expect(result.casts).toEqual([1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0]);
     });
+
+    it('pause(t) and then play(t) sends the page size once', async () => {
+      const casts = (await page.evaluate(`(async () => {
+        const events = ${SHARED};
+        const r = make(events);
+        await wait(20);
+        const out = [];
+        for (const t of [0, 1000]) {
+          let n = 0;
+          const count = (e) => { if (e.type === 4 && e.timestamp === T + t) n++; };
+          r.on('event-cast', count);
+          r.pause(t);
+          r.play(t);
+          await wait(100);
+          r.pause();
+          r.off('event-cast', count);
+          out.push(n);
+        }
+        return out;
+      })()`)) as number[];
+      expect(casts).toEqual([1, 1]);
+    });
+
+    it('playing on from before the snapshot sends the page size again', async () => {
+      const widths = (await page.evaluate(`(async () => {
+        const events = ${SHARED};
+        const r = make(events);
+        await wait(20);
+        const widths = [];
+        r.pause(1000);
+        r.on('resize', (d) => widths.push(d.width));
+        r.play(900);
+        await wait(300);
+        r.pause();
+        return widths;
+      })()`)) as number[];
+      expect(widths).toEqual([800, 640]);
+    });
+
+    it('a mouse move that was played before an event of the same time is not cast again', async () => {
+      const casts = (await page.evaluate(`(async () => {
+        const custom = { type: 5, data: { tag: 'x', payload: {} }, timestamp: T + 100 };
+        const move = inc(100, { source: 1, positions: [
+          { x: 1, y: 1, id: 5, timeOffset: -40 }, { x: 2, y: 2, id: 5, timeOffset: 0 },
+        ] });
+        const events = [meta(0), snap(0, page([txt(6, 'one')])), custom, move, mut(1000, {})];
+        const r = make(events);
+        await wait(20);
+        const order = [];
+        r.on('event-cast', (e) => { if (e === custom) order.push('custom'); if (e === move) order.push('move'); });
+        await new Promise((resolve) => { r.on('custom-event', () => setTimeout(resolve, 20)); r.play(0); });
+        r.pause();
+        r.pause(300);
+        return order;
+      })()`)) as string[];
+      expect(casts).toEqual(['move', 'custom']);
+    });
   });
 });

@@ -108,6 +108,10 @@ export function createPlayerService(
   context: PlayerContext,
   { getCastFn, applyEventsSynchronously, emitter, isStallMarker }: PlayerAssets,
 ) {
+  // The snapshot(s) and Meta that the latest seek onto a snapshot applied
+  // before their turn.
+  let appliedAhead: eventWithTime[] = [];
+
   const scheduleEvents = (ctx: PlayerContext, events: eventWithTime[]) => {
     const { timer, baselineTime } = ctx;
     for (const event of events) {
@@ -273,11 +277,13 @@ export function createPlayerService(
             emitter.emit(ReplayerEvents.PlayBack);
           }
 
-          // Several events can share the time of the last played one: those
-          // after it in the list have not been played yet.
-          const lastPlayedIndex = lastPlayedEvent
-            ? neededEvents.indexOf(lastPlayedEvent)
-            : -1;
+          // After a seek onto a snapshot, the events that follow it in the same
+          // millisecond have not been played yet.
+          const afterSeekOntoSnapshot =
+            !!lastPlayedEvent && appliedAhead.includes(lastPlayedEvent);
+          const firstUnplayed = afterSeekOntoSnapshot
+            ? neededEvents.indexOf(lastPlayedEvent) + 1
+            : Infinity;
 
           const syncEvents = new Array<eventWithTime>();
           let scheduleStart = neededEvents.length;
@@ -286,10 +292,9 @@ export function createPlayerService(
             if (
               lastPlayedTimestamp &&
               lastPlayedTimestamp < baselineTime &&
-              (event.timestamp < lastPlayedTimestamp ||
-                i === lastPlayedIndex ||
-                (event.timestamp === lastPlayedTimestamp &&
-                  i < lastPlayedIndex))
+              i < firstUnplayed &&
+              (event.timestamp <= lastPlayedTimestamp ||
+                event === lastPlayedEvent)
             ) {
               // don't reapply already played
               continue;
@@ -308,6 +313,12 @@ export function createPlayerService(
             }
           }
           let toSchedule = neededEvents.slice(scheduleStart);
+          if (afterSeekOntoSnapshot && baselineTime === lastPlayedTimestamp) {
+            // the page size has been sent; playing on from here needs it no more
+            toSchedule = toSchedule.filter(
+              (e) => e.type !== EventType.Meta || !appliedAhead.includes(e),
+            );
+          }
           if (event.type === 'PLAY' && event.payload.seek) {
             // A paused seek that lands exactly on a FullSnapshot's time must
             // show that page: events at the playhead are scheduled, and the
@@ -324,6 +335,7 @@ export function createPlayerService(
             );
             if (snapshots.some((e) => e.type === EventType.FullSnapshot)) {
               syncEvents.push(...snapshots);
+              appliedAhead = snapshots;
               toSchedule = toSchedule.filter((e) => !snapshots.includes(e));
             }
           }
