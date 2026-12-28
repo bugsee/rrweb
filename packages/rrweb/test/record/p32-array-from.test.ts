@@ -6,7 +6,7 @@
 // changed nodes a sliced snapshot re-masks were then empty, and masked text was recorded in clear.
 import * as fs from 'fs';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { EventType, type eventWithTime } from '@rrweb/types';
 import { record } from '../../src';
 
@@ -30,6 +30,25 @@ let resolvers: Array<() => void> = [];
 let events: eventWithTime[] = [];
 let stop: (() => void) | undefined;
 
+// Vitest sends results with the `Array.from` that these tests replace: from a timer of 100 ms (at most two in a row) and
+// around its hooks. A result sent meanwhile is lost, or the call throws. So each test first waits until nothing is left
+// to send, and puts the native one back before it ends (`afterEach` does so too, for a test that timed out).
+const restore = () => {
+  Array.from = nativeFrom;
+  stop?.();
+  stop = undefined;
+};
+const RUNNER_IDLE_MS = 250;
+const it = (name: string, run: () => void | Promise<void>) =>
+  test(name, async () => {
+    await new Promise((resolve) => setTimeout(resolve, RUNNER_IDLE_MS));
+    try {
+      await run();
+    } finally {
+      restore();
+    }
+  });
+
 beforeEach(() => {
   resolvers = [];
   events = [];
@@ -38,9 +57,7 @@ beforeEach(() => {
   };
 });
 afterEach(() => {
-  stop?.();
-  stop = undefined;
-  Array.from = nativeFrom;
+  restore();
   delete g.scheduler;
   document.body.innerHTML = '';
 });
