@@ -83,6 +83,8 @@ import {
   getBaseDimension,
   hasShadowRoot,
   canContainChildren,
+  nodeTypeOf,
+  parentNodeOf,
   isSerializedIframe,
   getNestedRule,
   getPositionsAndIndex,
@@ -1738,7 +1740,7 @@ export class Replayer {
         // target may be removed with its parents before
         mirror.removeNodeFromMap(target as Node & RRNode);
         if (!parent) return;
-        if (parent !== target.parentNode) {
+        if (parent !== parentNodeOf(target)) {
           this.warn(
             canContainChildren(parent)
               ? 'parent mismatch, cannot be used to remove node in mutation'
@@ -2080,7 +2082,7 @@ export class Replayer {
         }
         return this.warnNodeNotFound(d, mutation.id);
       }
-      if (target.nodeType !== 1 /* Node.ELEMENT_NODE */) {
+      if (nodeTypeOf(target) !== 1 /* Node.ELEMENT_NODE */) {
         // text, comment, ...: no attributes (removeAttribute would throw and
         // abort the rest of this mutation)
         return this.warn(
