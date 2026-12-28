@@ -130,6 +130,41 @@ describe('a jump keeps the scroll position of a short page', () => {
       });
   }
 
+  for (const useVirtualDom of [false, true])
+    it(`a frame scrolled while it is hidden during a jump (virtual DOM: ${useVirtualDom})`, async () => {
+      const at = (await page.evaluate(`(async () => {
+        const { events } = recording(310, 45, 'scroll', 'frame');
+        const add = (t, data) => ({ type: 3, timestamp: T + t, data });
+        const style = (t, s) => add(t, { source: 0, texts: [], removes: [], adds: [], attributes: [{ id: 5, attributes: { style: 'border:0;width:1280px;height:400px;' + s } }] });
+        const list = [
+          ...events.slice(0, 4), // the frame is there and scrolled to 45
+          add(300, { source: 3, id: 110, x: 0, y: 50 }),
+          style(310, 'display:none'),
+          add(320, { source: 3, id: 100, x: 0, y: 70 }),
+          add(330, { source: 3, id: 110, x: 0, y: 80 }),
+          style(340, ''),
+          { type: 5, timestamp: T + 900, data: { tag: 'end', payload: {} } },
+        ];
+        const twoJumps = async (events) => {
+          const root = document.body.appendChild(document.createElement('div'));
+          const r = new rrweb.Replayer(events, { root, useVirtualDom: ${useVirtualDom}, showWarning: false });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          r.pause(200);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          r.pause(500);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          const doc = r.iframe.contentDocument.querySelector('iframe').contentDocument;
+          const at = [doc.defaultView.scrollY, doc.body.firstElementChild.scrollTop];
+          r.destroy();
+          root.remove();
+          return at;
+        };
+        // the second time without a scroll to skip: what the browser does itself
+        return [await twoJumps(list), await twoJumps(list.filter((e) => e.timestamp !== T + 300))];
+      })()`)) as number[][];
+      expect(at[0]).toEqual(at[1]);
+    });
+
   afterAll(async () => {
     await browser.close();
   });

@@ -389,6 +389,30 @@ describe('seeking over many scroll events (RP4)', () => {
       expect(at[0].n20).toEqual([0, 80]);
     });
 
+  for (const useVirtualDom of [false, true])
+    it(`a frame scrolled while it is hidden during a jump (virtual DOM: ${useVirtualDom})`, async () => {
+      const at = (await page.evaluate(`(async () => {
+        const style = (t, s) => mut(t, { attributes: [{ id: 30, attributes: { style: s } }] });
+        const events = [
+          meta(0), snap(0, [box(20, 100, [fill(21, 900)]), el(30, 'iframe', [], { id: 'n30' })]),
+          mut(20, { isAttachIframe: true, adds: [{ parentId: 30, nextId: null, node: { id: 40, type: 0, childNodes: html(41, [fill(50, 2000)]) } }] }),
+          scroll(50, 40, 100),
+          scroll(200, 20, 50), style(210, 'display:none'), scroll(220, 40, 250), scroll(230, 20, 80), style(300, ''), end(600),
+        ];
+        const twoJumps = async (list) => {
+          const r = await make(list, { useVirtualDom: ${useVirtualDom} });
+          r.pause(150);
+          await wait(30);
+          r.pause(500);
+          return settled(r);
+        };
+        // the second time without a scroll to skip: what the browser does itself
+        return [await twoJumps(events), await twoJumps(events.filter((e) => e.timestamp !== T + 200))];
+      })()`)) as Positions[];
+      expect(at[0]).toEqual(at[1]);
+      expect(at[0].n20).toEqual([0, 80]);
+    });
+
   for (const how of ['scroll', 'snapshot'])
     it(`a second jump during the smooth scroll of the first (${how})`, async () => {
       const at = (await page.evaluate(`(async () => {

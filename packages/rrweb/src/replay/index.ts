@@ -2319,16 +2319,11 @@ export class Replayer {
 
   private keepScroll(doc: Document) {
     const win = doc.defaultView;
-    if (!this.keptScrolls || !win) return;
-    // The position in a hidden frame is not known. Ask the frame elements: a
-    // document in a hidden frame can still have the layout from before.
-    for (
-      let w: Window | null = win;
-      w && w !== this.iframe.contentWindow;
-      w = w.parent
-    )
-      if (!w.frameElement?.getClientRects().length) return;
-    this.keptScrolls.set(doc, [win.scrollX, win.scrollY]);
+    // The position in a hidden frame is not known, and an earlier one can be
+    // outdated: leave it to the browser.
+    if (win?.frameElement?.getClientRects().length)
+      this.keptScrolls?.set(doc, [win.scrollX, win.scrollY]);
+    else this.keptScrolls?.delete(doc);
   }
 
   /**
