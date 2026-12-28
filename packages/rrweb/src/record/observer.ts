@@ -60,6 +60,7 @@ import dom, {
   mutationObserverCtor,
   getUntaintedProxy,
   untaintedSetTimeout,
+  arrayFrom,
 } from '@rrweb/utils';
 
 // one principal mutation buffer, but also one per shadowRoot/iframe on the page
@@ -740,14 +741,14 @@ function getNestedCSSRulePositions(rule: CSSRule): number[] {
       (hasNestedCSSRule('CSSConditionRule') &&
         childRule.parentRule instanceof CSSConditionRule)
     ) {
-      const rules = Array.from(
+      const rules = arrayFrom(
         (childRule.parentRule as GroupingCSSRule).cssRules,
       );
       const index = rules.indexOf(childRule);
       pos.unshift(index);
       return recurse(childRule.parentRule, pos);
     } else if (childRule.parentStyleSheet) {
-      const rules = Array.from(childRule.parentStyleSheet.cssRules);
+      const rules = arrayFrom(childRule.parentStyleSheet.cssRules);
       const index = rules.indexOf(childRule);
       pos.unshift(index);
     }
@@ -1313,7 +1314,7 @@ function initFontObserver({ fontCb, doc }: observerParam): listenerHandler {
       fontSource:
         typeof source === 'string'
           ? source
-          : JSON.stringify(Array.from(new Uint8Array(source))),
+          : JSON.stringify(arrayFrom(new Uint8Array(source))),
     });
     return fontFace;
   } as unknown as typeof FontFace;

@@ -46,7 +46,11 @@ import {
   getShadowHost,
   closestElementOfNode,
 } from '../utils';
-import dom, { untaintedSetTimeout, untaintedClearTimeout } from '@rrweb/utils';
+import dom, {
+  untaintedSetTimeout,
+  untaintedClearTimeout,
+  arrayFrom,
+} from '@rrweb/utils';
 import { AddRate, MutationStormManager } from './mutation-storm';
 import { callbackWrapper } from './error-handler';
 import { yieldToPage, afterFrame } from './yield';
@@ -397,7 +401,7 @@ export default class MutationBuffer {
     // P16: a snapshot pass serializes everything under the rules of now (changes during it are recorded after this)
     this.mutationStormManager.ruleTouched = new WeakSet();
     // P16: a snapshot pass (P11) leaves each held move with its subtree to this batch: it must carry the subtree
-    for (const n of Array.from(this.inPlaceMoves.keys())) this.demoteInPlace(n);
+    for (const n of arrayFrom(this.inPlaceMoves.keys())) this.demoteInPlace(n);
   }
 
   /**
@@ -629,13 +633,13 @@ export default class MutationBuffer {
    * element, and those are exactly the ones a sliced snapshot must re-apply to what it serialized before.
    */
   public changedTargets(): Node[] {
-    return Array.from(this.lockedTargets);
+    return arrayFrom(this.lockedTargets);
   }
   private lockedTargets = new Set<Node>();
 
   /** P11: the nodes whose child list changed while this buffer was locked (for a re-check of their attributes alone). */
   public changedParents(): Node[] {
-    return Array.from(this.lockedParents);
+    return arrayFrom(this.lockedParents);
   }
   private lockedParents = new Set<Node>();
 
@@ -1186,7 +1190,7 @@ export default class MutationBuffer {
       this.attributeMap = new WeakMap<Node, attributeCursor>();
       this.removes = [];
       // the moves this part took (serialized or dropped) are done; it goes over the pending ones only
-      for (const m of rescan ? Array.from(this.movesPending) : movesTaken)
+      for (const m of rescan ? arrayFrom(this.movesPending) : movesTaken)
         if (this.movesPending.has(m) && !this.addedSet.has(m)) {
           this.movesPending.delete(m);
           this.movedEmitted.add(m);
@@ -1317,7 +1321,7 @@ export default class MutationBuffer {
         // P12: walked later, under the budget (`walkPending`); pushed so they come off in document order
         if (hasShadowRoot(n)) {
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-          const shadow = Array.from(dom.childNodes(dom.shadowRoot(n)!));
+          const shadow = arrayFrom(dom.childNodes(dom.shadowRoot(n)!));
           for (let i = shadow.length - 1; i >= 0; i--) {
             this.processedNodeManager.add(shadow[i], this);
             this.walkStack.push([shadow[i], n]);
@@ -1655,7 +1659,7 @@ export default class MutationBuffer {
     const maskCache = createMaskCache();
     const dropped = new Set<removedNodeMutation>();
     const syncs: Array<[Node, serializedNodeWithId, serializedNodeWithId]> = [];
-    for (const [n, move] of Array.from(this.inPlaceMoves)) {
+    for (const [n, move] of arrayFrom(this.inPlaceMoves)) {
       let ok =
         this.movedSet.has(n) &&
         dom.parentNode(n) === move.parent &&
@@ -1726,7 +1730,7 @@ export default class MutationBuffer {
     // with its subtree, so this one is an ordinary move too
     for (let changed = true; changed; ) {
       changed = false;
-      for (const n of Array.from(kept.keys()))
+      for (const n of arrayFrom(kept.keys()))
         for (let a = dom.parentNode(n); a; a = dom.parentNode(a))
           if ((this.movedSet.has(a) || this.addedSet.has(a)) && !kept.has(a)) {
             kept.delete(n);
@@ -1737,7 +1741,7 @@ export default class MutationBuffer {
     }
     for (const [n, sent, sn] of syncs)
       if (kept.has(n)) this.syncAttributes(n, sent, sn);
-    for (const n of Array.from(kept.keys())) {
+    for (const n of arrayFrom(kept.keys())) {
       const move = this.inPlaceMoves.get(n);
       if (move && !move.dropped) {
         move.dropped = true;
@@ -1779,7 +1783,7 @@ export default class MutationBuffer {
       this.attributes.push(item);
       this.attributeMap.set(textarea, item);
     }
-    const value = Array.from(
+    const value = arrayFrom(
       dom.childNodes(textarea),
       (cn) => dom.textContent(cn) || '',
     ).join('');
@@ -2066,7 +2070,7 @@ export default class MutationBuffer {
             if (state.base) {
               old.style.cssText = state.base;
             }
-            for (const pname of Array.from(target.style)) {
+            for (const pname of arrayFrom(target.style)) {
               const newValue = target.style.getPropertyValue(pname);
               const newPriority = target.style.getPropertyPriority(pname);
               if (
@@ -2087,7 +2091,7 @@ export default class MutationBuffer {
                 item._unchangedStyles[pname] = [newValue, newPriority];
               }
             }
-            for (const pname of Array.from(old.style)) {
+            for (const pname of arrayFrom(old.style)) {
               if (target.style.getPropertyValue(pname) === '') {
                 // "if not set, returns the empty string"
                 item.styleDiff[pname] = false; // delete

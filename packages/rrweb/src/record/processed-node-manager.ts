@@ -1,4 +1,4 @@
-import { untaintedRequestAnimationFrame } from '@rrweb/utils';
+import { untaintedRequestAnimationFrame, arrayFrom } from '@rrweb/utils';
 import type MutationBuffer from './mutation';
 
 /**
@@ -12,7 +12,7 @@ export default class ProcessedNodeManager {
   public inOtherBuffer(node: Node, thisBuffer: MutationBuffer) {
     const buffers = this.nodeMap.get(node);
     return (
-      buffers && Array.from(buffers).some((buffer) => buffer !== thisBuffer)
+      buffers && arrayFrom(buffers).some((buffer) => buffer !== thisBuffer)
     );
   }
 

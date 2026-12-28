@@ -1,3 +1,73 @@
+/*
+P32 (bugsee-javascript#970): the recorder never reads the page's current `Array.from`; it calls `arrayFrom`, taken at
+load. Libraries replace it (Prototype.js 1.6 / 1.7 answers [] for a Set and drops the mapper), also after the recorder
+loaded, and a sliced snapshot would then find no changed node to re-mask. One that was there first is told apart by
+behaviour: a new frame's native one is used (and put back on the page, as before), else our own.
+*/
+const arrayFromAnswers = (from: typeof Array.from): boolean => {
+  try {
+    return from(new Set([1]), (x) => x + 1)[0] === 2;
+  } catch {
+    return false;
+  }
+};
+
+const reflectApply = Reflect.apply;
+const setPrototype = Object.setPrototypeOf;
+const arrayPrototype = Object.getPrototypeOf([]) as object;
+
+// The list has no prototype while it is filled: no setter (or read-only index) the page put on one takes a value. The
+// method of `@bugsee/util`'s `listFrom` in the SDK.
+function listFrom(
+  source: Iterable<unknown> | ArrayLike<unknown>,
+  map?: (value: unknown, index: number) => unknown,
+  thisArg?: unknown,
+): unknown[] {
+  const out: unknown[] = [];
+  setPrototype(out, null);
+  let index = 0;
+  const add = (value: unknown) => {
+    out[index] =
+      map === undefined
+        ? value
+        : thisArg === undefined
+        ? map(value, index)
+        : reflectApply(map, thisArg, [value, index]);
+    index++;
+  };
+  const iterate = (source as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+  if (iterate !== undefined && iterate !== null) {
+    for (const value of source as Iterable<unknown>) add(value);
+  } else {
+    const list = source as ArrayLike<unknown>;
+    const { length } = list;
+    // not `i < length`: a fraction counts down, as natively
+    for (let i = 0; i + 1 <= length; i++) add(list[i]);
+  }
+  setPrototype(out, arrayPrototype);
+  return out;
+}
+
+/* eslint-disable @typescript-eslint/unbound-method -- Array.from is static and doesn't rely on binding */
+function pinArrayFrom(): typeof Array.from {
+  if (arrayFromAnswers(Array.from)) return Array.from;
+  try {
+    const cleanFrame = document.createElement('iframe');
+    document.body.appendChild(cleanFrame);
+    const win = cleanFrame.contentWindow as typeof globalThis | null;
+    Array.from = win?.Array.from || Array.from;
+    document.body.removeChild(cleanFrame);
+  } catch (err) {
+    console.debug('Unable to override Array.from', err);
+  }
+  return arrayFromAnswers(Array.from)
+    ? Array.from
+    : (listFrom as typeof Array.from);
+}
+/* eslint-enable @typescript-eslint/unbound-method */
+
+export const arrayFrom: typeof Array.from = pinArrayFrom();
+
 type PrototypeOwner = Node | ShadowRoot | MutationObserver | Element;
 type TypeofPrototypeOwner =
   | typeof Node
