@@ -518,4 +518,86 @@ describe('replay fidelity on seek (RP2)', () => {
       );
     });
   });
+
+  describe('events that share a FullSnapshot time (a seek onto it, then further)', () => {
+    // two pages; on each, a mutation, an adopted sheet and a custom event come
+    // in the same millisecond as the page itself
+    const SHARED = `(() => {
+      const first = (t, name) => [
+        mut(t, { attributes: [{ id: 5, attributes: { ['data-' + name]: 'yes' } }] }),
+        inc(t, { source: 15, id: 1, styleIds: [t + 1], styles: [{ styleId: t + 1, rules: [{ rule: 'body { color: red; }', index: 0 }] }] }),
+        { type: 5, data: { tag: name, payload: {} }, timestamp: T + t },
+      ];
+      const second = meta(1000);
+      second.data = Object.assign({}, second.data, { width: 640 });
+      return [
+        meta(0), snap(0, page([txt(6, 'one')])), ...first(0, 'one'),
+        mut(300, { texts: [{ id: 6, value: 'one, later' }] }),
+        second, snap(1000, page([txt(6, 'two')])), ...first(1000, 'two'),
+        mut(1300, { texts: [{ id: 6, value: 'two, later' }] }),
+        mut(2000, { texts: [{ id: 6, value: 'end' }] }),
+      ];
+    })()`;
+
+    for (const useVirtualDom of [true, false]) {
+      for (const stops of [
+        [0, 100],
+        [0, 16, 33, 400],
+        [500, 0, 400],
+        [1000, 1100],
+        [400, 1000, 1400],
+        [1500, 1000, 1000, 1400],
+      ]) {
+        it(`${stops.join(
+          ' > ',
+        )} shows what live play shows (virtual DOM ${useVirtualDom})`, async () => {
+          const result = (await page.evaluate(`(async () => {
+            const events = ${SHARED};
+            const options = { useVirtualDom: ${useVirtualDom} };
+            const stops = ${JSON.stringify(stops)};
+            const live = summary(await liveAt(events, stops[stops.length - 1], options));
+            const r = make(events, options);
+            await wait(20);
+            for (const t of stops) { r.pause(t); await wait(30); }
+            return { live, seek: summary(r) };
+          })()`)) as { live: string; seek: string };
+          expect(result.live).toContain('color: red');
+          expect(result.live).toMatch(/data-(one|two)="yes"/);
+          expect(result.seek).toEqual(result.live);
+        });
+      }
+    }
+
+    it('casts each of them once on the way, and sets the page size', async () => {
+      const result = (await page.evaluate(`(async () => {
+        const events = ${SHARED};
+        const r = make(events);
+        const tags = [], widths = [], casts = events.map(() => 0);
+        r.on('custom-event', (e) => tags.push(e.data.tag));
+        await wait(20);
+        r.on('resize', (d) => widths.push(d.width));
+        r.on('event-cast', (e) => { casts[events.indexOf(e)]++; });
+        r.pause(0);
+        r.pause(100);
+        r.pause(200);
+        const first = tags.slice();
+        r.pause(1000);
+        const width = widths[widths.length - 1];
+        r.pause(1100);
+        r.pause(1200);
+        r.pause(1400);
+        return { first, tags, width, casts };
+      })()`)) as {
+        first: string[];
+        tags: string[];
+        width: number;
+        casts: number[];
+      };
+      expect(result.first).toEqual(['one']);
+      expect(result.tags).toEqual(['one', 'two']);
+      expect(result.width).toBe(640);
+      // the mutation at 300 is before the second page and skipped; the last is later
+      expect(result.casts).toEqual([1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0]);
+    });
+  });
 });
