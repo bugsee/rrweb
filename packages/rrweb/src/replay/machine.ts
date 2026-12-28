@@ -108,6 +108,10 @@ export function createPlayerService(
   context: PlayerContext,
   { getCastFn, applyEventsSynchronously, emitter, isStallMarker }: PlayerAssets,
 ) {
+  // The snapshot(s) and Meta that the latest seek onto a snapshot applied
+  // before their turn.
+  let appliedAhead: eventWithTime[] = [];
+
   const scheduleEvents = (ctx: PlayerContext, events: eventWithTime[]) => {
     const { timer, baselineTime } = ctx;
     for (const event of events) {
@@ -273,6 +277,14 @@ export function createPlayerService(
             emitter.emit(ReplayerEvents.PlayBack);
           }
 
+          // After a seek onto a snapshot, the events that follow it in the same
+          // millisecond have not been played yet.
+          const afterSeekOntoSnapshot =
+            !!lastPlayedEvent && appliedAhead.includes(lastPlayedEvent);
+          const firstUnplayed = afterSeekOntoSnapshot
+            ? neededEvents.indexOf(lastPlayedEvent) + 1
+            : Infinity;
+
           const syncEvents = new Array<eventWithTime>();
           let scheduleStart = neededEvents.length;
           for (let i = 0; i < neededEvents.length; i++) {
@@ -280,6 +292,7 @@ export function createPlayerService(
             if (
               lastPlayedTimestamp &&
               lastPlayedTimestamp < baselineTime &&
+              i < firstUnplayed &&
               (event.timestamp <= lastPlayedTimestamp ||
                 event === lastPlayedEvent)
             ) {
@@ -300,20 +313,29 @@ export function createPlayerService(
             }
           }
           let toSchedule = neededEvents.slice(scheduleStart);
+          if (afterSeekOntoSnapshot && baselineTime === lastPlayedTimestamp) {
+            // the page size has been sent; playing on from here needs it no more
+            toSchedule = toSchedule.filter(
+              (e) => e.type !== EventType.Meta || !appliedAhead.includes(e),
+            );
+          }
           if (event.type === 'PLAY' && event.payload.seek) {
             // A paused seek that lands exactly on a FullSnapshot's time must
             // show that page: events at the playhead are scheduled, and the
             // pause that follows clears the timer, so the page would stay
-            // stale (or blank). Only the snapshots are applied now; whatever
-            // else shares the time stays scheduled, as in normal playback.
+            // stale (or blank). Only the snapshots and their Meta (the page
+            // size) are applied now; whatever else shares the time stays
+            // scheduled, as in normal playback, or for the next seek.
             const snapshots = toSchedule.filter(
               (e) =>
-                e.type === EventType.FullSnapshot &&
+                (e.type === EventType.FullSnapshot ||
+                  e.type === EventType.Meta) &&
                 e.timestamp === baselineTime &&
                 e !== lastPlayedEvent,
             );
-            if (snapshots.length) {
+            if (snapshots.some((e) => e.type === EventType.FullSnapshot)) {
               syncEvents.push(...snapshots);
+              appliedAhead = snapshots;
               toSchedule = toSchedule.filter((e) => !snapshots.includes(e));
             }
           }
