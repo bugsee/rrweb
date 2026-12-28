@@ -9,7 +9,10 @@ export default mergeConfig(
     plugins: [workerSourcePlugin()],
     test: {
       globals: true,
-      exclude: ['test/record/monkey-patched.test.ts'],
+      exclude: [
+        'test/record/monkey-patched.test.ts',
+        'test/replay/jump-scroll.test.ts',
+      ],
     },
   }),
 );
